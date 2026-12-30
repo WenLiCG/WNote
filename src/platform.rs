@@ -40,14 +40,19 @@ const TRAY_MSG: u32 = WM_APP + 0x514;
 const TRAY_ID: u32 = 1;
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
-fn set_window_icons(hwnd: HWND, dpi: u32) {
-    const ID: *const u16 = 101 as *const u16; // MAKEINTRESOURCEW，见 assets/qinote.rc
+fn icon_resource(dark: bool) -> usize {
+    // MAKEINTRESOURCEW，见 assets/wnote.rc。第一个资源也是资源管理器的默认图标。
+    if dark { 102 } else { 101 }
+}
+
+fn set_window_icons(hwnd: HWND, dpi: u32, dark: bool) {
+    let resource = icon_resource(dark) as *const u16;
     // SAFETY: 图标来自当前 EXE，由系统共享管理。没有编译资源时保留默认图标。
     unsafe {
         let module = GetModuleHandleW(null());
         for (kind, metric) in [(ICON_SMALL, SM_CXSMICON), (ICON_BIG, SM_CXICON)] {
             let size = GetSystemMetricsForDpi(metric, dpi);
-            let icon = LoadImageW(module, ID, IMAGE_ICON, size, size, LR_SHARED);
+            let icon = LoadImageW(module, resource, IMAGE_ICON, size, size, LR_SHARED);
             if !icon.is_null() {
                 SendMessageW(hwnd, WM_SETICON, kind as usize, icon as LPARAM);
             }
@@ -86,6 +91,7 @@ impl Platform {
             .map_err(|e| format!("找不到笔记库目录：{e}"))?;
         let mut hash = DefaultHasher::new();
         dir.to_string_lossy().to_uppercase().hash(&mut hash);
+        // 与旧版共用唤醒消息和锁，避免两个进程同时写同一笔记库。
         let name: Vec<_> = format!("QiNote.Activate.{:016x}\0", hash.finish())
             .encode_utf16()
             .collect();
@@ -118,7 +124,16 @@ impl Platform {
     }
 
     pub fn attach(&mut self, ui: &Ui<'_>) {
-        if self.activation == 0 || self.tray.is_some() {
+        if self.activation == 0 {
+            return;
+        }
+        // 与编辑区使用相同的 CPUI 实际主题，覆盖手动切换和跟随系统。
+        let dark = ui.theme().is_dark();
+        if let Some(tray) = &self.tray {
+            if tray.dark.replace(dark) != dark {
+                // SAFETY: CPUI 主窗口所属线程，只在主题切换时查询窗口 DPI。
+                tray.refresh_icons(unsafe { GetDpiForWindow(tray.hwnd) });
+            }
             return;
         }
         let Ok(handle) = ui.window_handle() else {
@@ -135,9 +150,9 @@ impl Platform {
                 RegisterWindowMessageW(w!("TaskbarCreated")),
             )
         };
-        set_window_icons(hwnd, dpi);
         let tray = Rc::new(Tray {
             hwnd,
+            dark: Cell::new(dark),
             activation: self.activation,
             taskbar,
             waker: ui.waker(),
@@ -149,8 +164,8 @@ impl Platform {
         if taskbar != 0 && unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) } != 0 {
             tray.connected.set(true);
             ACTIVE.with(|slot| slot.replace(Rc::downgrade(&tray)));
-            tray.ensure_icon();
         }
+        tray.refresh_icons(dpi);
         self.tray = Some(tray);
     }
 
@@ -181,6 +196,7 @@ thread_local! {
 
 struct Tray {
     hwnd: HWND,
+    dark: Cell<bool>,
     activation: u32,
     taskbar: u32,
     waker: Waker,
@@ -190,6 +206,11 @@ struct Tray {
 }
 
 impl Tray {
+    fn refresh_icons(&self, dpi: u32) {
+        set_window_icons(self.hwnd, dpi, self.dark.get());
+        self.ensure_icon();
+    }
+
     fn request(&self, action: Action) {
         if self.pending.get() != Some(Action::Exit) {
             self.pending.set(Some(action));
@@ -213,23 +234,28 @@ impl Tray {
         let mut data = self.icon_data();
         // SAFETY: 仅借用主窗口或系统的共享图标。Shell 在调用期间复制结构内容。
         unsafe {
-            if Shell_NotifyIconW(NIM_MODIFY, &data) != 0 {
-                return true;
-            }
-            data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
-            data.uCallbackMessage = TRAY_MSG;
             data.hIcon = SendMessageW(self.hwnd, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
             if data.hIcon.is_null() {
                 data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
             }
+            if data.hIcon.is_null() {
+                return false;
+            }
+            // 主题或 DPI 改变时必须把新图标传给已有托盘项。Explorer 重启则重新添加。
+            data.uFlags = NIF_ICON;
+            if Shell_NotifyIconW(NIM_MODIFY, &data) != 0 {
+                return true;
+            }
+            data.uFlags |= NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+            data.uCallbackMessage = TRAY_MSG;
             for (dst, ch) in data
                 .szTip
                 .iter_mut()
-                .zip("栖页 QiNote · 双击打开，右键退出".encode_utf16())
+                .zip("WNote · 双击打开，右键退出".encode_utf16())
             {
                 *dst = ch;
             }
-            if data.hIcon.is_null() || Shell_NotifyIconW(NIM_ADD, &data) == 0 {
+            if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 return false;
             }
             data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
@@ -266,9 +292,9 @@ impl Tray {
                 self.request(Action::Restore);
                 return;
             }
-            AppendMenuW(menu, MF_STRING, OPEN, w!("打开栖页"));
+            AppendMenuW(menu, MF_STRING, OPEN, w!("打开 WNote"));
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, QUIT, w!("退出栖页"));
+            AppendMenuW(menu, MF_STRING, QUIT, w!("退出 WNote"));
             SetForegroundWindow(self.hwnd);
             let selected = TrackPopupMenu(
                 menu,
@@ -320,7 +346,7 @@ unsafe extern "system" fn subclass(
                 return 0;
             }
             WM_NCDESTROY => tray.detach(),
-            WM_DPICHANGED => set_window_icons(hwnd, wp as u32 & 0xffff),
+            WM_DPICHANGED => tray.refresh_icons(wp as u32 & 0xffff),
             WM_ENDSESSION if wp != 0 => tray.request(Action::Exit),
             m if m == tray.activation => {
                 tray.request(Action::Restore);
@@ -337,6 +363,23 @@ unsafe extern "system" fn subclass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_icons_match_the_light_and_dark_resource_entries() {
+        let rc = include_str!("../assets/wnote.rc");
+        for (dark, suffix) in [(false, "-light.ico"), (true, "-dark.ico")] {
+            let expected = icon_resource(dark).to_string();
+            let matches_theme = rc.lines().any(|line| {
+                let mut parts = line.split_whitespace();
+                parts.next() == Some(expected.as_str())
+                    && parts.next() == Some("ICON")
+                    && parts
+                        .next()
+                        .is_some_and(|file| file.trim_matches('"').ends_with(suffix))
+            });
+            assert!(matches_theme, "Missing {expected} ICON *{suffix}");
+        }
+    }
 
     #[test]
     fn lock_survives_closing_other_handles_and_releases_on_drop() {
@@ -361,6 +404,7 @@ mod tests {
     fn queued_exit_cannot_be_lost_to_close_or_activation() {
         let tray = Rc::new(Tray {
             hwnd: null_mut(),
+            dark: Cell::new(false),
             activation: 0,
             taskbar: 0,
             waker: Waker::new(|| {}),

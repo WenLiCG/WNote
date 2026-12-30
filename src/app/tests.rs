@@ -104,7 +104,7 @@ fn do_not_persist_preedit() -> R {
     Ok(())
 }
 fn snapshot(target: &cpui::Offscreen, name: &str) {
-    let Some(dir) = env::var_os("QINOTE_QA") else {
+    let Some(dir) = env::var_os("WNOTE_QA") else {
         return;
     };
     let s = target.snapshot();
@@ -118,6 +118,40 @@ fn snapshot(target: &cpui::Offscreen, name: &str) {
     }
     img.save(PathBuf::from(dir).join(name)).unwrap();
 }
+#[test]
+fn empty_editor_shows_the_matching_wnote_icon() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    nb.close(false)?;
+    assert!(nb.page().is_none());
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    for (dark, name) in [(false, "empty-light.png"), (true, "empty-dark.png")] {
+        let mut ctx = cpui::Context::new(crate::winc::theme(dark));
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut nb);
+        }
+        snapshot(&target, name);
+        // Look for the blue paper in the center panel, away from sidebar icons.
+        let shot = target.snapshot();
+        let blue = shot
+            .pixels
+            .chunks(shot.width as usize)
+            .skip(200)
+            .take(220)
+            .flat_map(|row| &row[650..810])
+            .filter(|&&p| {
+                let (r, b) = ((p >> 16) & 255, p & 255);
+                b > r + 75 && if dark { r > 70 } else { r < 50 }
+            })
+            .count();
+        assert!(
+            blue > 100,
+            "WNote icon missing or incorrect for dark={dark}: {blue}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn offscreen_app() {
     let d = Sandbox::new();

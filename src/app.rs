@@ -236,7 +236,7 @@ impl Notebook {
         let first = !path.exists();
         let store = Store::open_deferred(&path)?;
         if first && welcome && !directory::contains_markdown(&root)? {
-            store.create("从这里开始", WELCOME, &["栖页/入门".into()])?;
+            store.create("从这里开始", WELCOME, &["WNote/入门".into()])?;
         }
         let stored = store.session()?;
         let mut session: Session = match &stored {
@@ -666,7 +666,7 @@ impl Notebook {
     }
     fn write_archive(&mut self, folder: &Path, full: bool) -> R {
         let name = if full { "整库备份" } else { "Markdown" };
-        let dest = folder.join(format!("栖页-{name}-{}", ulid::Ulid::new()));
+        let dest = folder.join(format!("WNote-{name}-{}", ulid::Ulid::new()));
         if full {
             backup::backup(&self.store, &self.root, &dest)?;
         } else {
@@ -722,7 +722,7 @@ fn run() -> R {
     nb.directory.settings = settings;
     nb.directory.enabled = true;
     cpui::run(
-        cpui::Options::new("栖页    ·    QiNote")
+        cpui::Options::new("WNote")
             .size(1160, 780)
             .min_size(840, 560)
             .fonts(fonts().font_set())
@@ -740,7 +740,7 @@ pub fn start() {
             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
                 std::ptr::null_mut(),
                 msg.as_ptr(),
-                windows_sys::w!("栖页启动失败"),
+                windows_sys::w!("WNote 启动失败"),
                 16,
             );
         }

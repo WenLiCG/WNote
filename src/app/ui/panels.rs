@@ -9,7 +9,7 @@ impl Notebook {
             Panel::Switcher => "切换标签页",
             Panel::TabActions(_) => "标签页",
             Panel::Format => "Markdown",
-            Panel::Menu => "栖页",
+            Panel::Menu => "WNote",
             Panel::Directory(_) => "更换笔记库目录",
             Panel::Busy => "正在处理笔记库",
             Panel::Conflict(_) => "磁盘和草稿都有修改",
@@ -202,7 +202,7 @@ impl Notebook {
                 caption(
                     ui,
                     if self.directory.settings.is_some() {
-                        "切换后，栖页会记住新目录。"
+                        "切换后，WNote 会记住新目录。"
                     } else {
                         "已指定启动目录，本次切换仅对当前会话生效。"
                     },
@@ -286,9 +286,9 @@ impl Notebook {
                 ) {
                     self.cycle_theme(ui);
                 }
-                if choice(ui, "关于栖页", I::Info, env!("CARGO_PKG_VERSION")) {
+                if choice(ui, "关于 WNote", I::Info, env!("CARGO_PKG_VERSION")) {
                     next = Some(Panel::Info(
-                        format!("栖页   QiNote  {}", env!("CARGO_PKG_VERSION")),
+                        format!("WNote  {}", env!("CARGO_PKG_VERSION")),
                         format!(
                             "本地 Markdown 笔记\n\nAntheia 编辑器   ·   CPUI 窗口\nWinc 界面参数   {}\n开源许可见随附文档。\n\n当前库\n{}",
                             &REVISION[..8],
@@ -296,7 +296,7 @@ impl Notebook {
                         ),
                     ));
                 }
-                if choice(ui, "退出栖页", I::LogOut, "Ctrl+Q") {
+                if choice(ui, "退出 WNote", I::LogOut, "Ctrl+Q") {
                     self.quit = true;
                 }
             }

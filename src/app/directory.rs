@@ -102,6 +102,8 @@ fn remember_path(settings: &Path, root: &Path) -> R {
 
 pub(super) fn startup(bin: &Path) -> R<(PathBuf, Option<PathBuf>)> {
     let mut args = env::args_os().skip(1);
+    // The public name changed in 0.4.1. Preserve library and settings
+    // paths so upgrading QiNote never silently opens an empty notebook.
     let (default, config) = match args.next() {
         Some(s) if s == "--library" => {
             (PathBuf::from(args.next().ok_or("请指定本地库目录")?), None)
@@ -140,7 +142,7 @@ pub(super) fn startup(bin: &Path) -> R<(PathBuf, Option<PathBuf>)> {
                     MessageBoxW(
                         std::ptr::null_mut(),
                         msg.as_ptr(),
-                        windows_sys::w!("栖页"),
+                        windows_sys::w!("WNote"),
                         MB_YESNO | MB_ICONWARNING,
                     )
                 } != IDYES

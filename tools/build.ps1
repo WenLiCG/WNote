@@ -1,7 +1,7 @@
 #requires -Version 7.2
 <#
 .SYNOPSIS
-运行栖页常规测试，构建并校验 Windows x64 发行包。
+运行 WNote 常规测试，构建并校验 Windows x64 发行包。
 .EXAMPLE
 pwsh -NoProfile -File .\tools\build.ps1 -Offline
 .DESCRIPTION
@@ -56,7 +56,7 @@ try {
     if ($LASTEXITCODE -or $rust -notcontains 'host: x86_64-pc-windows-gnu') { throw 'Use Rust x86_64-pc-windows-gnu.' }
     $meta = cargo metadata @flags --format-version 1 --no-deps
     if ($LASTEXITCODE) { throw 'Cannot read package metadata' }
-    $pkg = ($meta | ConvertFrom-Json).packages | Where-Object name -EQ qinote
+    $pkg = ($meta | ConvertFrom-Json).packages | Where-Object name -EQ wnote
     if (!$pkg -or $pkg.manifest_path -ne (Join-Path $root 'Cargo.toml')) { throw 'Unexpected package' }
 
     cargo test @flags | Out-Host
@@ -66,15 +66,15 @@ try {
         if ($LASTEXITCODE) { throw 'Release checks failed' }
     }
     # Accept the executable reported by this invocation, including Cargo cache hits.
-    $messages = cargo build @flags --release --bin qinote --message-format=json-render-diagnostics
+    $messages = cargo build @flags --release --bin wnote --message-format=json-render-diagnostics
     if ($LASTEXITCODE) { throw 'Build failed' }
     $events = $messages | ConvertFrom-Json
     $artifacts = @($events | Where-Object {
         $_.reason -eq 'compiler-artifact' -and $_.package_id -eq $pkg.id -and
-        $_.target.name -eq 'qinote' -and $_.executable
+        $_.target.name -eq 'wnote' -and $_.executable
     })
     if ($events[-1].reason -ne 'build-finished' -or !$events[-1].success -or $artifacts.Count -ne 1) {
-        throw 'Cargo did not confirm a unique QiNote executable'
+        throw 'Cargo did not confirm a unique WNote executable'
     }
     & "$PSScriptRoot/package.ps1" -Binary $artifacts[0].executable -Version $pkg.version -LlvmMingw $LlvmMingw
 } finally {

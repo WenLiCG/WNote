@@ -2211,28 +2211,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
-name = "qinote"
-version = "0.4.0"
-dependencies = [
- "antheia-engine",
- "antheia-io",
- "antheia-theme",
- "antheia-view",
- "cpui",
- "encoding_rs",
- "image",
- "memchr",
- "pulldown-cmark",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "ulid",
- "unicode-normalization",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3584,6 +3562,28 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wnote"
+version = "0.4.1"
+dependencies = [
+ "antheia-engine",
+ "antheia-io",
+ "antheia-theme",
+ "antheia-view",
+ "cpui",
+ "encoding_rs",
+ "image",
+ "memchr",
+ "pulldown-cmark",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "ulid",
+ "unicode-normalization",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "writeable"

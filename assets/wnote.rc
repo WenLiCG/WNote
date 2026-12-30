@@ -3,7 +3,9 @@
 #define STR(a) STR_IMPL(a)
 #define VERSION_TEXT STR(MAJOR) "." STR(MINOR) "." STR(PATCH)
 
-101 ICON "qinote.ico"
+// Explorer uses the first group. The window and tray follow the active theme.
+101 ICON "w-six/c-light.ico"
+102 ICON "w-six/c-dark.ico"
 
 1 VERSIONINFO
 FILEVERSION MAJOR,MINOR,PATCH,0
@@ -15,11 +17,11 @@ BEGIN
     BEGIN
         BLOCK "080404B0"
         BEGIN
-            VALUE "FileDescription", L"栖页 QiNote"
+            VALUE "FileDescription", L"WNote"
             VALUE "FileVersion", VERSION_TEXT
-            VALUE "InternalName", "qinote"
-            VALUE "OriginalFilename", "qinote.exe"
-            VALUE "ProductName", L"栖页 QiNote"
+            VALUE "InternalName", "WNote"
+            VALUE "OriginalFilename", "WNote.exe"
+            VALUE "ProductName", L"WNote"
             VALUE "ProductVersion", VERSION_TEXT
         END
     END

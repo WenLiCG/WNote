@@ -5,7 +5,7 @@
 .EXAMPLE
 pwsh -File tools/update-winc.ps1 -Check
 .EXAMPLE
-pwsh -File tools/update-winc.ps1 -Ref dev -Build -ToolchainRoot C:\Tools\QiNote
+pwsh -File tools/update-winc.ps1 -Ref dev -Build -ToolchainRoot C:\Tools\WNote
 .EXAMPLE
 pwsh -File tools/update-winc.ps1 -Path D:\Sources\winc -Check
 .DESCRIPTION
@@ -60,7 +60,7 @@ function Invoke-WincGit {
 function Get-WincRemote([string]$Resource, [string]$Accept = 'application/vnd.github+json') {
     $uri = "https://api.github.com/repos/DEEIX-AI/winc/$Resource"
     try {
-        Invoke-RestMethod -Uri $uri -Headers @{Accept=$Accept} -UserAgent 'QiNote-theme-update' -MaximumRedirection 0 -TimeoutSec 30
+        Invoke-RestMethod -Uri $uri -Headers @{Accept=$Accept} -UserAgent 'WNote-theme-update' -MaximumRedirection 0 -TimeoutSec 30
     } catch {
         throw "无法读取 Winc 官方仓库。请检查网络、版本或 GitHub 请求限额，也可用 -Path 离线读取。$($_.Exception.Message)"
     }

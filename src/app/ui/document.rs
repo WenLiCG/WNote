@@ -1,5 +1,18 @@
 use super::*;
 
+fn app_icon(dark: bool) -> &'static cpui::Bitmap {
+    use std::sync::LazyLock;
+    static LIGHT: LazyLock<cpui::Bitmap> = LazyLock::new(|| {
+        cpui::Bitmap::from_png(include_bytes!(concat!(env!("OUT_DIR"), "/wnote-light.png")))
+            .expect("embedded WNote light icon")
+    });
+    static DARK: LazyLock<cpui::Bitmap> = LazyLock::new(|| {
+        cpui::Bitmap::from_png(include_bytes!(concat!(env!("OUT_DIR"), "/wnote-dark.png")))
+            .expect("embedded WNote dark icon")
+    });
+    if dark { &DARK } else { &LIGHT }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Format {
     Undo,
@@ -281,8 +294,9 @@ impl Notebook {
                 self.strip(ui, action, width);
                 if self.page().is_none() {
                     ui.column().fill().gap(14).center().children(|ui| {
-                        ui.glyph(I::Leaf, 34., t.accent);
-                        ui.text("栖页")
+                        let icon = app_icon(ui.theme().is_dark());
+                        ui.image(icon).size(48., 48.).alt("WNote");
+                        ui.text("WNote")
                             .text_color(t.text)
                             .text_size(21)
                             .font_semibold();
@@ -358,7 +372,7 @@ impl Notebook {
                         .truncate()
                         .w_fill();
                 } else {
-                    caption(ui, "栖页");
+                    caption(ui, "WNote");
                     ui.spacer();
                 }
                 if let Some(p) = self.page().filter(|p| p.path.is_none())

@@ -42,7 +42,7 @@ foreach ($file in 'COPYING.MinGW-w64-runtime.txt', 'COPYING.MinGW-w64.txt', 'COP
 }
 
 $tree = cargo tree --locked --offline -e normal --target $target --manifest-path (Join-Path $root 'Cargo.toml') --prefix none --format '{p}|{l}'
-if ($LASTEXITCODE -or $tree[0] -notmatch '^qinote v') { throw 'Cannot read the locked QiNote dependency tree' }
+if ($LASTEXITCODE -or $tree[0] -notmatch '^wnote v') { throw 'Cannot read the locked WNote dependency tree' }
 
 $packages = [Collections.Generic.List[string]]::new()
 $packages.Add("package`tversion`tlicense`tdocuments")

@@ -1,10 +1,10 @@
-# QiNote · 第三方软件声明
+# WNote · 第三方软件声明
 
-QiNote 使用以下开源组件。本文件说明来源、改动与随包材料，不指定 QiNote 自有代码的许可。产品名称与图标独立设计。上游项目名称仅用于署名和说明来源。
+WNote（原栖页 QiNote）使用以下开源组件。本文件说明来源、改动与随包材料，不指定 WNote 自有代码的许可。产品图标采用本项目生成的蓝白 W 折页稿。上游项目名称仅用于署名和说明来源。
 
 ## 界面参考
 
-栖页从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的工作区](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-app/src/view/workspace)。该版本的 [NOTICE](https://github.com/DEEIX-AI/winc/blob/74505b3f9768c1325d2309ea5597ac07cb7b75ad/NOTICE) 与 GPL-3.0-or-later 许可适用于相应的上游代码。界面由栖页用 CPUI 实现，更新工具从 [winc-theme](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-theme/src) 读取尺寸与颜色数值。具体参数来源提交见应用菜单「关于栖页」与源码 src/winc/generated.rs。未打包本次参考的 IDE 工作区实现、商标资源或图标。下表中的旧版 Winc 组件另有独立版本与许可。将来如引入新版实现，发布前需重新核对许可与分发要求。
+WNote 从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的工作区](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-app/src/view/workspace)。该版本的 [NOTICE](https://github.com/DEEIX-AI/winc/blob/74505b3f9768c1325d2309ea5597ac07cb7b75ad/NOTICE) 与 GPL-3.0-or-later 许可适用于相应的上游代码。界面由 WNote 用 CPUI 实现，更新工具从 [winc-theme](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-theme/src) 读取尺寸与颜色数值。具体参数来源提交见应用菜单「关于 WNote」与源码 src/winc/generated.rs。未打包本次参考的 IDE 工作区实现、商标资源或图标。下表中的旧版 Winc 组件另有独立版本与许可。将来如引入新版实现，发布前需重新核对许可与分发要求。
 
 ## 编辑组件
 
@@ -16,7 +16,7 @@ QiNote 使用以下开源组件。本文件说明来源、改动与随包材料�
 
 上游原始声明完整保留，可能提及其他系统、测试字体、原版应用资源和未采用的依赖。当前版本未打包 Antheia 应用、其字标、应用图标组、CPUI 测试字体、Winc 终端程序或 Inkstone 代码。实际 Cargo 依赖以本包的 `packages.tsv` 为准。
 
-### QiNote 的修改 · 2026-12-30
+### WNote 以原名 QiNote 所作的修改 · 2026-12-30
 
 以下路径相对于 `third_party/antheia/`。上游已对旧 Winc 和 CPUI 做过的适配见其原始 UPSTREAM.md 和 PATCH.md。QiNote 的修改另以 `Modified by QiNote` 标识。
 

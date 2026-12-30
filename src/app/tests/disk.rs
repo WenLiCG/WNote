@@ -61,7 +61,7 @@ fn native_watch_reconciles_a_live_editor_and_preserves_drafts() -> R {
         n.page().unwrap().title == "阅读计划"
     });
     assert_eq!(nb.store.document_id(&renamed)?, Some(original.clone()));
-    assert_eq!(nb.note.as_ref().unwrap().tags, ["栖页/入门"]);
+    assert_eq!(nb.note.as_ref().unwrap().tags, ["WNote/入门"]);
     nb.editor.insert("本地未保存");
     fs::write(&renamed, "磁盘版本").unwrap();
     settle(&mut nb, &mut ctx, &mut target, |n| {

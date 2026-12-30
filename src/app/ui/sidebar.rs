@@ -129,7 +129,7 @@ impl Notebook {
             .gap(3)
             .items_center()
             .children(|ui| {
-                ui.text("栖页")
+                ui.text("WNote")
                     .text_color(t.text)
                     .text_size(UI_FONT)
                     .font_semibold();
