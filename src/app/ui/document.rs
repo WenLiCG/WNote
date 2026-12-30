@@ -103,7 +103,11 @@ impl Notebook {
                 } else {
                     p.draft.is_some() || self.notes.iter().any(|n| n.id == p.id && n.dirty)
                 },
-                icon: if p.path.as_ref().is_none_or(|path| {
+                icon: if matches!(p.mode, Some(OpenMode::Hex(_))) {
+                    I::Braces
+                } else if p.mode == Some(OpenMode::Image) {
+                    I::Image
+                } else if p.path.as_ref().is_none_or(|path| {
                     path.extension()
                         .is_some_and(|s| s.eq_ignore_ascii_case("md"))
                 }) {
@@ -203,15 +207,8 @@ impl Notebook {
                             "编辑标题与多层标签"
                         },
                     );
-                } else if let Some(path) = self.page().and_then(|p| p.path.as_ref()) {
-                    if icon(ui, I::FolderOpen, "定位文件") {
-                        reveal(path)?;
-                    }
-                    ui.text(path.to_string_lossy())
-                        .w_fill()
-                        .text_size(UI_FONT_SMALL)
-                        .text_color(t.muted)
-                        .truncate();
+                } else if self.page().is_some_and(|p| p.path.is_some()) {
+                    return self.external_bar(ui, width);
                 } else {
                     ui.spacer();
                 }
@@ -297,6 +294,13 @@ impl Notebook {
                 } else {
                     self.toolbar(ui, width)?;
                     let id = &self.session.pages[self.session.active].id;
+                    if self.chrome.hex_grid {
+                        self.hex_table(ui, width)?;
+                        if !ui.dropped_files().is_empty() && self.panel.is_none() {
+                            *action = Some(Action::Files(ui.dropped_files().to_vec(), false));
+                        }
+                        return Ok(());
+                    }
                     let area = ui.key(id, |ui| self.editor.show(ui, self.panel.is_some()));
                     if self.panel.is_none() {
                         if !ui.dropped_files().is_empty() {
@@ -310,7 +314,12 @@ impl Notebook {
                             self.panel = Some(Panel::Context);
                         }
                         if let Some(href) = self.editor.take_link() {
-                            if self.note.is_some() && href.starts_with("assets/") {
+                            if self.note.is_some()
+                                && href
+                                    .strip_prefix("./")
+                                    .unwrap_or(&href)
+                                    .starts_with("assets/")
+                            {
                                 reveal(&files::asset_path(&self.root, &href)?)?;
                             } else {
                                 self.panel = Some(Panel::Info("链接地址".into(), href));
@@ -375,14 +384,55 @@ impl Notebook {
                 caption(ui, status);
                 if let Some(p) = self.page() {
                     divider(ui);
+                    if let Some(f) = p.file.as_ref().filter(|f| f.is_hex()) {
+                        let within = if self.chrome.hex_grid {
+                            0
+                        } else {
+                            let (anchor, head, _) = self.editor.position();
+                            self.editor
+                                .text()
+                                .bytes()
+                                .take(anchor.min(head))
+                                .filter(|b| b.is_ascii_hexdigit())
+                                .count() as u64
+                                / 2
+                        };
+                        caption(
+                            ui,
+                            &format!(
+                                "0x{:08X}",
+                                f.page() * files::External::HEX_PAGE_BYTES + within
+                            ),
+                        );
+                        caption(ui, &format!("{} 字节", f.size()));
+                        caption(
+                            ui,
+                            if self.chrome.hex_grid {
+                                "十六进制"
+                            } else {
+                                "十六进制 · 等长编辑"
+                            },
+                        );
+                        return;
+                    }
                     let (line, col) = self.editor.caret_line_col();
-                    caption(ui, &format!("行 {line}，列 {col}"));
-                    if p.path.is_none() {
+                    if p.mode != Some(OpenMode::Image) {
+                        caption(ui, &format!("行 {line}，列 {col}"));
+                    }
+                    if let Some(f) = &p.file {
+                        caption(ui, f.encoding());
+                    } else if p.path.is_none() {
                         caption(ui, "UTF-8");
                     }
                     caption(
                         ui,
-                        if p.view.source {
+                        if p.mode == Some(OpenMode::Image) {
+                            "图片预览"
+                        } else if p.file.as_ref().is_some_and(|f| f.is_preview()) {
+                            "文本预览 · 最多 64 KiB"
+                        } else if !p.can_render_markdown() {
+                            "文本"
+                        } else if p.view.source {
                             "Markdown 源码"
                         } else {
                             "Markdown"

@@ -8,11 +8,17 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
+mod assets;
 mod export;
 mod external;
-pub(crate) use export::links;
+mod hex;
+pub use assets::{asset_dir, asset_path, attach, attach_bytes, migrate_assets};
+pub(crate) use assets::{links, validate_id};
 pub use export::{ExportNote, export};
-pub use external::{External, open_external, save_external};
+pub(crate) use external::replace_checked;
+pub use external::{
+    External, open_external, open_hex, open_text_view, save_external, suggest_text,
+};
 
 fn extension(path: &Path) -> String {
     path.extension()
@@ -29,11 +35,79 @@ pub fn is_image(path: &Path) -> bool {
     )
 }
 
+/// CPUI validates and, for Windows DIBs, encodes the PNG before passing it here.
+pub fn paste_png(root: &Path, id: &str, png: &[u8]) -> Result<String, String> {
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("剪贴板内容不是 PNG 图片".into());
+    }
+    attach_bytes(root, id, Path::new("截图.png"), png)
+}
+
+const MARKDOWN: &[&str] = &[
+    "md", "markdown", "mdown", "mdx", "mkd", "mkdn", "mkdown", "mdwn",
+];
+
+pub fn is_markdown(path: &Path) -> bool {
+    MARKDOWN.contains(&extension(path).as_str())
+}
+
 pub fn is_text(path: &Path) -> bool {
-    matches!(
-        extension(path).as_str(),
-        "md" | "markdown" | "mdown" | "txt" | "log" | "mdx"
-    )
+    const TEXT: &[&str] = &[
+        "txt",
+        "log",
+        "csv",
+        "tsv",
+        "html",
+        "htm",
+        "xhtml",
+        "xml",
+        "svg",
+        "json",
+        "jsonl",
+        "jsonc",
+        "yaml",
+        "yml",
+        "toml",
+        "ini",
+        "cfg",
+        "conf",
+        "properties",
+        "sql",
+        "css",
+        "scss",
+        "less",
+        "js",
+        "mjs",
+        "cjs",
+        "jsx",
+        "ts",
+        "tsx",
+        "vue",
+        "svelte",
+        "rs",
+        "py",
+        "java",
+        "go",
+        "cs",
+        "c",
+        "h",
+        "cpp",
+        "hpp",
+        "php",
+        "rb",
+        "lua",
+        "ps1",
+        "bat",
+        "cmd",
+        "sh",
+        "tex",
+        "rst",
+        "org",
+        "srt",
+        "vtt",
+    ];
+    let ext = extension(path);
+    MARKDOWN.contains(&ext.as_str()) || TEXT.contains(&ext.as_str())
 }
 
 fn unique_id() -> String {
@@ -63,6 +137,15 @@ pub(crate) fn local(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Unlike Path::try_exists, this also sees dangling links without resolving them.
+pub(crate) fn present(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("无法检查 {}，{e}", path.display())),
+    }
+}
+
 pub(crate) fn regular(path: &Path, directory: bool) -> Result<(), String> {
     let meta =
         fs::symlink_metadata(path).map_err(|e| format!("无法访问 {}，{e}", path.display()))?;
@@ -87,16 +170,32 @@ pub(crate) fn open_source(path: &Path) -> Result<File, String> {
     local(path)?;
     let source = fs::canonicalize(path).map_err(|e| format!("无法读取 {}，{e}", path.display()))?;
     local(&source)?;
+    open_file(&source, false)
+}
+
+// Unlike explicitly chosen source files, asset paths must not be canonicalized
+// through a junction. Their directory components are checked from the root.
+pub(crate) fn open_managed(path: &Path) -> Result<File, String> {
+    regular(path, false)?;
+    open_file(path, true)
+}
+
+fn open_file(path: &Path, managed: bool) -> Result<File, String> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
         opts.share_mode(FILE_SHARE_READ);
+        if managed {
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
     }
     let file = opts
-        .open(source)
+        .open(path)
         .map_err(|e| format!("无法读取 {}，{e}", path.display()))?;
     if !file.metadata().map_err(|e| e.to_string())?.is_file() {
         return Err("仅支持单个普通文件".into());
@@ -108,6 +207,53 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create_new(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+/// Publish a fully flushed sibling without replacing an existing file or directory.
+#[cfg(windows)]
+pub(crate) fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    fn wide(path: &Path) -> io::Result<Vec<u16>> {
+        let path = std::path::absolute(path)?;
+        let mut out = Vec::new();
+        match path.components().next() {
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)) => {
+                // Preserve long local paths when the extra note ID exceeds MAX_PATH.
+                out.extend(r"\\?\".encode_utf16());
+            }
+            Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_)) => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "仅支持本地磁盘文件",
+                ));
+            }
+        }
+        out.extend(path.as_os_str().encode_wide());
+        if out.contains(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "路径含空字符"));
+        }
+        out.push(0);
+        Ok(out)
+    }
+    let src = wide(source)?;
+    let dst = wide(dest)?;
+    // SAFETY: both UTF-16 buffers are NUL-terminated and live through the call.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn move_new(source: &Path, dest: &Path) -> io::Result<()> {
+    if source.is_dir() {
+        return fs::rename(source, dest);
+    }
+    fs::hard_link(source, dest)?;
+    fs::remove_file(source)
 }
 
 /// Stream the bytes once. The same digest verifies immutable names at export.
@@ -123,96 +269,6 @@ pub(crate) fn transfer(mut source: impl Read, mut target: impl Write) -> io::Res
         hash.update(&block[..n]);
     }
     Ok(format!("{:x}", hash.finalize()))
-}
-
-fn escaped_label(label: &str) -> String {
-    let mut out = String::new();
-    for ch in label.chars().filter(|c| !c.is_control()) {
-        if matches!(ch, '\\' | '[' | ']' | '<' | '>' | '*' | '_' | '`' | '|') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn place(root: &Path, name: &Path, source: impl Read) -> Result<String, String> {
-    local(root)?;
-    let dir = root.join("assets");
-    match fs::create_dir(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(format!("无法创建附件目录，{e}")),
-    }
-    regular(&dir, true)?;
-    let tmp = dir.join(format!(".{}.part", unique_id()));
-    let mut writer = File::create_new(&tmp).map_err(|e| format!("无法写入附件，{e}"))?;
-    let result = (|| -> io::Result<String> {
-        let digest = transfer(source, &mut writer)?;
-        writer.sync_all()?;
-        drop(writer);
-        let ext = extension(name);
-        let filename = if ext.is_empty() {
-            digest.clone()
-        } else {
-            format!("{digest}.{ext}")
-        };
-        let dest = dir.join(&filename);
-        if dest.try_exists()? {
-            regular(&dest, false).map_err(io::Error::other)?;
-            let file = open_source(&dest).map_err(io::Error::other)?;
-            if transfer(file, io::sink())? != digest {
-                return Err(io::Error::other("同名附件内容异常，已保留原文件"));
-            }
-        } else {
-            fs::rename(&tmp, &dest)?;
-        }
-        let label = name.file_name().and_then(|n| n.to_str()).unwrap_or("附件");
-        let mark = if is_image(name) { "!" } else { "" };
-        Ok(format!(
-            "{mark}[{}](assets/{filename})",
-            escaped_label(label)
-        ))
-    })();
-    let _ = fs::remove_file(tmp);
-    result.map_err(|e| format!("保存附件失败，{e}"))
-}
-
-/// Takes a copy and returns the Markdown to insert only once it is durable.
-pub fn attach(root: &Path, source: &Path) -> Result<String, String> {
-    place(root, source, open_source(source)?)
-}
-
-/// CPUI validates and, for Windows DIBs, encodes the PNG before passing it here.
-pub fn paste_png(root: &Path, png: &[u8]) -> Result<String, String> {
-    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("剪贴板内容不是 PNG 图片".into());
-    }
-    place(root, Path::new("截图.png"), png)
-}
-
-/// Resolve links created by this module, never arbitrary Markdown paths or URLs.
-pub fn asset_path(root: &Path, href: &str) -> Result<PathBuf, String> {
-    local(root)?;
-    let name = href
-        .strip_prefix("./")
-        .unwrap_or(href)
-        .strip_prefix("assets/")
-        .ok_or("不是库内附件")?;
-    let (hash, ext) = name.split_once('.').unwrap_or((name, ""));
-    if hash.len() != 64
-        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-        || name.ends_with('.')
-        || ext.len() > 24
-        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Err("附件路径无效".into());
-    }
-    let dir = root.join("assets");
-    regular(&dir, true)?;
-    let file = dir.join(name);
-    regular(&file, false)?;
-    Ok(file)
 }
 
 #[cfg(test)]

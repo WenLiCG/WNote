@@ -1,8 +1,8 @@
 //! The tag tree is independent of the filesystem. Only direct links are stored.
-//! A note has one saved document and at most one recoverable working copy.
+//! Markdown files own saved content. SQLite keeps a search cache, tags and private drafts.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use memchr::memmem::Finder;
@@ -13,6 +13,7 @@ use rusqlite::{
 use ulid::Ulid;
 use unicode_normalization::UnicodeNormalization;
 
+mod markdown;
 #[cfg(test)]
 mod tests;
 
@@ -20,7 +21,7 @@ type Result<T> = std::result::Result<T, String>;
 
 const LIBRARY_ID: u32 = u32::from_be_bytes(*b"TN01");
 const SESSION_ID: u32 = u32::from_be_bytes(*b"TS01");
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 const SCHEMA: &str = "
     CREATE TABLE notes (
@@ -117,6 +118,7 @@ pub struct Tag {
 
 pub struct Store {
     library: Connection,
+    root: Option<PathBuf>,
     // External file drafts belong to the device, not to a portable library backup.
     local: Option<Connection>,
 }
@@ -144,6 +146,7 @@ fn write<T>(db: &Connection, action: impl FnOnce(&Connection) -> Result<T>) -> R
 }
 
 fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Connection> {
+    let expected = if app_id == LIBRARY_ID { VERSION } else { 1 };
     let flags = if readonly {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
@@ -172,13 +175,18 @@ fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Con
                 return Err("目标文件已有其他数据，未初始化笔记库".into());
             }
             tx.execute_batch(schema).map_err(db_error)?;
+            if app_id == LIBRARY_ID {
+                tx.execute_batch(markdown::SCHEMA).map_err(db_error)?;
+            }
             tx.pragma_update(None, "application_id", app_id)
                 .map_err(db_error)?;
-            tx.pragma_update(None, "user_version", VERSION)
+            tx.pragma_update(None, "user_version", expected)
                 .map_err(db_error)?;
             Ok(())
         })?;
-    } else if kind != app_id || version != VERSION {
+    } else if !readonly && app_id == LIBRARY_ID && kind == LIBRARY_ID && version == 1 {
+        markdown::migrate(&db, path)?;
+    } else if kind != app_id || version != expected {
         return Err("文件类型或笔记库版本不兼容，未修改原文件".into());
     }
     // Only change a validated, writable local database. Keep FULL durability.
@@ -198,27 +206,44 @@ impl Store {
             session.push(".session");
         }
         let local = connect(Path::new(&session), SESSION_ID, SESSION_SCHEMA, false)?;
-        Ok(Self {
+        let store = Self {
             library,
+            root: markdown::root(path)?,
             local: Some(local),
-        })
+        };
+        store.index_files(false)?;
+        Ok(store)
     }
 
     pub fn open_reader(path: &Path) -> Result<Self> {
         let library = connect(path, LIBRARY_ID, SCHEMA, true)?;
         Ok(Self {
             library,
+            root: markdown::root(path)?,
             local: None,
         })
     }
 
     pub fn create(&self, title: &str, body: &str, paths: &[String]) -> Result<String> {
+        self.create_with_id(&new_id(), title, body, paths)
+    }
+
+    pub fn create_with_id(
+        &self,
+        id: &str,
+        title: &str,
+        body: &str,
+        paths: &[String],
+    ) -> Result<String> {
+        crate::files::validate_id(id)?;
         write(&self.library, |tx| {
-            let id = new_id();
-            tx.execute("INSERT INTO notes (id) VALUES (?1)", [&id])
+            tx.execute("INSERT INTO notes (id) VALUES (?1)", [id])
                 .map_err(db_error)?;
-            put_document(tx, &id, false, title, body, paths)?;
-            Ok(id)
+            put_document(tx, id, false, title, body, paths)?;
+            if let Some(root) = &self.root {
+                markdown::create(tx, root, id, title, body)?;
+            }
+            Ok(id.to_owned())
         })
     }
 
@@ -227,8 +252,9 @@ impl Store {
         let tx = self.library.unchecked_transaction().map_err(db_error)?;
         let mut note = tx
             .query_row(
-                "SELECT title, body, draft, deleted_at IS NOT NULL, rev FROM effective WHERE id=?1",
-                [id],
+                "SELECT title, CASE WHEN draft OR ?2 THEN body ELSE '' END, draft,
+                    deleted_at IS NOT NULL, rev FROM effective WHERE id=?1",
+                params![id, self.root.is_none()],
                 |r| {
                     Ok(Note {
                         id: id.to_owned(),
@@ -254,6 +280,9 @@ impl Store {
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
+        if self.root.is_some() && !note.dirty {
+            self.read_saved(&mut note)?;
+        }
         tx.commit().map_err(db_error)?;
         Ok(note)
     }
@@ -268,12 +297,18 @@ impl Store {
             if !current {
                 return Err("笔记已被修改或移入回收站，草稿未覆盖".into());
             }
-            put_document(tx, &note.id, true, &note.title, &note.body, &note.tags)
+            put_document(tx, &note.id, true, &note.title, &note.body, &note.tags)?;
+            tx.execute(
+                "UPDATE markdown SET draft_base=coalesce(draft_base,digest) WHERE note_id=?1",
+                [&note.id],
+            )
+            .map_err(db_error)?;
+            Ok(())
         })
     }
 
     pub fn save(&self, note: &Note) -> Result<i64> {
-        write(&self.library, |tx| {
+        let old = write(&self.library, |tx| {
             let changed = tx
                 .execute(
                     "UPDATE notes SET rev=rev+1 WHERE id=?1 AND rev=?2 AND deleted_at IS NULL",
@@ -283,14 +318,41 @@ impl Store {
             if changed != 1 {
                 return Err("笔记已被修改或移入回收站，未覆盖原文".into());
             }
+            let previous_title: String = tx
+                .query_row(
+                    "SELECT title FROM documents WHERE note_id=?1 AND draft=0",
+                    [&note.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?;
             put_document(tx, &note.id, false, &note.title, &note.body, &note.tags)?;
             delete_draft(tx, &note.id)?;
-            Ok(note.rev + 1)
-        })
+            match &self.root {
+                Some(root) => markdown::save(tx, root, note, &previous_title),
+                None => Ok(None),
+            }
+        })?;
+        if let Some(old) = old {
+            old.remove();
+        }
+        Ok(note.rev + 1)
     }
 
     pub fn discard(&self, id: &str) -> Result<()> {
-        delete_draft(&self.library, id)
+        write(&self.library, |tx| {
+            if self.root.is_some() {
+                self.refresh_saved(id, true)?;
+                tx.execute(
+                    "UPDATE notes SET rev=rev+1 WHERE id=?1 AND EXISTS(
+                     SELECT 1 FROM markdown WHERE note_id=?1 AND draft_base<>digest)",
+                    [id],
+                )
+                .map_err(db_error)?;
+                tx.execute("UPDATE markdown SET draft_base=NULL WHERE note_id=?1", [id])
+                    .map_err(db_error)?;
+            }
+            delete_draft(tx, id)
+        })
     }
 
     pub fn trash(&self, id: &str) -> Result<()> {
@@ -358,7 +420,10 @@ impl Store {
         let mut matches = Vec::new();
         let mut stmt = self
             .library
-            .prepare("SELECT id, title, body FROM effective WHERE deleted_at IS NULL")
+            .prepare(
+                "SELECT id, title, body FROM effective WHERE deleted_at IS NULL
+                 AND (draft=1 OR id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1))",
+            )
             .map_err(db_error)?;
         let mut rows = stmt.query([]).map_err(db_error)?;
         while let Some(row) = rows.next().map_err(db_error)? {
@@ -520,35 +585,40 @@ impl Store {
 
     /// Save only the library. The caller must also preserve the corresponding asset directory.
     pub fn backup(&self, dst: &Path) -> Result<()> {
-        // Reserve a new filename first: a mistaken destination must never truncate existing data.
-        fs::File::create_new(dst).map_err(|e| format!("无法新建备份文件（{e}）"))?;
-        let result = (|| {
-            let mut out = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
-                .map_err(db_error)?;
-            Backup::new(&self.library, &mut out)
-                .map_err(db_error)?
-                .run_to_completion(128, Duration::from_millis(5), None)
-                .map_err(db_error)?;
-            let integrity: String = out
-                .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-                .map_err(db_error)?;
-            let invalid: bool = out
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
-            if integrity != "ok" || invalid {
-                return Err("备份未通过数据库完整性检查".into());
-            }
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(dst);
-        }
-        result
+        self.index_files(true)?;
+        backup_sqlite(&self.library, dst)
     }
+}
+
+fn backup_sqlite(library: &Connection, dst: &Path) -> Result<()> {
+    // Reserve a new filename first: a mistaken destination must never truncate existing data.
+    fs::File::create_new(dst).map_err(|e| format!("无法新建备份文件（{e}）"))?;
+    let result = (|| {
+        let mut out = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
+            .map_err(db_error)?;
+        Backup::new(library, &mut out)
+            .map_err(db_error)?
+            .run_to_completion(128, Duration::from_millis(5), None)
+            .map_err(db_error)?;
+        let integrity: String = out
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .map_err(db_error)?;
+        let invalid: bool = out
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_error)?;
+        if integrity != "ok" || invalid {
+            return Err("备份未通过数据库完整性检查".into());
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
 }
 
 fn segment_key(name: &str) -> Result<String> {

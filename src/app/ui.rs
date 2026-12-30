@@ -6,6 +6,7 @@ use cpui::{FileDialog, IconName as I, Key, KeyCode, Place, Ui};
 use std::process::Command;
 
 mod document;
+mod file_ui;
 mod panels;
 mod sidebar;
 use document::FORMATS;
@@ -37,6 +38,7 @@ enum Pane {
 #[derive(Default)]
 pub(super) struct Workspace {
     pane: Pane,
+    pub(super) hex_grid: bool,
     strip: tabs::Strip,
     anchor: (f32, f32),
     visits: Vec<String>,
@@ -73,17 +75,19 @@ impl Notebook {
             Action::Assign(id, p) => self.add_to(&id, &p),
             Action::Files(paths, insert) => {
                 self.ready()?;
+                if !insert {
+                    self.queue.extend(paths);
+                    return self.advance_queue();
+                }
+                let note = self
+                    .note
+                    .as_ref()
+                    .filter(|_| !self.readonly)
+                    .ok_or("请打开一篇可编辑的库内笔记后再插入附件。")?;
                 for p in paths {
-                    if insert {
-                        if self.readonly || self.note.is_none() {
-                            return Err("请打开一篇可编辑的库内笔记后再插入附件。".into());
-                        }
-                        let link = files::attach(&self.root, &p)?;
-                        self.editor.insert(&format!("\n{link}\n"));
-                        self.editor.focus();
-                    } else {
-                        self.external(p)?;
-                    }
+                    let link = files::attach(&self.root, &note.id, &p)?;
+                    self.editor.insert(&format!("\n{link}\n"));
+                    self.editor.focus();
                 }
                 Ok(())
             }
@@ -108,6 +112,9 @@ impl Notebook {
     }
     fn toggle_source(&mut self) {
         if let Some(p) = self.session.pages.get_mut(self.session.active) {
+            if !p.can_render_markdown() {
+                return;
+            }
             p.view.source = !p.view.source;
             self.editor.set_source_mode(p.view.source);
             self.editor.focus();
@@ -117,10 +124,10 @@ impl Notebook {
         if self.readonly {
             return Ok(());
         }
-        if self.note.is_some()
+        if let Some(note) = &self.note
             && let Some(im) = ui.clipboard_image()
         {
-            let link = files::paste_png(&self.root, &im.into_png())?;
+            let link = files::paste_png(&self.root, &note.id, &im.into_png())?;
             self.editor.insert(&format!("\n{link}\n"));
         } else {
             self.editor.paste();
@@ -129,6 +136,10 @@ impl Notebook {
     }
     fn frame(&mut self, ui: &mut Ui<'_>) -> R {
         self.platform.attach(ui);
+        if self.panel.is_none() && !self.queue.is_empty() {
+            self.advance_queue()?;
+            ui.request_repaint();
+        }
         self.track_visit();
         self.editor.set_appearance(colors(ui).dark);
         self.search.poll()?;
@@ -181,6 +192,13 @@ impl Notebook {
                     match ch.to_ascii_lowercase() {
                         'b' if key.mods.shift => self.toggle_sidebar(),
                         'f' if key.mods.shift => self.set_pane(Pane::Search),
+                        'g' if self
+                            .page()
+                            .is_some_and(|p| matches!(p.mode, Some(OpenMode::Hex(_)))) =>
+                        {
+                            self.offset_input.clear();
+                            self.panel = Some(Panel::HexJump);
+                        }
                         'n' => self.compose(),
                         'f' if self.page().is_some() => self.panel = Some(Panel::Find),
                         's' => self.save()?,

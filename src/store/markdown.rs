@@ -1,0 +1,546 @@
+//! Disk-backed libraries use one UTF-8 Markdown file per saved revision. The
+//! digest is also the optimistic save token. A draft keeps its own base token
+//! across reindexing, restarts and backups.
+
+use super::*;
+use crate::files;
+use sha2::{Digest, Sha256};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Write};
+
+pub(super) const SCHEMA: &str = "
+    CREATE TABLE markdown (
+        note_id TEXT PRIMARY KEY NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        digest BLOB NOT NULL CHECK (length(digest)=32),
+        draft_base BLOB CHECK (length(draft_base)=32),
+        unavailable INTEGER NOT NULL DEFAULT 0
+    );
+";
+
+const CONFLICT: &str = "磁盘上的 Markdown 已被其他程序修改，未覆盖。请先另存草稿，再比较两版。";
+
+pub(super) fn root(path: &Path) -> Result<Option<PathBuf>> {
+    if path == Path::new(":memory:") {
+        return Ok(None);
+    }
+    let abs = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let plain = antheia_io::plain_path(&abs);
+    files::local(&plain)?;
+    Ok(Some(plain.parent().ok_or("缺少库目录")?.to_owned()))
+}
+
+fn reserved(name: &str) -> bool {
+    let head = name.split('.').next().unwrap_or_default().trim_end();
+    let key = head.nfkc().collect::<String>().to_ascii_uppercase();
+    matches!(
+        key.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$" | "CLOCK$"
+    ) || ["COM", "LPT"].iter().any(|&prefix| {
+        key.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    })
+}
+
+fn invalid(c: char) -> bool {
+    c.is_control() || r#"<>:"/\|?*"#.contains(c)
+}
+
+fn stem(title: &str) -> String {
+    let mut s: String = title
+        .trim()
+        .nfc()
+        .take(80)
+        .map(|c| if invalid(c) { '_' } else { c })
+        .collect();
+    s = s.trim_matches([' ', '.']).to_owned();
+    if s.is_empty() {
+        return "未命名".into();
+    }
+    if reserved(&s) {
+        s.insert(0, '_');
+    }
+    s
+}
+
+fn checked(root: &Path, name: &str) -> Result<PathBuf> {
+    if !name.ends_with(".md") || name.len() <= 3 || name.chars().any(invalid) || reserved(name) {
+        return Err("笔记文件名无效，请检查库索引".into());
+    }
+    Ok(root.join(name))
+}
+
+fn sha(text: &str) -> [u8; 32] {
+    Sha256::digest(text.as_bytes()).into()
+}
+
+fn read(path: &Path) -> Result<String> {
+    let mut body = String::new();
+    files::open_managed(path)?
+        .read_to_string(&mut body)
+        .map_err(|e| format!("无法读取 UTF-8 笔记 {}（{e}）", path.display()))?;
+    Ok(body)
+}
+
+fn flush(mut f: File, bytes: &[u8]) -> Result<()> {
+    f.write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .map_err(|e| format!("写入文件失败（{e}）"))
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    flush(
+        File::create_new(path).map_err(|e| format!("无法新建 {}（{e}）", path.display()))?,
+        bytes,
+    )
+}
+
+// Publish only fully flushed, verified UTF-8 text. The same directory keeps
+// the eventual move or replacement on one volume.
+fn staged<T>(root: &Path, body: &str, finish: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let tmp = root.join(format!(".{}.tmp", new_id()));
+    let output = File::create_new(&tmp).map_err(|e| e.to_string())?;
+    let result = flush(output, body.as_bytes()).and_then(|()| {
+        if read(&tmp)? != body {
+            return Err("笔记写入后校验失败".into());
+        }
+        finish(&tmp)
+    });
+    if result.is_err() || cfg!(not(windows)) {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+// Name allocation uses a no-replace move, never a check-then-truncate.
+// Also reserve names of unavailable documents, including trashed ones.
+fn publish(db: &Connection, root: &Path, title: &str, body: &str) -> Result<String> {
+    staged(root, body, |tmp| publish_new(db, root, title, tmp))
+}
+
+fn publish_new(db: &Connection, root: &Path, title: &str, tmp: &Path) -> Result<String> {
+    let stem = stem(title);
+    let mut used = db
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM markdown WHERE name=?1)")
+        .map_err(db_error)?;
+    for i in 1..=10000 {
+        let name = if i == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem} ({i}).md")
+        };
+        if used
+            .query_row([&name], |r| r.get::<_, bool>(0))
+            .map_err(db_error)?
+        {
+            continue;
+        }
+        let path = checked(root, &name)?;
+        if files::present(&path)? {
+            continue;
+        }
+        match files::move_new(tmp, &path) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("无法创建笔记 {name}（{e}）")),
+        }
+    }
+    Err("重名笔记过多，请更换标题".into())
+}
+
+pub(super) fn create(
+    db: &Connection,
+    root: &Path,
+    id: &str,
+    title: &str,
+    body: &str,
+) -> Result<()> {
+    let name = publish(db, root, title, body)?;
+    db.execute(
+        "INSERT INTO markdown(note_id,name,digest) VALUES(?1,?2,?3)",
+        params![id, name, sha(body).as_slice()],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+// The old handle prohibits other writers and renames on Windows. Only delete
+// this exact file after the transaction pointing at the new path has committed.
+// If interrupted earlier, an extra file may remain, but no old file is lost.
+pub(super) struct OldFile {
+    #[cfg(windows)]
+    file: File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+impl OldFile {
+    pub(super) fn remove(self) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_DISPOSITION_INFO, FileDispositionInfo, SetFileInformationByHandle,
+            };
+            let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: the owned handle has DELETE access and the sized input lives through the call.
+            // Failure only leaves a redundant copy, never remove a different file by name.
+            unsafe {
+                SetFileInformationByHandle(
+                    self.file.as_raw_handle(),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&info).cast(),
+                    std::mem::size_of_val(&info) as u32,
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = fs::remove_file(self.path);
+    }
+}
+
+fn guard(path: &Path, rename: bool, expected: &[u8; 32]) -> Result<File> {
+    files::regular(path, false)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_SHARE_DELETE,
+            FILE_SHARE_READ,
+        };
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if rename {
+            opts.access_mode(FILE_GENERIC_READ | DELETE)
+                .share_mode(FILE_SHARE_READ);
+        } else {
+            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = rename;
+    let mut original = opts
+        .open(path)
+        .map_err(|e| format!("笔记正在使用或无法访问，未覆盖（{e}）"))?;
+    let meta = original.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.permissions().readonly() {
+        return Err("笔记只读或类型异常，未覆盖".into());
+    }
+    let mut hash = Sha256::new();
+    io::copy(&mut original, &mut hash).map_err(|e| e.to_string())?;
+    if <[u8; 32]>::from(hash.finalize()) != *expected {
+        return Err(CONFLICT.into());
+    }
+    Ok(original)
+}
+
+pub(super) fn save(
+    db: &Connection,
+    root: &Path,
+    note: &Note,
+    previous_title: &str,
+) -> Result<Option<OldFile>> {
+    let (name, expected): (String, [u8; 32]) = db
+        .query_row(
+            "SELECT name,coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
+            [&note.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(db_error)?;
+    let path = checked(root, &name)?;
+    let rename = stem(previous_title) != stem(&note.title);
+    let original = guard(&path, rename, &expected)?;
+    let digest = sha(&note.body);
+    let next = if rename {
+        publish(db, root, &note.title, &note.body)?
+    } else {
+        name
+    };
+    db.execute(
+        "UPDATE markdown SET name=?2, digest=?3, draft_base=NULL, unavailable=0 WHERE note_id=?1",
+        params![note.id, next, digest.as_slice()],
+    )
+    .map_err(db_error)?;
+    if rename {
+        return Ok(Some(OldFile {
+            #[cfg(windows)]
+            file: original,
+            #[cfg(not(windows))]
+            path,
+        }));
+    }
+    if expected != digest {
+        staged(root, &note.body, |tmp| {
+            files::replace_checked(&path, tmp, &expected)
+        })?;
+    }
+    drop(original);
+    Ok(None)
+}
+
+pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
+    let root = root(path)?.ok_or("找不到原笔记库目录")?;
+    let snapshot = root.join(format!("library.v1-{}.sqlite", new_id()));
+    backup_sqlite(db, &snapshot)?;
+    // The v1 snapshot and original flat assets remain together. A failed
+    // migration leaves v1 authoritative. Retry never overwrites an orphan.
+    write(db, |tx| {
+        let version: u32 = tx
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .map_err(db_error)?;
+        if version != 1 {
+            return Err("库版本在迁移期间发生变化".into());
+        }
+        tx.execute_batch(SCHEMA).map_err(db_error)?;
+        for id in ids(tx)? {
+            files::validate_id(&id)?;
+            for draft in [false, true] {
+                let content: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT title, body FROM documents WHERE note_id=?1 AND draft=?2",
+                        params![id, draft],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(db_error)?;
+                let Some((title, old)) = content else {
+                    if draft {
+                        break;
+                    }
+                    return Err(format!("笔记 {id} 缺少已保存版本"));
+                };
+                let body = files::migrate_assets(&root, &id, &old)?;
+                if old != body {
+                    tx.execute(
+                        "UPDATE documents SET body=?3 WHERE note_id=?1 AND draft=?2",
+                        params![id, draft, body],
+                    )
+                    .map_err(db_error)?;
+                }
+                if draft {
+                    tx.execute(
+                        "UPDATE markdown SET draft_base=digest WHERE note_id=?1",
+                        [&id],
+                    )
+                    .map_err(db_error)?;
+                } else {
+                    create(tx, &root, &id, &title, &body)?;
+                }
+            }
+        }
+        tx.pragma_update(None, "user_version", VERSION)
+            .map_err(db_error)
+    })
+    .map_err(|reason| {
+        format!(
+            "旧版笔记库升级失败，原库快照位于 {}。{reason}",
+            snapshot.display()
+        )
+    })
+}
+
+fn ids(db: &Connection) -> Result<Vec<String>> {
+    db.prepare("SELECT id FROM notes ORDER BY id")
+        .map_err(db_error)?
+        .query_map([], |r| r.get(0))
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_error)
+}
+
+impl Store {
+    pub fn document_path(&self, id: &str) -> Result<PathBuf> {
+        let root = self.root.as_ref().ok_or("内存库没有磁盘文件")?;
+        let name: String = self
+            .library
+            .query_row("SELECT name FROM markdown WHERE note_id=?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_error)?
+            .ok_or("未找到笔记文件记录")?;
+        checked(root, &name)
+    }
+
+    pub fn document_id(&self, path: &Path) -> Result<Option<String>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        if !path
+            .parent()
+            .is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+        {
+            return Ok(None);
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return Ok(None);
+        };
+        self.library
+            .query_row("SELECT note_id FROM markdown WHERE name=?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_error)
+    }
+
+    /// A missing or invalid note should not prevent other notes from opening.
+    /// Do not silently promote a stale cached body to an authoritative file.
+    pub(super) fn index_files(&self, strict: bool) -> Result<()> {
+        if self.root.is_none() || self.local.is_none() {
+            return Ok(());
+        }
+        write(&self.library, |db| {
+            for id in ids(db)? {
+                self.refresh_saved(&id, strict)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn refresh_saved(&self, id: &str, strict: bool) -> Result<Option<String>> {
+        let body = match read(&self.document_path(id)?) {
+            Ok(body) => body,
+            Err(_) if !strict => {
+                self.library
+                    .execute(
+                        "UPDATE markdown SET unavailable=1 WHERE note_id=?1 AND unavailable=0",
+                        [id],
+                    )
+                    .map_err(db_error)?;
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let digest = sha(&body);
+        let (changed, unavailable, has_draft): (bool, bool, bool) = self.library.query_row(
+            "SELECT digest<>?2,unavailable,draft_base IS NOT NULL FROM markdown WHERE note_id=?1",
+            params![id,digest.as_slice()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).map_err(db_error)?;
+        if changed || unavailable {
+            self.library
+                .execute(
+                    "UPDATE markdown SET digest=?2, unavailable=0 WHERE note_id=?1",
+                    params![id, digest.as_slice()],
+                )
+                .map_err(db_error)?;
+        }
+        if changed {
+            self.library
+                .execute(
+                    "UPDATE documents SET body=?2,updated=?3 WHERE note_id=?1 AND draft=0",
+                    params![id, body, now()],
+                )
+                .map_err(db_error)?;
+            // A checkpoint may continue after an external edit. The original
+            // draft_base still prevents that checkpoint overwriting the file.
+            if !has_draft {
+                self.library
+                    .execute("UPDATE notes SET rev=rev+1 WHERE id=?1", [id])
+                    .map_err(db_error)?;
+            }
+        }
+        Ok(Some(body))
+    }
+
+    pub(super) fn read_saved(&self, note: &mut Note) -> Result<()> {
+        if self.local.is_none() {
+            note.body = read(&self.document_path(&note.id)?)?;
+        } else {
+            note.body = self.refresh_saved(&note.id, true)?.ok_or("笔记不可用")?;
+            note.rev = self
+                .library
+                .query_row("SELECT rev FROM notes WHERE id=?1", [&note.id], |r| {
+                    r.get(0)
+                })
+                .map_err(db_error)?;
+        }
+        Ok(())
+    }
+
+    /// Call after backup() into the same unpublished, empty staging directory.
+    /// Never accept a file that no longer corresponds to the indexed body.
+    pub fn backup_documents(&self, dest: &Path) -> Result<()> {
+        // Use the frozen database's mappings and digests even when another
+        // write took place between the SQLite backup and this copy.
+        let sqlite = dest.join("library.sqlite");
+        let snapshot = if files::present(&sqlite)? {
+            files::regular(&sqlite, false)?;
+            Some(Self::open_reader(&sqlite)?)
+        } else {
+            None
+        };
+        let index = snapshot.as_ref().unwrap_or(self);
+        let mut notes = Vec::new();
+        let mut paths = index
+            .library
+            .prepare(
+                "SELECT p.path FROM links l JOIN paths p ON p.id=l.tag_id
+             WHERE l.note_id=?1 AND l.draft=?2 ORDER BY l.position",
+            )
+            .map_err(db_error)?;
+        for id in ids(&index.library)? {
+            let (name, title, digest, deleted, draft): (
+                String,
+                String,
+                [u8; 32],
+                bool,
+                Option<String>,
+            ) = index
+                .library
+                .query_row(
+                    "SELECT m.name, s.title, m.digest, n.deleted_at IS NOT NULL, d.title
+                     FROM notes n JOIN markdown m ON m.note_id=n.id
+                     JOIN documents s ON s.note_id=n.id AND s.draft=0
+                     LEFT JOIN documents d ON d.note_id=n.id AND d.draft=1 WHERE n.id=?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .map_err(db_error)?;
+            let original = self.document_path(&id)?;
+            let copy = checked(dest, &name)?;
+            files::regular(&original, false)?;
+            let mut out = File::create_new(&copy).map_err(|e| format!("无法备份 {name}（{e}）"))?;
+            let hash = files::transfer(files::open_managed(&original)?, &mut out)
+                .map_err(|e| e.to_string())?;
+            out.sync_all().map_err(|e| e.to_string())?;
+            drop(out);
+            if hash
+                != files::transfer(files::open_managed(&copy)?, io::sink())
+                    .map_err(|e| e.to_string())?
+                || hash != format!("{:x}", sha2::digest::Output::<Sha256>::from(digest))
+            {
+                return Err(format!("备份期间文件发生变化或校验失败（{name}），请重试"));
+            }
+            let mut tags = |draft: bool| -> Result<Vec<String>> {
+                paths
+                    .query_map(params![id, draft], |r| r.get(0))
+                    .map_err(db_error)?
+                    .collect::<rusqlite::Result<_>>()
+                    .map_err(db_error)
+            };
+            let saved = tags(false)?;
+            let working = match draft {
+                Some(title) => Some(serde_json::json!({"title":title,"tags":tags(true)?})),
+                None => None,
+            };
+            notes.push(serde_json::json!({
+                "id":id,"file":name,"title":title,"tags":saved,
+                "trashed":deleted,"sha256":hash,"draft":working,
+            }));
+        }
+        let tags = index
+            .tags()?
+            .into_iter()
+            .map(|tag| {
+                serde_json::json!({
+                    "id":tag.id, "path":tag.path,
+                })
+            })
+            .collect::<Vec<_>>();
+        let doc =
+            serde_json::json!({"format":"qinote-documents","version":1,"tags":tags,"notes":notes});
+        let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
+        write_new(&dest.join("documents.json"), &bytes)
+    }
+}

@@ -91,7 +91,8 @@ $zipPath = Join-Path $dist "QiNote-$Version-win-x64.zip"
 # Keep an open workspace and its matching documents intact. Never restart a user's app.
 $output = $dist
 $active = @(Get-Process -Name qinote -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ })
-if ($active -contains (Join-Path $output 'qinote.exe')) {
+# A previous version may run from a versioned subdirectory as well.
+if ($active | Where-Object { $_.StartsWith("$dist\", [StringComparison]::OrdinalIgnoreCase) }) {
     $output = Join-Path $dist "QiNote-$Version-win-x64"
     if ($active -contains (Join-Path $output 'qinote.exe')) {
         $fingerprint = [Convert]::ToHexString([SHA256]::HashData($files['qinote.exe'])).Substring(0,12)

@@ -19,7 +19,11 @@ impl Notebook {
             Panel::Rename(_) => "重命名或移动标签",
             Panel::Remove(_) => "移除标签",
             Panel::Trash(_) => "移到回收站",
+            Panel::Close if self.page().is_some_and(|p| p.path.is_some()) => "关闭前复制到笔记库？",
             Panel::Close => "保存修改吗？",
+            Panel::OpenAs(_) => "选择打开方式",
+            Panel::ChangeView(_) => "先保存当前修改？",
+            Panel::HexJump => "转到字节偏移",
             Panel::Info(s, _) => s.as_str(),
             Panel::Error(_) => "操作未完成",
             Panel::Context => "编辑",
@@ -44,6 +48,48 @@ impl Notebook {
             click
         };
         match &panel {
+            Panel::OpenAs(path) => {
+                let size = fs::metadata(path).map(|m| m.len()).unwrap_or_default();
+                ui.text(path.file_name().unwrap_or_default().to_string_lossy())
+                    .text_size(15)
+                    .text_color(t.text)
+                    .w_fill()
+                    .truncate();
+                caption(ui, &format!("{size} 字节 · 仅查看或编辑内容，不运行文件"));
+                if files::is_image(path) && choice(ui, "图片预览", I::Image, "只读") {
+                    self.open_as(path.clone(), OpenMode::Image)?;
+                }
+                if choice(ui, "以十六进制打开", I::Braces, "分页查看和编辑") {
+                    self.open_as(path.clone(), OpenMode::Hex(0))?;
+                }
+                if choice(ui, "以文本打开", I::FileText, "必要时只读预览") {
+                    self.open_as(path.clone(), OpenMode::Text)?;
+                }
+                choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::ChangeView(mode) => {
+                caption(ui, "切换前需将修改保存到原文件，也可取消并继续编辑。");
+                if choice(ui, "保存到原位置并切换", I::Save, "") {
+                    self.save()?;
+                    self.apply_view(*mode)?;
+                }
+                choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::HexJump => {
+                enter |= ui
+                    .text_input(&mut self.offset_input)
+                    .placeholder("偏移量，例如 4096 或 0x1000")
+                    .autofocus()
+                    .w_fill()
+                    .submitted();
+                if let Some(f) = self.page().and_then(|p| p.file.as_ref()) {
+                    caption(ui, &format!("文件大小 {} 字节，起始偏移为 0。", f.size()));
+                }
+                if !dismiss && (button(ui, "转到", I::ArrowRight, true) || enter) {
+                    self.goto_offset()?;
+                    dismiss = true;
+                }
+            }
             Panel::Switcher => {
                 let mut activate = None;
                 ui.list(self.session.pages.len())
@@ -157,6 +203,23 @@ impl Notebook {
             Panel::Note(id) => {
                 if choice(ui, "在新标签页中打开", I::FilePlus, "") {
                     self.open_note(id.clone(), true)?;
+                }
+                if choice(ui, "在资源管理器中显示", I::FileText, ".md") {
+                    reveal(&self.store.document_path(id)?)?;
+                }
+                if choice(ui, "打开附件文件夹", I::FolderOpen, "") {
+                    if self.root.join("assets").join(id).exists() {
+                        let dir = files::asset_dir(&self.root, id)?;
+                        Command::new("explorer.exe")
+                            .arg(dir)
+                            .spawn()
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        next = Some(Panel::Info(
+                            "附件".into(),
+                            "这篇笔记还没有单独的附件文件夹。".into(),
+                        ));
+                    }
                 }
                 if self.notes.iter().any(|n| &n.id == id && n.deleted) {
                     if choice(ui, "还原笔记", I::Undo, "") {
@@ -290,6 +353,66 @@ impl Notebook {
                     self.trash(id, false)?;
                 }
             }
+            Panel::Close if self.page().is_some_and(|p| p.path.is_some()) => {
+                let page = self.page().unwrap();
+                let editable_text = page.plain_text();
+                let dirty = self.dirty();
+                let missing = self.missing;
+                ui.text(&page.title)
+                    .text_size(15)
+                    .text_color(t.text)
+                    .w_fill()
+                    .truncate();
+                caption(
+                    ui,
+                    if missing {
+                        "文件暂时无法打开。"
+                    } else if dirty {
+                        "有未保存的修改。直接收录不会改写原文件。"
+                    } else {
+                        "副本与原文件相互独立，原件保留在原位置。"
+                    },
+                );
+                if !missing && dirty && choice(ui, "保存到原位置", I::Save, "再选择是否收录")
+                {
+                    self.save()?;
+                    next = Some(Panel::Close);
+                }
+                if !missing
+                    && editable_text
+                    && choice(ui, "复制当前内容为笔记并关闭", I::FilePlus, "Markdown")
+                {
+                    self.collect_current(false)?;
+                }
+                if !missing
+                    && (!editable_text || !dirty)
+                    && choice(
+                        ui,
+                        if dirty {
+                            "复制修改后的完整文件并关闭"
+                        } else {
+                            "复制原文件为附件并关闭"
+                        },
+                        I::Paperclip,
+                        "",
+                    )
+                {
+                    self.collect_current(true)?;
+                }
+                if choice(
+                    ui,
+                    if dirty {
+                        "丢弃修改，不复制并关闭"
+                    } else {
+                        "不复制，直接关闭"
+                    },
+                    I::Close,
+                    "",
+                ) {
+                    self.close(true)?;
+                }
+                choice(ui, "取消", I::ArrowLeft, "Esc");
+            }
             Panel::Close => {
                 if let Some(p) = self.page() {
                     caption(ui, &p.title);
@@ -320,7 +443,7 @@ impl Notebook {
         let rows = match &panel {
             Panel::Menu | Panel::Format => 9,
             Panel::Tag(_) => 4,
-            Panel::Note(_) => 3,
+            Panel::Note(_) => 5,
             Panel::Switcher => self.session.pages.len().min(10),
             Panel::TabActions(_) => 2,
             _ => 5,

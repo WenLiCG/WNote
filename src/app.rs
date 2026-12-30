@@ -13,9 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod outside;
 #[cfg(test)]
 mod tests;
 mod ui;
+use outside::OpenMode;
 
 type R<T = ()> = Result<T, String>;
 const DB: &str = "library.sqlite";
@@ -36,6 +38,8 @@ struct Page {
     pinned: bool,
     path: Option<PathBuf>,
     file: Option<files::External>,
+    #[serde(default)]
+    mode: Option<OpenMode>,
     draft: Option<String>,
     view: View,
 }
@@ -105,6 +109,9 @@ impl Scope {
 #[derive(Clone)]
 enum Panel {
     TabActions(usize),
+    OpenAs(PathBuf),
+    ChangeView(OpenMode),
+    HexJump,
     Switcher,
     Format,
     Note(String),
@@ -199,6 +206,8 @@ struct Notebook {
     chrome: ui::Workspace,
     needle: String,
     toast: Option<(Instant, String)>,
+    queue: std::collections::VecDeque<PathBuf>,
+    offset_input: String,
 }
 impl Notebook {
     fn open(root: PathBuf, platform: Platform) -> R<Self> {
@@ -251,6 +260,8 @@ impl Notebook {
             chrome: ui::Workspace::default(),
             needle: String::new(),
             toast: None,
+            queue: Default::default(),
+            offset_input: String::new(),
         };
         nb.load_current();
         Ok(nb)
@@ -280,6 +291,7 @@ impl Notebook {
         Ok(())
     }
     fn load_current(&mut self) {
+        self.chrome.hex_grid = false;
         self.note = None;
         self.readonly = false;
         self.missing = false;
@@ -292,7 +304,7 @@ impl Notebook {
         let path = page
             .path
             .clone()
-            .unwrap_or_else(|| self.root.join(format!("{}.md", page.id)));
+            .or_else(|| self.store.document_path(&page.id).ok());
         let result = if page.path.is_none() {
             self.store.load(&page.id).map(|mut note| {
                 page.title = note.title.clone();
@@ -301,28 +313,10 @@ impl Notebook {
                 self.note = Some(note);
                 text
             })
-        } else if let Some(draft) = &page.draft {
-            Ok(draft.clone())
-        } else if files::is_text(&path) {
-            files::open_external(&path).map(|(text, ext)| {
-                page.file = Some(ext);
-                text
-            })
         } else {
-            self.readonly = true;
-            fs::metadata(&path).map_err(|e| e.to_string()).map(|m| {
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                if files::is_image(&path) && !name.contains(['<', '>', '\n']) {
-                    format!(
-                        "![图片](<{}>)",
-                        name.replace('%', "%25").replace('#', "%23")
-                    )
-                } else {
-                    format!(
-                        "## 文件信息\n\n    {name}\n\n{} 字节\n\n使用上方的文件夹按钮定位原件。",
-                        m.len()
-                    )
-                }
+            page.external_contents(&self.root).map(|(text, readonly)| {
+                self.readonly = readonly;
+                text
             })
         };
         let text = result.unwrap_or_else(|e| {
@@ -330,11 +324,12 @@ impl Notebook {
             self.missing = true;
             format!("## 暂时无法打开\n\n    {e}\n\n可重新打开文件，或关闭这个标签页。")
         });
+        self.chrome.hex_grid =
+            !self.missing && page.draft.is_none() && matches!(page.mode, Some(OpenMode::Hex(_)));
         let v = &page.view;
-        let mut editor = Editor::new(&text, Some(path));
-
-        editor.set_font_size(self.session.zoom as f32);
-        editor.set_source_mode(v.source);
+        let mut editor = Editor::new(&text, path);
+        editor.set_font_size(page.font_size(self.session.zoom));
+        editor.set_source_mode(!self.missing && (page.force_source() || v.source));
         editor.set_readonly(self.readonly);
         editor.restore(
             text.floor_char_boundary(v.anchor.min(text.len())),
@@ -426,6 +421,7 @@ impl Notebook {
             .map(|i| i + head)
             .or_else(|| text.find(&self.needle));
         if let Some(i) = found {
+            self.chrome.hex_grid = false;
             self.editor.select_range(i..i + self.needle.len());
             self.editor.focus();
         } else {
@@ -449,9 +445,12 @@ impl Notebook {
         } else {
             let p = &mut self.session.pages[self.session.active];
             let file = p.file.as_mut().ok_or("外部文件记录不完整，请另存副本")?;
-            if file.path.starts_with(self.root.join("assets")) {
-                return Err("请先复制附件到库外编辑".into());
-            }
+            outside::check_writable(
+                &self.root,
+                &self.store,
+                p.path.as_deref().ok_or("没有原文件路径")?,
+                file,
+            )?;
             files::save_external(file, p.draft.as_deref().ok_or("草稿不存在")?)?;
             p.draft = None;
             self.session_write()?;
@@ -513,30 +512,6 @@ impl Notebook {
             ..Default::default()
         })
     }
-    fn external(&mut self, path: PathBuf) -> R {
-        if path.to_string_lossy().starts_with("\\\\") || !path.is_file() {
-            return Err("请选择本地文件".into());
-        }
-        let full = fs::canonicalize(&path).map_err(|e| e.to_string())?;
-        if let Ok(dir) = fs::canonicalize(self.root.join("assets"))
-            && full.starts_with(dir)
-        {
-            return Err("库内附件只读，请先将副本存到库外。".into());
-        }
-        let id = full.to_str().ok_or("路径无法转换")?.to_lowercase();
-        let title = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        self.open_page(Page {
-            id,
-            title,
-            path: Some(path),
-            pinned: true,
-            ..Default::default()
-        })
-    }
     fn close(&mut self, discard: bool) -> R {
         self.flush()?;
         if let Some(n) = &self.note
@@ -558,7 +533,7 @@ impl Notebook {
     }
     fn request_close(&mut self, i: usize) -> R {
         self.activate(i)?;
-        if !self.readonly && self.dirty() {
+        if self.page().is_some_and(|p| p.path.is_some()) || (!self.readonly && self.dirty()) {
             self.panel = Some(Panel::Close);
             Ok(())
         } else {

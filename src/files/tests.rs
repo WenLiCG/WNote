@@ -79,17 +79,26 @@ fn href(markdown: &str) -> &str {
 #[test]
 fn attachment_copy_deduplicates_and_rejects_path_escape() {
     let dir = TestDir::new();
+    let id = unique_id();
+    assert!(asset_dir(&dir.0, &id).is_err());
+    assert!(!dir.0.join("assets").exists());
     let path = dir.0.join("[检测] 结果.PDF");
     fs::write(&path, b"%PDF-local-source").unwrap();
-    let link = attach(&dir.0, &path).unwrap();
-    assert!(link.starts_with(r"[\[检测\] 结果.PDF](assets/"));
-    assert_eq!(attach(&dir.0, &path).unwrap(), link);
+    let link = attach(&dir.0, &id, &path).unwrap();
+    assert!(link.starts_with(&format!(r"[\[检测\] 结果.PDF](assets/{id}/")));
+    assert_eq!(attach(&dir.0, &id, &path).unwrap(), link);
+    assert_eq!(
+        attach_bytes(&dir.0, &id, &path, b"%PDF-local-source").unwrap(),
+        link
+    );
     let stored = asset_path(&dir.0, href(&link)).unwrap();
     assert_ne!(path, stored);
     assert_eq!(fs::read(&stored).unwrap(), b"%PDF-local-source");
-    assert_eq!(fs::read_dir(dir.0.join("assets")).unwrap().count(), 1);
+    let folder = asset_dir(&dir.0, &id).unwrap();
+    assert_eq!(stored.parent(), Some(folder.as_path()));
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
     fs::write(&stored, "已损坏").unwrap();
-    assert!(attach(&dir.0, &path).is_err());
+    assert!(attach(&dir.0, &id, &path).is_err());
     assert_eq!(fs::read_to_string(stored).unwrap(), "已损坏");
     for url in [
         "assets/../library.sqlite",
@@ -99,6 +108,136 @@ fn attachment_copy_deduplicates_and_rejects_path_escape() {
     ] {
         assert!(asset_path(&dir.0, url).is_err());
     }
+    for bad_id in [
+        "",
+        "..",
+        "a/b",
+        r"..\escape",
+        "0iiiiiiiiiiiiiiiiiiiiiiiii",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzz",
+    ] {
+        assert!(asset_dir(&dir.0, bad_id).is_err());
+        assert!(attach_bytes(&dir.0, bad_id, &path, b"test").is_err());
+        assert!(asset_path(&dir.0, &href(&link).replace(&id, bad_id)).is_err());
+    }
+    for tail in ["/more", ":stream", ".bat", "."] {
+        assert!(asset_path(&dir.0, &format!("{}{tail}", href(&link))).is_err());
+    }
+}
+
+#[test]
+fn publish_handles_long_paths_and_cannot_clobber_another_file() {
+    let dir = TestDir::new();
+    let root = dir.0.join("a".repeat(105)).join("文".repeat(80));
+    fs::create_dir_all(&root).unwrap();
+    let id = unique_id();
+    let link = attach_bytes(&root, &id, Path::new("附件.bin"), b"original").unwrap();
+    let asset = asset_path(&root, href(&link)).unwrap();
+    let pending = asset.with_file_name("temporary");
+    fs::write(&pending, "replacement").unwrap();
+    assert!(move_new(&pending, &asset).is_err());
+    assert_eq!(fs::read(&asset).unwrap(), b"original");
+    assert_eq!(fs::read(&pending).unwrap(), b"replacement");
+}
+
+#[test]
+fn migration_changes_only_live_destinations_and_preserves_shared_sources() {
+    let dir = TestDir::new();
+    let root = &dir.0;
+    fs::create_dir(root.join("assets")).unwrap();
+    let filename = format!("{:x}.png", Sha256::digest(b"legacy"));
+    let old = format!("assets/{filename}");
+    fs::write(root.join(&old), b"legacy").unwrap();
+    let example = format!("示例 {old}\n\n`![图]({old})`\n\n```md\n[样例]({old})\n```");
+    let body = |url: &str| {
+        format!(
+            "---\nnote: '[引用]({old})'\n---\n\n{example}\n\n![{old}](<./{url}> \"{old}\") [图][source] [图][source]\n\n[source]: {url}\n"
+        )
+    };
+    for id in [unique_id(), unique_id()] {
+        let migrated = migrate_assets(root, &id, &body(&old)).unwrap();
+        let new = format!("assets/{id}/{filename}");
+        assert_eq!(migrated, body(&new));
+        assert_eq!(migrate_assets(root, &id, &migrated).unwrap(), migrated);
+        assert_eq!(
+            fs::read(asset_path(root, &new).unwrap()).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(
+            fs::read(asset_path(root, &old).unwrap()).unwrap(),
+            b"legacy"
+        );
+        assert_eq!(
+            fs::read_dir(asset_dir(root, &id).unwrap()).unwrap().count(),
+            1
+        );
+    }
+    let broken = unique_id();
+    fs::write(root.join(&old), "损坏").unwrap();
+    assert_eq!(
+        migrate_assets(root, &broken, &body(&old)).unwrap(),
+        body(&old)
+    );
+    fs::remove_file(root.join(&old)).unwrap();
+    assert_eq!(
+        migrate_assets(root, &broken, &body(&old)).unwrap(),
+        body(&old)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn managed_folders_refuse_junctions_at_either_level() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+    let dir = TestDir::new();
+    let id = unique_id();
+    let root = &dir.0;
+    let folder = root.join("assets");
+    let outside = root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::create_dir(&folder).unwrap();
+    let name = format!("{:x}.bin", Sha256::digest(b"original"));
+    fs::write(outside.join(&name), b"original").unwrap();
+    // mklink /J works without the developer-mode privilege for symbolic links.
+    let link = |alias: &str| {
+        let result = Command::new("cmd.exe")
+            .current_dir(root)
+            .args(["/d", "/c", "mklink", "/J", alias, "outside"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    link(&format!(r"assets\{id}"));
+    assert!(asset_dir(root, &id).is_err());
+    assert!(asset_path(root, &format!("assets/{id}/{name}")).is_err());
+    assert!(attach_bytes(root, &id, Path::new("x"), b"no").is_err());
+    fs::remove_dir(folder.join(&id)).unwrap();
+    fs::remove_dir(&folder).unwrap();
+    link("assets");
+    assert!(asset_path(root, &format!("assets/{name}")).is_err());
+    assert!(attach_bytes(root, &id, Path::new("x"), b"no").is_err());
+    fs::remove_dir(&folder).unwrap();
+    assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
+}
+
+#[test]
+fn recognizes_common_text_formats_separately_from_markdown() {
+    for file in ["X.MD", "x.markdown", "x.mdown"] {
+        assert!(is_markdown(Path::new(file)) && is_text(Path::new(file)));
+    }
+    for file in [
+        "index.HTML",
+        "表格.csv",
+        "notes.txt",
+        "main.rs",
+        "data.json",
+    ] {
+        assert!(is_text(Path::new(file)) && !is_markdown(Path::new(file)));
+    }
+    assert!(!is_text(Path::new("x.xlsx")));
 }
 
 fn note(text: &str, id: &str) -> ExportNote {
@@ -117,14 +256,17 @@ fn snapshot_preserves_metadata_and_exports_only_referenced_files() {
     let screenshot = dir.0.join("图片.png");
     image::RgbaImage::new(2, 2).save(&screenshot).unwrap();
     let png = fs::read(screenshot).unwrap();
-    let picture = paste_png(&dir.0, &png).unwrap();
-    assert!(picture.starts_with("![截图.png](assets/"));
-    assert!(paste_png(&dir.0, b"invalid").is_err());
+    let id = unique_id();
+    let picture = paste_png(&dir.0, &id, &png).unwrap();
+    assert!(picture.starts_with(&format!("![截图.png](assets/{id}/")));
+    assert!(paste_png(&dir.0, &id, b"invalid").is_err());
     let unlinked = dir.0.join("私人附件.txt");
     fs::write(&unlinked, "私有").unwrap();
-    let unused = attach(&dir.0, &unlinked).unwrap();
-    let other = format!("---\ntags: [自定义]\n---\n\n`{unused}`");
-    let docs = [note(&picture, "id1"), note(&other, "id2")];
+    let unused = attach(&dir.0, &id, &unlinked).unwrap();
+    let flat = format!("assets/{:x}.png", Sha256::digest(&png));
+    fs::write(dir.0.join(&flat), &png).unwrap();
+    let other = format!("---\ntags: [自定义]\n---\n\n`{unused}`\n\n{picture}\n\n[旧图]({flat})");
+    let docs = [note(&picture, &id), note(&other, &unique_id())];
     let dest = dir.0.join("导出");
     export(&dir.0, &dest, &docs).unwrap();
     let meta: serde_json::Value =
@@ -138,6 +280,8 @@ fn snapshot_preserves_metadata_and_exports_only_referenced_files() {
     assert_eq!(read(1), other);
     assert_eq!(records[1]["tags"][1], "待办");
     assert_eq!(records[1]["draft"], true);
+    assert_eq!(meta["assets"].as_array().unwrap().len(), 2);
+    assert_eq!(fs::read(asset_path(&dest, &flat).unwrap()).unwrap(), png);
     assert_eq!(
         fs::read(asset_path(&dest, href(&picture)).unwrap()).unwrap(),
         png

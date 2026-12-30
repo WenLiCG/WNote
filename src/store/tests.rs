@@ -214,3 +214,240 @@ fn foreign_database_is_never_adopted() {
     assert!(Store::open(&path).is_err());
     assert_eq!(fs::read(&path).unwrap(), before);
 }
+
+#[test]
+fn disk_create_checkpoint_save_and_retitle_never_replace_another_file() {
+    let sandbox = Sandbox::new();
+    let root = &sandbox.0;
+    let db = Store::open(&root.join("library.sqlite")).unwrap();
+    fs::write(root.join("文稿.md"), "用户已有文件").unwrap();
+    let id = new_id();
+    db.create_with_id(&id, "文稿", "# 内容\r\n", &["A".into()])
+        .unwrap();
+    assert!(db.create_with_id("../invalid", "文稿", "", &[]).is_err());
+    assert!(db.create_with_id(&id, "文稿", "", &[]).is_err());
+    let path = db.document_path(&id).unwrap();
+    assert_eq!(path.file_name().unwrap(), "文稿 (2).md");
+    assert_eq!(db.document_id(&path).unwrap().as_deref(), Some(id.as_str()));
+    assert_eq!(db.document_id(&root.join("文稿.md")).unwrap(), None);
+    assert_eq!(db.document_id(&root.join("sub/文稿 (2).md")).unwrap(), None);
+    let mut n = db.load(&id).unwrap();
+    n.body = "工作副本😀".into();
+    db.draft(&n).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "# 内容\r\n");
+    n.rev = db.save(&n).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), n.body);
+    n.title = "CON".into();
+    n.body = "改名".into();
+    db.save(&n).unwrap();
+    let renamed = db.document_path(&id).unwrap();
+    assert_eq!(renamed.file_name().unwrap(), "_CON.md");
+    assert_eq!(fs::read_to_string(&renamed).unwrap(), "改名");
+    assert!(!path.exists());
+    assert_eq!(
+        fs::read_to_string(root.join("文稿.md")).unwrap(),
+        "用户已有文件"
+    );
+    let other = db.create("../A:B*? ", "其他", &[]).unwrap();
+    let safe = db.document_path(&other).unwrap();
+    assert_eq!(safe.parent(), renamed.parent());
+    assert_eq!(safe.file_name().unwrap(), "_A_B__.md");
+}
+
+#[test]
+fn saved_file_is_authoritative_and_external_changes_cannot_displace_a_draft() {
+    let sandbox = Sandbox::new();
+    let db_path = sandbox.0.join("library.sqlite");
+    let db = Store::open(&db_path).unwrap();
+    let id = db.create("测试", "保存版本", &[]).unwrap();
+    let file = db.document_path(&id).unwrap();
+    let mut note = db.load(&id).unwrap();
+    fs::write(&file, "外部版本").unwrap();
+    assert!(db.save(&note).is_err());
+    note.body = "本机草稿".into();
+    db.draft(&note).unwrap();
+    drop(db);
+    let db = Store::open(&db_path).unwrap();
+    let mut draft = db.load(&id).unwrap();
+    assert!(draft.dirty);
+    assert_eq!(draft.body, "本机草稿");
+    draft.title = "试图改名".into();
+    assert!(db.save(&draft).is_err());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "外部版本");
+    assert!(!sandbox.0.join("试图改名.md").exists());
+    db.discard(&id).unwrap();
+    assert!(db.save(&draft).is_err());
+    assert_eq!(db.load(&id).unwrap().body, "外部版本");
+    assert_eq!(db.search("外部版本").unwrap(), [id.as_str()]);
+    fs::write(&file, "新正文").unwrap();
+    assert_eq!(db.load(&id).unwrap().body, "新正文");
+    assert_eq!(db.search("新正文").unwrap(), [id.as_str()]);
+    drop(db);
+    fs::write(&file, "关闭后的改动").unwrap();
+    let db = Store::open(&db_path).unwrap();
+    assert_eq!(db.search("关闭后的改动").unwrap(), [id.as_str()]);
+    assert!(db.search("新正文").unwrap().is_empty());
+}
+
+#[test]
+fn missing_or_invalid_markdown_does_not_block_other_notes_or_recreate_the_original() {
+    let sandbox = Sandbox::new();
+    let db_path = sandbox.0.join("library.sqlite");
+    let db = Store::open(&db_path).unwrap();
+    let lost = db.create("丢失", "旧缓存", &[]).unwrap();
+    let good = db.create("正常", "仍可阅读", &[]).unwrap();
+    let path = db.document_path(&lost).unwrap();
+    let mut n = db.load(&lost).unwrap();
+    fs::remove_file(&path).unwrap();
+    drop(db);
+    let db = Store::open(&db_path).unwrap();
+    assert!(db.load(&lost).is_err());
+    assert!(db.search("旧缓存").unwrap().is_empty());
+    assert_eq!(db.load(&good).unwrap().body, "仍可阅读");
+    n.body = "恢复草稿".into();
+    db.draft(&n).unwrap();
+    assert!(db.discard(&lost).is_err());
+    assert!(db.save(&n).is_err());
+    assert!(!path.exists());
+    fs::write(&path, [0xff, 0xfe]).unwrap();
+    assert!(db.discard(&lost).is_err());
+    assert!(db.backup(&sandbox.0.join("snapshot.sqlite")).is_err());
+    assert_eq!(db.load(&lost).unwrap().body, "恢复草稿");
+    assert_eq!(fs::read(&path).unwrap(), [0xff, 0xfe]);
+}
+
+fn legacy(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.pragma_update(None, "application_id", LIBRARY_ID)
+        .unwrap();
+    db.pragma_update(None, "user_version", 1).unwrap();
+    db
+}
+
+#[test]
+fn migration_keeps_flat_assets_v1_snapshot_tags_drafts_and_trash() {
+    use sha2::{Digest, Sha256};
+    let sandbox = Sandbox::new();
+    let root = &sandbox.0;
+    let db_path = root.join("library.sqlite");
+    let old = legacy(&db_path);
+    let id = new_id();
+    let asset = format!("{:x}.txt", Sha256::digest(b"asset"));
+    fs::create_dir(root.join("assets")).unwrap();
+    let flat = root.join("assets").join(&asset);
+    fs::write(&flat, "asset").unwrap();
+    fs::write(root.join("存档.md"), "独立原件").unwrap();
+    let body = format!("[附件](assets/{asset})");
+    old.execute("INSERT INTO notes(id,deleted_at) VALUES(?1,5)", [&id])
+        .unwrap();
+    put_document(&old, &id, false, "存档", &body, &["工作/已存".into()]).unwrap();
+    put_document(
+        &old,
+        &id,
+        true,
+        "草稿",
+        &format!("草稿\n{body}"),
+        &["工作/修改".into()],
+    )
+    .unwrap();
+    drop(old);
+    let db = Store::open(&db_path).unwrap();
+    let doc = db.load(&id).unwrap();
+    assert!(doc.deleted && doc.dirty);
+    assert_eq!(doc.tags, ["工作/修改"]);
+    let converted = format!("[附件](assets/{id}/{asset})");
+    assert_eq!(doc.body, format!("草稿\n{converted}"));
+    assert_eq!(
+        fs::read_to_string(root.join("存档.md")).unwrap(),
+        "独立原件"
+    );
+    assert_eq!(
+        fs::read_to_string(db.document_path(&id).unwrap()).unwrap(),
+        converted
+    );
+    assert_eq!(fs::read_to_string(&flat).unwrap(), "asset");
+    assert_eq!(
+        fs::read_to_string(root.join("assets").join(&id).join(&asset)).unwrap(),
+        "asset"
+    );
+    db.restore(&id).unwrap();
+    db.discard(&id).unwrap();
+    assert_eq!(db.load(&id).unwrap().tags, ["工作/已存"]);
+    drop(db);
+    let again = Store::open(&db_path).unwrap();
+    assert_eq!(again.load(&id).unwrap().body, converted);
+    let copies: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("library.v1-"))
+        .collect();
+    assert_eq!(copies.len(), 1);
+    let snapshot = Connection::open(copies[0].path()).unwrap();
+    let version: i32 = snapshot
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    let original: String = snapshot
+        .query_row("SELECT body FROM documents WHERE draft=0", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(original, body);
+}
+
+#[test]
+fn failed_migration_leaves_the_original_schema_and_contents() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.0.join("library.sqlite");
+    let old = legacy(&path);
+    old.execute("INSERT INTO notes(id) VALUES('not-a-ulid')", [])
+        .unwrap();
+    put_document(&old, "not-a-ulid", false, "标题", "原文", &[]).unwrap();
+    drop(old);
+    assert!(Store::open(&path).is_err());
+    let original = Connection::open(&path).unwrap();
+    let version: i32 = original
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 1);
+    assert!(original.prepare("SELECT * FROM markdown").is_err());
+    let body: String = original
+        .query_row("SELECT body FROM documents", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(body, "原文");
+}
+
+#[test]
+fn backup_maps_files_to_saved_tags_independently_of_the_draft() {
+    let sandbox = Sandbox::new();
+    let db = Store::open(&sandbox.0.join("library.sqlite")).unwrap();
+    let id = db.create("已存", "原文", &["分类/甲".into()]).unwrap();
+    let mut n = db.load(&id).unwrap();
+    n.tags = vec!["草稿/乙".into()];
+    db.draft(&n).unwrap();
+    db.trash(&id).unwrap();
+    db.create_tag("空标签").unwrap();
+    let dest = sandbox.0.join("备份");
+    fs::create_dir(&dest).unwrap();
+    db.backup(&dest.join("library.sqlite")).unwrap();
+    db.backup_documents(&dest).unwrap();
+    assert!(db.backup_documents(&dest).is_err());
+    let map: serde_json::Value =
+        serde_json::from_slice(&fs::read(dest.join("documents.json")).unwrap()).unwrap();
+    let item = &map["notes"][0];
+    assert_eq!(item["id"], id);
+    assert_eq!(item["file"], "已存.md");
+    assert_eq!(item["tags"][0], "分类/甲");
+    assert_eq!(item["draft"]["tags"][0], "草稿/乙");
+    assert_eq!(item["trashed"], true);
+    assert!(
+        map["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["path"] == "空标签")
+    );
+    assert_eq!(fs::read_to_string(dest.join("已存.md")).unwrap(), "原文");
+    let restored = Store::open(&dest.join("library.sqlite")).unwrap();
+    let note = restored.load(&id).unwrap();
+    assert!(note.dirty && note.deleted);
+}

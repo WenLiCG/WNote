@@ -580,3 +580,245 @@ fn tab_context_pin_drag_and_close() -> R {
     assert!(nb.editor.text().contains("草稿"));
     Ok(())
 }
+
+#[test]
+fn on_disk_notes_keep_assets_after_rename_and_external_open() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    nb.title = "英语学习".into();
+    nb.labels = "学习/英语".into();
+    nb.metadata(true)?;
+    let id = nb.note.as_ref().unwrap().id.clone();
+    let old = nb.store.document_path(&id)?;
+    assert_eq!(old.file_name().unwrap(), "英语学习.md");
+    let source = d.0.join("练习.pdf");
+    fs::write(&source, b"sample").unwrap();
+    let link = files::attach(&d.0, &id, &source)?;
+    nb.editor.insert(&format!("正文\n{link}"));
+    nb.flush()?;
+    assert_eq!(fs::read_to_string(&old).unwrap(), "");
+    nb.save()?;
+    let before = fs::read_to_string(&old).unwrap();
+    assert!(before.contains(&format!("assets/{id}/")));
+    assert_eq!(files::asset_dir(&d.0, &id)?.read_dir().unwrap().count(), 1);
+    nb.title = "英语口语".into();
+    nb.metadata(false)?;
+    nb.save()?;
+    let renamed = nb.store.document_path(&id)?;
+    assert!(!old.exists());
+    assert_eq!(renamed.file_name().unwrap(), "英语口语.md");
+    assert_eq!(fs::read_to_string(&renamed).unwrap(), before);
+    let count = nb.session.pages.len();
+    nb.external(renamed.clone())?;
+    assert_eq!(nb.session.pages.len(), count);
+    assert_eq!(nb.note.as_ref().unwrap().id, id);
+    assert!(nb.page().unwrap().path.is_none());
+    fs::write(&renamed, "外部修改").unwrap();
+    nb.editor.insert("尚未保存的输入");
+    assert!(nb.save().is_err());
+    assert_eq!(fs::read_to_string(&renamed).unwrap(), "外部修改");
+    assert!(nb.editor.text().contains("尚未保存的输入"));
+    Ok(())
+}
+
+#[test]
+fn collect_text_snapshot_and_keep_original() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let path = d.0.join("导入.html");
+    fs::write(&path, b"<p>old</p>\r\n").unwrap();
+    nb.external(path.clone())?;
+    assert_eq!(nb.page().unwrap().mode, Some(OpenMode::Text));
+    assert!(nb.page().unwrap().force_source());
+    nb.editor.select_all();
+    nb.editor.insert("<p>新版</p>\n");
+    nb.save()?;
+    let saved = fs::read_to_string(&path).unwrap();
+    assert_eq!(saved, "<p>新版</p>\r\n");
+    nb.editor.insert("副本独有");
+    nb.scope = Scope::branch("工作/资料");
+    nb.request_close(nb.session.active)?;
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    let snapshot = nb.editor.text();
+    let id = nb.collect_current(false)?;
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
+    assert_eq!(nb.store.load(&id)?.tags, ["工作/资料"]);
+    assert_eq!(
+        fs::read_to_string(nb.store.document_path(&id)?).unwrap(),
+        snapshot
+    );
+    assert_eq!(nb.session.pages.len(), 1);
+    nb.panel = None;
+    nb.external(path.clone())?;
+    nb.request_close(nb.session.active)?;
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    let copy = nb.collect_current(true)?;
+    let folder = files::asset_dir(&d.0, &copy)?;
+    let original = folder.read_dir().unwrap().next().unwrap().unwrap().path();
+    assert_eq!(fs::read(&original).unwrap(), saved.as_bytes());
+    assert!(
+        nb.store
+            .load(&copy)?
+            .body
+            .contains(&format!("assets/{copy}/"))
+    );
+    Ok(())
+}
+
+#[test]
+fn hex_save_draft_jump_and_collect_are_lossless() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let path = d.0.join("sample.bin");
+    let mut bytes: Vec<u8> = (0..8400).map(|i| (i % 249) as u8).collect();
+    fs::write(&path, &bytes).unwrap();
+    nb.external(path.clone())?;
+    assert!(matches!(nb.panel, Some(Panel::OpenAs(_))));
+    nb.panel = None;
+    nb.open_as(path.clone(), OpenMode::Hex(0))?;
+    assert!(nb.chrome.hex_grid);
+    nb.offset_input = "0x1009".into();
+    nb.goto_offset()?;
+    let (a, b, _) = nb.editor.position();
+    assert_eq!(
+        &nb.editor.text()[a.min(b)..a.max(b)],
+        format!("{:02X}", bytes[4105])
+    );
+    nb.editor.insert("FF");
+    nb.change_view(OpenMode::Hex(0))?;
+    assert!(matches!(nb.panel, Some(Panel::ChangeView(_))));
+    nb.flush()?;
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    drop(nb);
+    let mut nb = d.open();
+    assert!(nb.dirty());
+    assert_eq!(nb.page().unwrap().mode, Some(OpenMode::Hex(1)));
+    nb.save()?;
+    bytes[4105] = 255;
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    nb.change_view(OpenMode::Hex(2))?;
+    nb.select_hex_byte(0)?;
+    nb.editor.insert("A5");
+    nb.request_close(nb.session.active)?;
+    let copy = nb.collect_current(true)?;
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    bytes[8192] = 0xA5;
+    let file = files::asset_dir(&d.0, &copy)?
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(file).unwrap(), bytes);
+    Ok(())
+}
+
+#[test]
+fn dropped_binary_choices_and_external_close_dialog() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    let path = d.0.join("sample.bin");
+    let bytes: Vec<_> = (0..8247).map(|i| (i % 256) as u8).collect();
+    fs::write(&path, &bytes).unwrap();
+    ctx.input.pointer = Some((605., 24.));
+    ctx.input.dropped = vec![path.clone()];
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert!(matches!(nb.panel, Some(Panel::OpenAs(_))));
+    snapshot(&target, "open-as.png");
+    click(&mut ctx, &mut target, &mut nb, 540., 403.);
+    assert!(nb.chrome.hex_grid);
+    assert_eq!(nb.page().unwrap().mode, Some(OpenMode::Hex(0)));
+    snapshot(&target, "hex.png");
+    click(&mut ctx, &mut target, &mut nb, 415., 126.);
+    snapshot(&target, "hex-edit.png");
+    assert!(!nb.chrome.hex_grid);
+    assert_ne!(nb.editor.position().0, nb.editor.position().1);
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-w");
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    snapshot(&target, "collect-binary.png");
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    assert!(nb.panel.is_none());
+    assert_eq!(nb.session.pages.len(), 2);
+    let txt = d.0.join("示例.txt");
+    fs::write(&txt, "最初的内容").unwrap();
+    ctx.input.pointer = Some((604., 22.));
+    ctx.input.dropped = vec![txt.clone()];
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.editor.text(), "最初的内容");
+    ctx.input.pointer = None;
+    nb.editor.insert("这里有草稿");
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-w");
+    snapshot(&target, "collect-dirty.png");
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    assert_eq!(fs::read_to_string(&txt).unwrap(), "最初的内容");
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-s");
+    assert!(fs::read_to_string(&txt).unwrap().contains("这里有草稿"));
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-w");
+    snapshot(&target, "collect-text.png");
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    let count = nb.notes.len();
+    click(&mut ctx, &mut target, &mut nb, 516., 380.);
+    assert!(nb.panel.is_none());
+    assert_eq!(nb.session.pages.len(), 2);
+    assert_eq!(nb.notes.len(), count + 1);
+    assert_eq!(nb.page().unwrap().mode, Some(OpenMode::Hex(0)));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+    Ok(())
+}
+
+#[test]
+fn queued_drops_cancel_one_and_protect_binary_preview() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let first = d.0.join("a.exe");
+    let second = d.0.join("unknown");
+    let third = d.0.join("第二篇.md");
+    for p in [&first, &second] {
+        fs::write(p, b"\0\0\x01\xff").unwrap();
+    }
+    fs::write(&third, "# 文字").unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(true));
+    let mut target = cpui::Offscreen::with_fonts(840., 560., 1.5, &fonts().font_set()).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    ctx.input.pointer = Some((600., 24.));
+    ctx.input.dropped = vec![first.clone(), second.clone(), third.clone()];
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert!(matches!(&nb.panel,Some(Panel::OpenAs(p)) if p.ends_with("a.exe")));
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    assert!(matches!(&nb.panel,Some(Panel::OpenAs(p)) if p.ends_with("unknown")));
+    snapshot(&target, "binary-dark.png");
+    nb.panel = None;
+    nb.open_as(second.clone(), OpenMode::Text)?;
+    assert!(nb.readonly);
+    assert!(nb.page().unwrap().file.as_ref().unwrap().is_preview());
+    nb.save()?;
+    assert_eq!(fs::read(&second).unwrap(), b"\0\0\x01\xff");
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.session.pages.len(), 3);
+    assert_eq!(nb.editor.text(), "# 文字");
+    nb.activate(1)?;
+    nb.change_view(OpenMode::Hex(0))?;
+    ctx.input.pointer = None;
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    snapshot(&target, "hex-narrow.png");
+    Ok(())
+}
