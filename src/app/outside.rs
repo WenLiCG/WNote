@@ -253,7 +253,7 @@ impl Notebook {
 
     /// Create an independent note first. If any copy fails the external tab
     /// and its saved working copy are still available for a retry.
-    pub(super) fn collect_current(&mut self, as_file: bool) -> R<String> {
+    pub(super) fn collect_current(&mut self) -> R<String> {
         self.flush()?;
         let p = self.page().ok_or("没有活动文档")?;
         let path = p.path.as_ref().ok_or("仅限外部文件")?;
@@ -265,7 +265,7 @@ impl Notebook {
             Scope::Branch { paths, .. } => paths.clone(),
             _ => vec![],
         };
-        let (title, body) = if p.plain_text() && !as_file {
+        let (title, body) = if p.plain_text() {
             let stem = if files::is_markdown(path) {
                 path.file_stem()
                     .and_then(|s| s.to_str())
@@ -277,16 +277,13 @@ impl Notebook {
             // never causes arbitrary linked files on the machine to be harvested.
             (stem.to_owned(), self.editor.text())
         } else {
-            let link = if let Some(draft) = p.draft.as_deref() {
-                let file = p
-                    .file
-                    .as_ref()
-                    .filter(|f| f.is_hex())
-                    .ok_or("请先保存原文件或将当前内容收录为笔记。")?;
-                copy_hex(&self.root, &id, path, file, draft)?
-            } else {
-                files::attach(&self.root, &id, path)?
-            };
+            let file = p
+                .file
+                .as_ref()
+                .filter(|f| f.is_hex())
+                .ok_or("当前文件无法收录")?;
+            let draft = p.draft.as_deref().ok_or("没有待复制的修改")?;
+            let link = copy_hex(&self.root, &id, path, file, draft)?;
             (p.title.clone(), format!("{link}\n"))
         };
         self.store.create_with_id(&id, &title, &body, &tags)?;

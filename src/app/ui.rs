@@ -44,6 +44,7 @@ pub(super) struct Workspace {
     visits: Vec<String>,
     cursor: usize,
     focus_search: bool,
+    title_required: bool,
     folded: bool,
 }
 
@@ -94,9 +95,10 @@ impl Notebook {
         }
     }
     fn compose(&mut self) {
+        self.chrome.title_required = false;
         self.title.clear();
         self.labels = match &self.scope {
-            Scope::Branch { paths, .. } => paths.join("，"),
+            Scope::Branch { paths, .. } => tag_input::format(paths),
             _ => String::new(),
         };
         self.panel = Some(Panel::New);
@@ -105,8 +107,9 @@ impl Notebook {
         if let Some(n) = &self.note
             && !n.deleted
         {
+            self.chrome.title_required = false;
             self.title = n.title.clone();
-            self.labels = n.tags.join("，");
+            self.labels = tag_input::format(&n.tags);
             self.panel = Some(Panel::Properties);
         }
     }
@@ -207,6 +210,9 @@ impl Notebook {
                             action = Some(Action::Close(self.session.active))
                         }
                         'o' => ui.show_file_dialog("open", FileDialog::open_files()),
+                        'e' if key.mods.shift => {
+                            ui.show_file_dialog("export", FileDialog::open_folder());
+                        }
                         'e' => self.toggle_source(),
                         _ => {}
                     }

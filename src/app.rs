@@ -14,6 +14,7 @@ use std::{
 };
 
 mod outside;
+mod tag_input;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -533,7 +534,11 @@ impl Notebook {
     }
     fn request_close(&mut self, i: usize) -> R {
         self.activate(i)?;
-        if self.page().is_some_and(|p| p.path.is_some()) || (!self.readonly && self.dirty()) {
+        let prompt = match self.page() {
+            Some(p) if p.path.is_some() => self.dirty() || (!self.missing && p.plain_text()),
+            _ => !self.readonly && self.dirty(),
+        };
+        if prompt {
             self.panel = Some(Panel::Close);
             Ok(())
         } else {
@@ -545,13 +550,7 @@ impl Notebook {
         if title.is_empty() {
             return Err("请输入笔记标题".into());
         }
-        let tags: Vec<String> = self
-            .labels
-            .split([',', '，'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
+        let tags = tag_input::parse(&self.labels);
         self.flush()?;
         if new {
             let id = self.store.create(&title, "", &tags)?;

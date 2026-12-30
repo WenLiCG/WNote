@@ -337,7 +337,7 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
     snapshot(&target, "menu.png");
-    ctx.input.pointer = Some((147., 309.));
+    ctx.input.pointer = Some((147., 186.));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -390,6 +390,12 @@ fn workspace_shortcuts_and_session_upgrade() -> R {
     let mut ctx = cpui::Context::new(crate::winc::theme(false));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
+    }
+    for command in ["ctrl-o", "ctrl-shift-e"] {
+        ctx.input
+            .push_shortcut(cpui::Shortcut::parse(command).unwrap());
+        assert!(ctx.frame(&mut target, &mut nb).file_dialog.is_some());
+        assert!(nb.panel.is_none());
     }
     nb.editor.select_range(0..2);
     let old = nb.editor.text();
@@ -514,6 +520,12 @@ fn window_controls_theme_and_outline() {
     }
     let before = nb.editor.text();
     click(&mut ctx, &mut target, &mut nb, 245., 26.);
+    assert!(matches!(nb.panel, Some(Panel::New)));
+    assert_eq!(nb.session.workspace.mode, crate::winc::Mode::System);
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    click(&mut ctx, &mut target, &mut nb, 275., 26.);
+    assert!(matches!(nb.panel, Some(Panel::Menu)));
+    click(&mut ctx, &mut target, &mut nb, 147., 126.);
     assert_eq!(nb.session.workspace.mode, crate::winc::Mode::Dark);
     click(&mut ctx, &mut target, &mut nb, 118., 26.);
     let h = nb.editor.outline();
@@ -640,7 +652,7 @@ fn collect_text_snapshot_and_keep_original() -> R {
     nb.request_close(nb.session.active)?;
     assert!(matches!(nb.panel, Some(Panel::Close)));
     let snapshot = nb.editor.text();
-    let id = nb.collect_current(false)?;
+    let id = nb.collect_current()?;
     assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     assert_eq!(nb.store.load(&id)?.tags, ["工作/资料"]);
     assert_eq!(
@@ -652,16 +664,10 @@ fn collect_text_snapshot_and_keep_original() -> R {
     nb.external(path.clone())?;
     nb.request_close(nb.session.active)?;
     assert!(matches!(nb.panel, Some(Panel::Close)));
-    let copy = nb.collect_current(true)?;
-    let folder = files::asset_dir(&d.0, &copy)?;
-    let original = folder.read_dir().unwrap().next().unwrap().unwrap().path();
-    assert_eq!(fs::read(&original).unwrap(), saved.as_bytes());
-    assert!(
-        nb.store
-            .load(&copy)?
-            .body
-            .contains(&format!("assets/{copy}/"))
-    );
+    let copy = nb.collect_current()?;
+    assert_eq!(nb.store.load(&copy)?.body, "<p>新版</p>\n");
+    assert!(!d.0.join("assets").join(copy).exists());
+    assert_eq!(fs::read_to_string(&path).unwrap(), saved);
     Ok(())
 }
 
@@ -700,7 +706,7 @@ fn hex_save_draft_jump_and_collect_are_lossless() -> R {
     nb.select_hex_byte(0)?;
     nb.editor.insert("A5");
     nb.request_close(nb.session.active)?;
-    let copy = nb.collect_current(true)?;
+    let copy = nb.collect_current()?;
     assert_eq!(fs::read(&path).unwrap(), bytes);
     bytes[8192] = 0xA5;
     let file = files::asset_dir(&d.0, &copy)?
@@ -742,6 +748,13 @@ fn dropped_binary_choices_and_external_close_dialog() -> R {
     assert!(!nb.chrome.hex_grid);
     assert_ne!(nb.editor.position().0, nb.editor.position().1);
     shortcut(&mut ctx, &mut target, &mut nb, "ctrl-w");
+    assert!(nb.panel.is_none());
+    assert_eq!(nb.session.pages.len(), 1);
+    assert_eq!(nb.notes.len(), 1);
+    nb.open_as(path.clone(), OpenMode::Hex(0))?;
+    nb.select_hex_byte(0)?;
+    nb.editor.insert("FF");
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-w");
     assert!(matches!(nb.panel, Some(Panel::Close)));
     snapshot(&target, "collect-binary.png");
     shortcut(&mut ctx, &mut target, &mut nb, "escape");
@@ -768,12 +781,20 @@ fn dropped_binary_choices_and_external_close_dialog() -> R {
     snapshot(&target, "collect-text.png");
     assert!(matches!(nb.panel, Some(Panel::Close)));
     let count = nb.notes.len();
-    click(&mut ctx, &mut target, &mut nb, 516., 380.);
+    click(&mut ctx, &mut target, &mut nb, 516., 401.);
     assert!(nb.panel.is_none());
     assert_eq!(nb.session.pages.len(), 2);
     assert_eq!(nb.notes.len(), count + 1);
     assert_eq!(nb.page().unwrap().mode, Some(OpenMode::Hex(0)));
-    assert_eq!(fs::read(path).unwrap(), bytes);
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-w");
+    click(&mut ctx, &mut target, &mut nb, 501., 380.);
+    assert!(nb.panel.is_none());
+    assert_eq!(nb.session.pages.len(), 1);
+    assert_eq!(nb.notes.len(), count + 1);
+    let mut expected = bytes;
+    expected[0] = 0xff;
+    assert_eq!(fs::read(path).unwrap(), expected);
     Ok(())
 }
 
@@ -820,5 +841,167 @@ fn queued_drops_cancel_one_and_protect_binary_preview() -> R {
         ctx.frame(&mut target, &mut nb);
     }
     snapshot(&target, "hex-narrow.png");
+    Ok(())
+}
+
+#[test]
+fn missing_title_refocuses_without_losing_labels_or_creating_a_note() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 245., 26.);
+    click(&mut ctx, &mut target, &mut nb, 425., 433.);
+    let paths = "test 1/test2;test3";
+    ctx.input.text.push_str(paths);
+    ctx.frame(&mut target, &mut nb);
+    assert_eq!(nb.labels, paths);
+    click(&mut ctx, &mut target, &mut nb, 733., 474.);
+    assert!(matches!(nb.panel, Some(Panel::New)));
+    assert_eq!(nb.store.notes()?.len(), 1);
+    snapshot(&target, "title-required.png");
+    ctx.input.text.push_str("英语学习");
+    ctx.frame(&mut target, &mut nb);
+    assert_eq!(nb.title, "英语学习");
+    assert_eq!(nb.labels, paths);
+    shortcut(&mut ctx, &mut target, &mut nb, "enter");
+    assert!(nb.panel.is_none());
+    let n = nb.note.as_ref().unwrap();
+    assert_eq!(n.title, "英语学习");
+    assert_eq!(n.tags, ["test 1/test2", "test3"]);
+    assert!(nb.tags.iter().any(|t| t.path == "test3" && t.depth == 0));
+    assert!(
+        nb.tags
+            .iter()
+            .any(|t| t.path == "test 1/test2" && t.depth == 1)
+    );
+    let id = n.id.clone();
+    snapshot(&target, "root-tags.png");
+    click(&mut ctx, &mut target, &mut nb, 351., 62.);
+    assert!(matches!(nb.panel, Some(Panel::Properties)));
+    nb.title = "   ".into();
+    nb.labels = "test 1/test2;test 1/test3".into();
+    click(&mut ctx, &mut target, &mut nb, 465., 433.);
+    shortcut(&mut ctx, &mut target, &mut nb, "enter");
+    assert!(matches!(nb.panel, Some(Panel::Properties)));
+    assert_eq!(nb.store.load(&id)?.title, "英语学习");
+    assert_eq!(nb.labels, "test 1/test2;test 1/test3");
+    ctx.input.text.push_str("同级标签");
+    ctx.frame(&mut target, &mut nb);
+    assert_eq!(nb.title.trim(), "同级标签");
+    shortcut(&mut ctx, &mut target, &mut nb, "enter");
+    assert!(nb.panel.is_none());
+    nb.save()?;
+    let saved = nb.store.load(&id)?;
+    assert_eq!(saved.title, "同级标签");
+    assert_eq!(saved.tags, ["test 1/test2", "test 1/test3"]);
+    assert_eq!(nb.store.notes()?.len(), 2);
+    assert_eq!(
+        nb.tags.iter().find(|t| t.path == "test 1").unwrap().count,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn create_sibling_tags_from_sidebar_in_one_step() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 250., 62.);
+    assert!(matches!(nb.panel, Some(Panel::AddTag)));
+    ctx.input.text.push_str("test 1/test2;test 1/test3");
+    ctx.frame(&mut target, &mut nb);
+    shortcut(&mut ctx, &mut target, &mut nb, "enter");
+    assert!(nb.panel.is_none());
+    assert!(
+        matches!(&nb.scope, Scope::Branch{paths,..} if paths == &["test 1/test2", "test 1/test3"])
+    );
+    assert_eq!(
+        nb.tags
+            .iter()
+            .filter(|t| t.path.starts_with("test 1/") && t.depth == 1)
+            .count(),
+        2
+    );
+    assert!(
+        !nb.tags
+            .iter()
+            .any(|t| t.path == "test3" || t.path.contains(';'))
+    );
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-n");
+    assert_eq!(nb.labels, "test 1/test2; test 1/test3");
+    ctx.input.text.push_str("英语学习");
+    ctx.frame(&mut target, &mut nb);
+    shortcut(&mut ctx, &mut target, &mut nb, "enter");
+    assert_eq!(
+        nb.note.as_ref().unwrap().tags,
+        ["test 1/test2", "test 1/test3"]
+    );
+    snapshot(&target, "sibling-tags.png");
+    click(&mut ctx, &mut target, &mut nb, 275., 26.);
+    assert!(matches!(nb.panel, Some(Panel::Menu)));
+    snapshot(&target, "simple-menu.png");
+    Ok(())
+}
+
+#[test]
+fn tag_lists_keep_old_literal_separators_and_roll_back_invalid_batches() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    assert_eq!(
+        tag_input::parse("a/b; c 3； ， d/e, f ;"),
+        ["a/b", "c 3", "d/e", "f"]
+    );
+    let old = vec![r"老;标签/名；称".to_owned(), r"旧\分类".to_owned()];
+    let id = nb.store.create("旧标题", "原文", &old)?;
+    nb.open_note(id.clone(), false)?;
+    let ids = nb.store.create_tags(&old)?;
+    let mut labels = tag_input::format(&old);
+    labels.push_str(";新增");
+    nb.labels = labels;
+    nb.title = "新标题".into();
+    nb.metadata(false)?;
+    nb.save()?;
+    assert_eq!(
+        nb.store.load(&id)?.tags,
+        [old[0].as_str(), old[1].as_str(), "新增"]
+    );
+    assert_eq!(nb.store.create_tags(&old)?, ids);
+    assert!(
+        nb.store
+            .create_tags(&tag_input::parse("先建/子项;无效//标签"))
+            .is_err()
+    );
+    assert!(
+        !nb.store
+            .tags()?
+            .iter()
+            .any(|t| t.path == "先建" || t.path == "无效")
+    );
+    Ok(())
+}
+
+#[test]
+fn unmodified_non_text_files_close_without_importing() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let path = d.0.join("图.png");
+    fs::write(&path, b"\0\0\xff").unwrap();
+    for mode in [OpenMode::Image, OpenMode::Text, OpenMode::Hex(0)] {
+        nb.open_as(path.clone(), mode)?;
+        nb.request_close(nb.session.active)?;
+        assert!(nb.panel.is_none());
+        assert_eq!(nb.session.pages.len(), 1);
+        assert_eq!(nb.store.notes()?.len(), 1);
+    }
+    assert!(!d.0.join("assets").exists());
     Ok(())
 }

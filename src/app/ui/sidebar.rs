@@ -111,15 +111,8 @@ impl Notebook {
                     }
                 }
                 ui.spacer();
-                let mode = self.session.workspace.mode;
-                let glyph = match mode {
-                    winc::Mode::System => I::Monitor,
-                    winc::Mode::Dark => I::Moon,
-                    winc::Mode::Light => I::Sun,
-                };
-                let tip = format!("{} · 切换到{}", mode.label(), mode.next().label());
-                if glyph_button(ui, glyph, &tip, false, BUTTON).clicked() {
-                    self.cycle_theme(ui);
+                if glyph_button(ui, I::FilePlus, "新建笔记  Ctrl+N", false, BUTTON).clicked() {
+                    self.compose();
                 }
                 if glyph_button(ui, I::Menu, "主菜单", false, BUTTON).clicked() {
                     self.panel = Some(Panel::Menu);
@@ -142,9 +135,6 @@ impl Notebook {
                     .font_semibold();
                 caption(ui, " · 本地笔记");
                 ui.spacer();
-                if icon(ui, I::FilePlus, "新建笔记  Ctrl+N") {
-                    self.compose();
-                }
                 if icon(ui, I::Tag, "新建多层标签") {
                     self.chrome.folded = false;
                     self.title.clear();

@@ -138,22 +138,8 @@ impl Notebook {
                 }
             }
             Panel::Menu => {
-                if choice(ui, "新建笔记", I::FilePlus, "Ctrl+N") {
-                    self.compose();
-                    next = self.panel.clone();
-                }
-                if choice(ui, "搜索笔记", I::Search, "Ctrl+Shift+F") {
-                    self.set_pane(Pane::Search);
-                }
-                line(ui);
-                if choice(ui, "打开外部文件", I::FolderOpen, "Ctrl+O") {
-                    ui.show_file_dialog("open", FileDialog::open_files());
-                }
                 if choice(ui, "整库备份", I::Database, "含回收站与附件") {
                     ui.show_file_dialog("backup", FileDialog::open_folder());
-                }
-                if choice(ui, "导出 Markdown", I::Download, "当前版本与附件") {
-                    ui.show_file_dialog("export", FileDialog::open_folder());
                 }
                 if choice(ui, "查看本地库", I::HardDrive, "") {
                     reveal(&self.root.join(DB))?;
@@ -240,11 +226,11 @@ impl Notebook {
                 let t = self.tags.iter().find(|t| &t.id == id).ok_or("未找到标签")?;
                 caption(ui, &t.path);
                 if choice(ui, "新建子标签", I::Plus, "") {
-                    self.title = format!("{}/", t.path);
+                    self.title = format!("{}/", tag_input::escape(&t.path));
                     next = Some(Panel::AddTag);
                 }
                 if choice(ui, "重命名或移动", I::Edit, "") {
-                    self.title = t.path.clone();
+                    self.title = tag_input::escape(&t.path);
                     next = Some(Panel::Rename(id.clone()));
                 }
                 if choice(ui, "移除标签", I::Trash, "保留笔记") {
@@ -267,16 +253,29 @@ impl Notebook {
             Panel::New | Panel::Properties | Panel::AddTag | Panel::Rename(_) => {
                 let note = matches!(panel, Panel::New | Panel::Properties);
                 if note {
-                    caption(ui, "标题");
+                    if self.chrome.title_required && self.title.trim().is_empty() {
+                        ui.text("请输入笔记标题")
+                            .text_size(UI_FONT_SMALL)
+                            .text_color(t.error);
+                    } else {
+                        caption(ui, "标题");
+                    }
                 } else {
-                    caption(ui, "完整标签路径，用 / 分层");
+                    caption(
+                        ui,
+                        if matches!(panel, Panel::AddTag) {
+                            "用 / 分层，多个标签用分号分隔"
+                        } else {
+                            "完整标签路径，用 / 分层"
+                        },
+                    );
                     if let Panel::Rename(id) = &panel
                         && let Some(t) = self.tags.iter().find(|t| &t.id == id)
                     {
                         caption(ui, &format!("将连同子标签移动，涉及 {} 篇笔记", t.count));
                     }
                 }
-                enter |= ui
+                let title_input = ui
                     .text_input(&mut self.title)
                     .placeholder(if note {
                         "笔记标题"
@@ -285,12 +284,13 @@ impl Notebook {
                     })
                     .autofocus()
                     .w_fill()
-                    .submitted();
+                    .response();
+                enter |= title_input.submitted();
                 if note {
-                    caption(ui, "标签可留空，用 / 分层，逗号分隔多个标签");
+                    caption(ui, "标签可留空，用 / 分层，多个标签用分号分隔");
                     enter |= ui
                         .text_input(&mut self.labels)
-                        .placeholder("工作/项目甲，学习/资料")
+                        .placeholder("工作/项目甲; 学习/资料")
                         .w_fill()
                         .submitted();
                 }
@@ -312,22 +312,32 @@ impl Notebook {
                 });
                 if !dismiss && (submit || enter) {
                     if note {
+                        if self.title.trim().is_empty() {
+                            self.chrome.title_required = true;
+                            ui.focus(&title_input);
+                            ui.request_repaint();
+                            return Ok((false, None));
+                        }
                         self.metadata(matches!(panel, Panel::New))?;
                     } else {
                         self.flush()?;
-                        if self.title.contains([',', '，']) {
-                            return Err("单个标签不能包含逗号".into());
-                        }
-                        let id = if let Panel::Rename(id) = &panel {
-                            self.store.move_tag(id, &self.title)?;
-                            id.clone()
+                        let paths = tag_input::parse(&self.title);
+                        let ids = if let Panel::Rename(id) = &panel {
+                            let [path] = paths.as_slice() else {
+                                return Err("重命名时请输入一个完整标签路径".into());
+                            };
+                            self.store.move_tag(id, path)?;
+                            vec![id.clone()]
                         } else {
-                            self.store.create_tag(&self.title)?
+                            self.store.create_tags(&paths)?
                         };
                         self.refresh()?;
-                        if let Some(t) = self.tags.iter().find(|t| t.id == id) {
-                            self.scope = Scope::branch(&t.path);
-                        }
+                        let paths = ids
+                            .iter()
+                            .filter_map(|id| self.tags.iter().find(|t| &t.id == id))
+                            .map(|t| t.path.clone())
+                            .collect();
+                        self.scope = Scope::Branch { paths, any: false };
                     }
                     dismiss = true;
                 }
@@ -373,31 +383,29 @@ impl Notebook {
                         "副本与原文件相互独立，原件保留在原位置。"
                     },
                 );
-                if !missing && dirty && choice(ui, "保存到原位置", I::Save, "再选择是否收录")
-                {
-                    self.save()?;
-                    next = Some(Panel::Close);
+                if !missing && dirty && !self.readonly {
+                    if editable_text {
+                        if choice(ui, "保存到原位置", I::Save, "再选择是否收录") {
+                            self.save()?;
+                            next = Some(Panel::Close);
+                        }
+                    } else if choice(ui, "保存到原位置并关闭", I::Save, "") {
+                        self.save()?;
+                        self.close(false)?;
+                    }
                 }
                 if !missing
                     && editable_text
                     && choice(ui, "复制当前内容为笔记并关闭", I::FilePlus, "Markdown")
                 {
-                    self.collect_current(false)?;
+                    self.collect_current()?;
                 }
                 if !missing
-                    && (!editable_text || !dirty)
-                    && choice(
-                        ui,
-                        if dirty {
-                            "复制修改后的完整文件并关闭"
-                        } else {
-                            "复制原文件为附件并关闭"
-                        },
-                        I::Paperclip,
-                        "",
-                    )
+                    && !editable_text
+                    && dirty
+                    && choice(ui, "复制修改后的完整文件并关闭", I::Paperclip, "")
                 {
-                    self.collect_current(true)?;
+                    self.collect_current()?;
                 }
                 if choice(
                     ui,
@@ -441,7 +449,7 @@ impl Notebook {
         let menu = floating(&panel);
         let width = if menu { 248. } else { 416. };
         let rows = match &panel {
-            Panel::Menu | Panel::Format => 9,
+            Panel::Format => 9,
             Panel::Tag(_) => 4,
             Panel::Note(_) => 5,
             Panel::Switcher => self.session.pages.len().min(10),

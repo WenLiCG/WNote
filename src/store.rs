@@ -485,8 +485,27 @@ impl Store {
         .map_err(db_error)
     }
 
-    pub fn create_tag(&self, path: &str) -> Result<String> {
-        write(&self.library, |tx| ensure_path(tx, path))
+    // Resolve every requested path in one transaction, including shared parents.
+    pub fn create_tags(&self, paths: &[String]) -> Result<Vec<String>> {
+        if paths.is_empty() {
+            return Err("请输入标签路径".into());
+        }
+        write(&self.library, |tx| {
+            let mut ids = Vec::new();
+            for path in paths {
+                let id = ensure_path(tx, path)?;
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    #[cfg(test)]
+    fn create_tag(&self, path: &str) -> Result<String> {
+        self.create_tags(&[path.to_owned()])
+            .map(|mut ids| ids.remove(0))
     }
 
     pub fn move_tag(&self, id: &str, new_full_path: &str) -> Result<()> {
