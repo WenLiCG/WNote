@@ -11,6 +11,7 @@
 5. Windows 上实际运行 pwsh -File tools/update-winc.ps1 -Build 核对官方 dev，另跑 pwsh -File tools/update-winc.ps1 -Path "$env:LOCALAPPDATA\Codex\TreeNotes-P0\winc-ui" -Build 验证离线编译与打包。保留该上游 Git 检出用于离线复核，另存 Clippy 在本机项目专用 rustup 下，未修改用户全局工具链。工具自测 25 个断言、根项目常规测试 30 项和 release 含性能用例 31 项均通过。第一次 Clippy 发现解引用、路径前缀条件和单字符追加等四个旧提示，等价清理后 cargo clippy --locked --offline --no-deps --all-targets -- -D warnings 与 cargo fmt --check --package qinote 通过。
 6. 原有 dist/qinote.exe 0.1.0 仍有用户进程，未操作该进程和正式库，核对原 EXE 哈希未变。本次启动均指定隔离测试库。原生首次尝试取进程默认窗口时读到空标题，另一次关窗后又出现空标题句柄。改为枚举仅属于测试 PID 且标题包含 QiNote 的主窗口，按该句柄校验可见性后，关闭隐藏、重启唤回、会话文件与临时目录清理通过。在最终离线产物上复测通过。探测结束只终止本次测试实例，不能当作真实托盘菜单「退出」验收。入口与回退见 README。直接切换版本前先在旧程序整库备份并用 Ctrl+Q 退出。新版仍可读取旧库和会话。旧包保留在 dist/QiNote-0.1.0-win-x64.zip。未测试真实用户数据或实际降级。
 7. 本机交付 dist/QiNote-0.2.0-win-x64/qinote.exe（11,947,008 字节）及 dist/QiNote-0.2.0-win-x64.zip（6,273,366 字节，SHA-256 为 29F6D411ED9B737506B6CA5A3BD3C2E2AB980E9F1E080570EA68DF6F27EF255D）。三轮单独测试后补入验证记录，使用已编译的同一 EXE 重打包，再按字节比较 ZIP 和目录的 40 个文件，确认未打入笔记。dist/QiNote-0.2.0-light.png、dark、menu、outline、switcher 是用隔离合成库生成的界面预览，QA 摘要见 dist/QiNote-0.2.0-tests.txt。性能存在波动，500 篇下 10 KiB 切换中位 14.09–15.02 ms，高于旧版单轮 9.65 ms。10 KiB 输入中位 3.24–3.41 ms。1 MiB 密集文档仍有明显停顿。后续需同机交叉基准、真实 IME 与跨屏复核，切勿把数值更新当成 Winc IDE 功能合并。项目仍无 Git 远端或部署服务器，按约定仅提交本地 master。交付后保留工具与离线源码缓存。
+8. 实现与验证记录提交 5f88c5f。Git 工作树核对干净，未配置远端。测试实例的库、进程和 Winc 工具测试夹具已清理，只剩原有旧版程序。对项目外 %LOCALAPPDATA%\Codex\TreeNotes-P0\uiqa 中本轮生成的日志与离屏图按清单执行批量清理时，自动审核返回 blocked by policy，未提供更具体原因。复查保留 31 个文件共 1,614,871 字节，无库目录，不参与构建或交付。已另存交付所需的截图和脱敏测试摘要。
 
 ## 0.1.0 进展 · 2026-12-30
 
