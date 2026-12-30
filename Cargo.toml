@@ -1,0 +1,36 @@
+[package]
+name = "qinote"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+antheia-view = { path = "third_party/antheia/crates/antheia-view" }
+antheia-engine = { path = "third_party/antheia/crates/antheia-engine" }
+antheia-theme = { path = "third_party/antheia/crates/antheia-theme" }
+antheia-io = { path = "third_party/antheia/crates/antheia-io" }
+cpui = { path = "third_party/antheia/vendor/cpui/cpui", features = ["png","jpeg"] }
+rusqlite = { version = "0.37", features = ["bundled","backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ulid = "1"
+unicode-normalization = "0.1"
+memchr = "2"
+encoding_rs = "0.8"
+sha2 = "0.10"
+pulldown-cmark = { version = "0.13", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png","jpeg","gif","webp","bmp"] }
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation","Win32_Graphics_Gdi","Win32_Security","Win32_System_Threading",
+  "Win32_UI_Shell","Win32_UI_WindowsAndMessaging","Win32_Storage_FileSystem",
+  "Win32_System_LibraryLoader","Win32_System_Com","Win32_UI_Controls","Win32_UI_HiDpi",
+] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = true
+lto = "thin"
+codegen-units = 4

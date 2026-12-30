@@ -1,0 +1,30 @@
+// Build with windres --codepage=65001. Version numbers come from Cargo.toml.
+#define STR_IMPL(a) #a
+#define STR(a) STR_IMPL(a)
+#define VERSION_TEXT STR(MAJOR) "." STR(MINOR) "." STR(PATCH)
+
+101 ICON "qinote.ico"
+
+1 VERSIONINFO
+FILEVERSION MAJOR,MINOR,PATCH,0
+PRODUCTVERSION MAJOR,MINOR,PATCH,0
+FILEOS 0x40004
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "FileDescription", L"栖页 QiNote"
+            VALUE "FileVersion", VERSION_TEXT
+            VALUE "InternalName", "qinote"
+            VALUE "OriginalFilename", "qinote.exe"
+            VALUE "ProductName", L"栖页 QiNote"
+            VALUE "ProductVersion", VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

@@ -1,0 +1,5 @@
+/target/
+/dist/
+/notes-data/
+*.sqlite*
+*.pdb

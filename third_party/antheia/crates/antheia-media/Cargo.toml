@@ -1,0 +1,15 @@
+# Modified by QiNote: offline raster decoding only, 2026-12-30.
+[package]
+name = "antheia-media"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Local raster image decoding"
+
+[dependencies]
+image = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_System_WindowsProgramming"] }
+

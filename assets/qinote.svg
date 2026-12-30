@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs>
+    <linearGradient id="pine" gradientUnits="userSpaceOnUse" x1="44" y1="8" x2="171" y2="248">
+      <stop stop-color="#22876b"/>
+      <stop offset="1" stop-color="#0a5147"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#pine)" d="M62 8 L147 8 C154 8 159 10 164 15 L217 68 C222 73 224 78 224 85 L224 218 C224 235 211 248 194 248 L62 248 C45 248 32 235 32 218 L32 38 C32 21 45 8 62 8 Z"/>
+  <path fill="#105e50" d="M151 57 L224 81 L224 129 L161 78 C155 73 151 66 151 57 Z"/>
+  <path fill="#a1e7ba" d="M147 8 C154 8 159 10 164 15 L217 68 C222 73 224 78 224 85 L174 85 C159 85 147 73 147 58 Z"/>
+  <path fill="#f8fff6" d="M75 186 C63 126 103 109 187 104 C187 163 169 205 100 192 C116 172 136 154 158 133 C118 154 92 179 78 206 C76 210 72 212 68 210 C64 208 62 204 65 199 L75 186 Z"/>
+</svg>
