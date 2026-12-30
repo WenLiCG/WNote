@@ -82,7 +82,6 @@ impl Notebook {
                         let submit = self.search_field(ui);
                         self.note_list(ui, action, submit);
                     }),
-                    Pane::Outline => ui.key("outline", |ui| self.document_outline(ui)),
                 }
             });
     }
@@ -103,7 +102,6 @@ impl Notebook {
                 for (pane, glyph, hint) in [
                     (Pane::Notes, I::Files, "笔记"),
                     (Pane::Search, I::Search, "搜索笔记  Ctrl+Shift+F"),
-                    (Pane::Outline, I::ListTree, "文档大纲"),
                 ] {
                     if glyph_button(ui, glyph, hint, self.chrome.pane == pane, BUTTON).clicked() {
                         self.set_pane(pane);
@@ -454,25 +452,28 @@ impl Notebook {
         }
     }
 
-    fn document_outline(&mut self, ui: &mut Ui<'_>) {
+    pub(super) fn document_outline(&mut self, ui: &mut Ui<'_>) {
         let t = colors(ui);
         ui.row()
             .w_fill()
             .h(SIDEBAR_HEADER)
-            .px(7)
+            .pl(7)
             .items_center()
             .children(|ui| {
                 ui.text("文档大纲")
                     .text_size(UI_FONT)
                     .font_semibold()
                     .text_color(t.text);
+                ui.spacer();
+                if icon(ui, I::Close, "收起文档大纲") {
+                    self.session.workspace.outline_open = false;
+                    ui.request_repaint();
+                }
             });
-        let Some(page) = self.page() else {
-            empty_hint(ui, "未打开文档");
-            return;
-        };
-        // CPUI drops this local on document change, text edit, or pane switch.
-        let headings = ui.local((&page.id, self.editor.generation()), || {
+        let page = &self.session.pages[self.session.active];
+        // A disk reload can replace the buffer without changing the page ID or generation.
+        let base = self.note.as_ref().and_then(|note| note.base);
+        let headings = ui.local((&page.id, base, self.editor.generation()), || {
             Rc::new(self.editor.outline())
         });
         if headings.is_empty() {
@@ -481,31 +482,33 @@ impl Notebook {
         }
         let head = self.editor.position().1;
         let active = headings.partition_point(|h| h.at <= head).checked_sub(1);
-        ui.list(headings.len())
-            .row_height(TREE_ROW)
-            .fill()
-            .show(|ui, i| {
-                let h = &headings[i];
-                let title = if h.title.is_empty() {
-                    "无标题"
-                } else {
-                    &h.title
-                };
-                let (r, _) = tree_row(
-                    ui,
-                    I::Hash,
-                    title,
-                    active == Some(i),
-                    h.level.saturating_sub(1) as usize,
-                    "",
-                );
-                if r.clicked() && !self.editor.composing() {
-                    self.editor.jump_to(h.at);
-                    self.editor.focus();
-                    ui.request_repaint();
-                }
-                ui.tooltip(&r, title);
-            });
+        ui.key(("outline", &page.id), |ui| {
+            ui.list(headings.len())
+                .row_height(TREE_ROW)
+                .fill()
+                .show(|ui, i| {
+                    let h = &headings[i];
+                    let title = if h.title.is_empty() {
+                        "无标题"
+                    } else {
+                        &h.title
+                    };
+                    let (r, _) = tree_row(
+                        ui,
+                        I::Hash,
+                        title,
+                        active == Some(i),
+                        h.level.saturating_sub(1) as usize,
+                        "",
+                    );
+                    if r.clicked() && !self.editor.composing() {
+                        self.editor.jump_to(h.at);
+                        self.editor.focus();
+                        ui.request_repaint();
+                    }
+                    ui.tooltip(&r, title);
+                });
+        });
     }
 }
 

@@ -412,6 +412,7 @@ fn workspace_shortcuts_and_session_upgrade() -> R {
     drop(nb);
     let mut nb = d.open();
     assert_eq!(nb.session.workspace.mode, crate::winc::Mode::System);
+    assert!(!nb.session.workspace.outline_open);
     let a = nb.page().unwrap().id.clone();
     let b = nb
         .store
@@ -506,7 +507,8 @@ fn dark_workspace_and_narrow_overflow() -> R {
         ctx.frame(&mut target, &mut nb);
     }
     snapshot(&target, "dark.png");
-    click(&mut ctx, &mut target, &mut nb, 118., 26.);
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    assert!(nb.session.workspace.outline_open);
     snapshot(&target, "outline.png");
     let mut ctx = cpui::Context::new(crate::winc::theme(false));
     let mut target = cpui::Offscreen::with_fonts(840., 560., 1.5, &fonts().font_set()).unwrap();
@@ -524,6 +526,58 @@ fn dark_workspace_and_narrow_overflow() -> R {
     click(&mut ctx, &mut target, &mut nb, 546., 62.);
     assert_eq!(nb.page().unwrap().id, first);
     assert!(nb.panel.is_none());
+    Ok(())
+}
+
+#[test]
+fn right_outline_preserves_search_and_follows_the_active_document() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    snapshot(&target, "outline-light.png");
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-f");
+    ctx.input.text.push_str("笔记");
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 1134., 94.);
+    assert!(!nb.session.workspace.outline_open);
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    assert!(nb.session.workspace.outline_open);
+    assert_eq!(nb.query, "笔记");
+    snapshot(&target, "outline-search.png");
+
+    let outside = Sandbox::new();
+    let path = outside.0.join("在库外.md");
+    let body = "# 简介\n\n## 第二节\n";
+    fs::write(&path, body).unwrap();
+    nb.external(path.clone())?;
+    assert!(nb.supports_outline());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 1022., 146.);
+    assert_eq!(nb.editor.position().1, body.find("##").unwrap());
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    assert!(!nb.session.workspace.outline_open);
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    assert!(nb.session.workspace.outline_open);
+    nb.change_view(OpenMode::Hex(0))?;
+    assert!(!nb.supports_outline());
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert!(nb.session.workspace.outline_open);
+    nb.activate(0)?;
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-b");
+    click(&mut ctx, &mut target, &mut nb, 1022., 170.);
+    assert_eq!(nb.editor.position().1, nb.editor.outline()[2].at);
+    assert_eq!(fs::read_to_string(path).unwrap(), body);
     Ok(())
 }
 
@@ -561,14 +615,17 @@ fn window_controls_theme_and_outline() {
     assert!(matches!(nb.panel, Some(Panel::Menu)));
     click(&mut ctx, &mut target, &mut nb, 147., 186.);
     assert_eq!(nb.session.workspace.mode, crate::winc::Mode::Dark);
-    click(&mut ctx, &mut target, &mut nb, 118., 26.);
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    assert!(nb.session.workspace.outline_open);
     let h = nb.editor.outline();
-    click(&mut ctx, &mut target, &mut nb, 92., 116.);
+    click(&mut ctx, &mut target, &mut nb, 1022., 146.);
     assert_eq!(nb.editor.position().1, h[1].at);
     assert_eq!(nb.editor.text(), before);
     nb.flush().unwrap();
     drop(nb);
-    assert_eq!(d.open().session.workspace.mode, crate::winc::Mode::Dark);
+    let restored = d.open();
+    assert_eq!(restored.session.workspace.mode, crate::winc::Mode::Dark);
+    assert!(restored.session.workspace.outline_open);
 }
 
 #[test]

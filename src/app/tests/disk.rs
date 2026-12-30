@@ -51,10 +51,15 @@ fn native_watch_reconciles_a_live_editor_and_preserves_drafts() -> R {
     let new_id = nb.store.document_id(&incoming)?.unwrap();
     assert_eq!(nb.store.load(&new_id)?.title, "英语学习");
     assert!(nb.store.load(&new_id)?.tags.is_empty());
-    fs::write(&file, "由另一个程序修改").unwrap();
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
+    let revised = "# 新\n\n## 由另一个程序修改";
+    fs::write(&file, revised).unwrap();
     settle(&mut nb, &mut ctx, &mut target, |n| {
-        n.editor.text() == "由另一个程序修改"
+        n.editor.text() == revised
     });
+    click(&mut ctx, &mut target, &mut nb, 1022., 146.);
+    assert_eq!(nb.editor.position().1, revised.find("##").unwrap());
+    click(&mut ctx, &mut target, &mut nb, 1132., 62.);
     let renamed = d.0.join("阅读计划.md");
     fs::rename(&file, &renamed).unwrap();
     settle(&mut nb, &mut ctx, &mut target, |n| {

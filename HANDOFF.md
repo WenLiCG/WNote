@@ -1,6 +1,15 @@
 # Windows 树状笔记软件交接
 
-## 当前进展 · 2026-12-30 · WNote 0.4.1
+## 当前进展 · 2026-12-30 · WNote 0.4.2
+
+用户要求把文档大纲按钮移至截图中正文工具栏右上方，列表移至文章右侧。先核对项目交接、本地 master 2c517dd 与旧版运行状态，当时 0.4.1 正在运行，未关闭用户进程或打开真实笔记库。
+
+1. src/app/ui.rs、ui/document.rs、ui/sidebar.rs 移除左侧大纲入口，笔记和外部文本文件共用工具栏最右端的 ListTree 按钮。右侧大纲只分割正文，保留顶部标签栏与工具栏，左侧搜索或标签独立使用。CPUI 原有分隔线可调宽，标题复用 Antheia 解析结果和虚拟列表。首次收起，展开后默认 220 逻辑像素，随主区宽度限幅，开关和偏好宽度记入本机会话。图片、十六进制和缺失文档暂时隐藏。按页面隔离列表状态，托管正文的磁盘摘要也参与大纲缓存键，避免同 ID 重载后沿用旧标题位置。
+2. 更新 Cargo.toml、Cargo.lock、README.md、src/app/tests.rs 和 tests/disk.rs。使用既有离线 Rust 工具链。第一轮 81 项通过，补充左栏搜索、外部文件、标题跳转、重载和会话验证后 fmt、严格 Clippy、tools/build.ps1 -Offline 与 82 项测试通过，1 项专用基准未跑。核对浅色、深色、搜索和窄窗 1.5 倍 CPUI 离屏截图。
+3. 沙箱文件系统初始化异常后经授权使用本机环境。打包时旧进程已经退出，脚本按默认流程更新了 dist/WNote.exe。首次 Win32 测试发现窗口实际为 144 DPI，测试进程坐标受系统缩放影响，在点击前中止。调整测试线程 DPI 感知后，在隔离库实际启动新版，验证右上角开关、第二和第三行标题跳转、拖动宽度 220 到 248 逻辑像素、隐藏后结束测试进程再启动时恢复、右栏关闭和原 Markdown 字节不变。测试进程与临时库均已清理。未测跨显示器拖动。详见 [验证记录](./验证记录.md)，预览 dist/WNote-0.4.2-outline-{light,dark,search,narrow}.png，日志 %LOCALAPPDATA%\Codex\TreeNotes-P0\qa042。
+4. 文档更新后用同一 EXE 重打包。dist/WNote.exe 为 12,694,528 字节，SHA-256 为 CF690DEE5B0F7CCE95D9FA6A74CCD822CE590EBF52FCEB39803FBD3FFFBF6AEE。dist/WNote-0.4.2-win-x64.zip 为 6,680,474 字节，SHA-256 为 BF7448B3654A8ADBEB15041AD6D2D63D1363BD9E1FCF71C34217981C04967A8B。验证 40 个唯一路径的 CRC、逐文件内容及原文档。旧版压缩包和所含程序的 SHA-256 已与 0.4.1 记录核对，回退时先 Ctrl+Q 退出新版，再解压 dist/WNote-0.4.1-win-x64.zip 使用原库。仅本地 master，项目无 Git 远端或部署服务器。
+
+## WNote 0.4.1 · 2026-12-30
 
 用户选定附件中的蓝色折角纸页 W，要求改名为 WNote 并重新编译。先核对本地 master 59e0912、交接和实际选稿。此前同名候选有差异，最终按 assets/w-six/preview.png 中 C 折页使用该目录的 c-light.ico 与 c-dark.ico，撤下本轮试选的临时副本，保留历次原稿和记录。无新依赖。
 

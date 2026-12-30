@@ -17,6 +17,8 @@ pub(super) struct Preferences {
     pub(super) mode: winc::Mode,
     hidden: bool,
     width: f32,
+    pub(super) outline_open: bool,
+    outline_width: f32,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -24,6 +26,8 @@ impl Default for Preferences {
             mode: winc::Mode::System,
             hidden: false,
             width: 291.,
+            outline_open: false,
+            outline_width: 220.,
         }
     }
 }
@@ -32,7 +36,6 @@ enum Pane {
     #[default]
     Notes,
     Search,
-    Outline,
 }
 
 #[derive(Default)]

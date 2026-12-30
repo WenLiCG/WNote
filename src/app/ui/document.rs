@@ -171,7 +171,6 @@ impl Notebook {
         self.editor.focus();
     }
     fn toolbar(&mut self, ui: &mut Ui<'_>, width: f32) -> R {
-        let t = colors(ui);
         ui.row()
             .w_fill()
             .h(SIDEBAR_HEADER)
@@ -179,103 +178,157 @@ impl Notebook {
             .gap(3)
             .items_center()
             .children(|ui| {
-                if let Some(n) = &self.note {
-                    let deleted = n.deleted;
-                    let label = if deleted {
-                        "回收站".to_owned()
-                    } else if n.tags.is_empty() {
-                        "添加标签".to_owned()
-                    } else {
-                        n.tags.join("    ·    ")
-                    };
-                    let (_, r) = ui
-                        .row()
-                        .w_fill()
-                        .h(BUTTON_SMALL)
-                        .items_center()
-                        .rounded(RADIUS_ROW)
-                        .px(6)
-                        .gap(7)
-                        .hover(move |s| s.bg(t.hover))
-                        .children_with_response(|ui| {
-                            ui.glyph(if deleted { I::Trash } else { I::Tag }, 14., t.muted);
-                            ui.text(&label)
-                                .w_fill()
-                                .truncate()
-                                .text_size(UI_FONT_SMALL)
-                                .text_color(t.muted);
-                        });
-                    if r.clicked() {
-                        if deleted {
-                            self.trash(&n.id.clone(), true)?;
-                        } else {
-                            self.properties();
-                        }
-                    }
-                    ui.tooltip(
-                        &r,
-                        if deleted {
-                            "还原笔记"
-                        } else {
-                            "编辑标题与多层标签"
-                        },
-                    );
-                } else if self.page().is_some_and(|p| p.path.is_some()) {
-                    return self.external_bar(ui, width);
+                if self.page().is_some_and(|p| p.path.is_some()) {
+                    self.external_bar(ui, width)?;
                 } else {
-                    ui.spacer();
+                    self.note_bar(ui, width)?;
                 }
-                if !self.readonly {
-                    for &(i, s, tip, cmd) in FORMATS {
-                        if width
-                            < match cmd {
-                                H1 | List => 730.,
-                                H2 | Italic | Code => 615.,
-                                _ => 520.,
-                            }
-                        {
-                            continue;
-                        }
-                        if matches!(cmd, H1) || (width < 730. && matches!(cmd, H2)) {
-                            divider(ui);
-                        }
-                        if icon(ui, i, &format!("{s}  {tip}")) {
-                            self.format_command(cmd);
-                        }
-                    }
-                    if width < 730. && icon(ui, I::More, "Markdown 格式") {
-                        self.panel = Some(Panel::Format);
-                    }
-                    if self.note.is_some() && icon(ui, I::Paperclip, "插入本地图片或附件")
-                    {
-                        ui.show_file_dialog("attach", FileDialog::open_files());
-                    }
-                    divider(ui);
-                }
-                if icon(ui, I::Search, "在文中查找  Ctrl+F") {
-                    self.panel = Some(Panel::Find);
-                }
-                let source = self.page().is_some_and(|p| p.view.source);
-                if glyph_button(
-                    ui,
-                    if source { I::Eye } else { I::Markdown },
-                    if source {
-                        "切换到即时渲染  Ctrl+E"
+                if self.supports_outline() {
+                    let open = self.session.workspace.outline_open;
+                    let tip = if open {
+                        "收起文档大纲"
                     } else {
-                        "切换到源码  Ctrl+E"
-                    },
-                    source,
-                    BUTTON_SMALL,
-                )
-                .clicked()
-                {
-                    self.toggle_source();
-                }
-                if !self.readonly && icon(ui, I::Save, "保存  Ctrl+S") {
-                    self.save_or_resolve()?;
+                        "展开文档大纲"
+                    };
+                    if glyph_button(ui, I::ListTree, tip, open, BUTTON_SMALL).clicked() {
+                        self.session.workspace.outline_open = !open;
+                        ui.request_repaint();
+                    }
                 }
                 Ok(())
             })
+    }
+
+    pub(in crate::app) fn supports_outline(&self) -> bool {
+        !self.missing
+            && self
+                .page()
+                .is_some_and(|p| p.path.is_none() || p.mode == Some(OpenMode::Text))
+    }
+
+    fn note_bar(&mut self, ui: &mut Ui<'_>, width: f32) -> R {
+        let t = colors(ui);
+        if let Some(n) = &self.note {
+            let deleted = n.deleted;
+            let label = if deleted {
+                "回收站".to_owned()
+            } else if n.tags.is_empty() {
+                "添加标签".to_owned()
+            } else {
+                n.tags.join("    ·    ")
+            };
+            let (_, r) = ui
+                .row()
+                .w_fill()
+                .h(BUTTON_SMALL)
+                .items_center()
+                .rounded(RADIUS_ROW)
+                .px(6)
+                .gap(7)
+                .hover(move |s| s.bg(t.hover))
+                .children_with_response(|ui| {
+                    ui.glyph(if deleted { I::Trash } else { I::Tag }, 14., t.muted);
+                    ui.text(&label)
+                        .w_fill()
+                        .truncate()
+                        .text_size(UI_FONT_SMALL)
+                        .text_color(t.muted);
+                });
+            if r.clicked() {
+                if deleted {
+                    self.trash(&n.id.clone(), true)?;
+                } else {
+                    self.properties();
+                }
+            }
+            ui.tooltip(
+                &r,
+                if deleted {
+                    "还原笔记"
+                } else {
+                    "编辑标题与多层标签"
+                },
+            );
+        } else {
+            ui.spacer();
+        }
+        if !self.readonly {
+            for &(i, s, tip, cmd) in FORMATS {
+                if width
+                    < match cmd {
+                        H1 | List => 730.,
+                        H2 | Italic | Code => 615.,
+                        _ => 520.,
+                    }
+                {
+                    continue;
+                }
+                if matches!(cmd, H1) || (width < 730. && matches!(cmd, H2)) {
+                    divider(ui);
+                }
+                if icon(ui, i, &format!("{s}  {tip}")) {
+                    self.format_command(cmd);
+                }
+            }
+            if width < 730. && icon(ui, I::More, "Markdown 格式") {
+                self.panel = Some(Panel::Format);
+            }
+            if self.note.is_some() && icon(ui, I::Paperclip, "插入本地图片或附件") {
+                ui.show_file_dialog("attach", FileDialog::open_files());
+            }
+            divider(ui);
+        }
+        if icon(ui, I::Search, "在文中查找  Ctrl+F") {
+            self.panel = Some(Panel::Find);
+        }
+        let source = self.page().is_some_and(|p| p.view.source);
+        if glyph_button(
+            ui,
+            if source { I::Eye } else { I::Markdown },
+            if source {
+                "切换到即时渲染  Ctrl+E"
+            } else {
+                "切换到源码  Ctrl+E"
+            },
+            source,
+            BUTTON_SMALL,
+        )
+        .clicked()
+        {
+            self.toggle_source();
+        }
+        if !self.readonly && icon(ui, I::Save, "保存  Ctrl+S") {
+            self.save_or_resolve()?;
+        }
+        Ok(())
+    }
+
+    fn editor_area(&mut self, ui: &mut Ui<'_>, width: f32) -> cpui::Rect {
+        let id = &self.session.pages[self.session.active].id;
+        let modal = self.panel.is_some();
+        if !self.session.workspace.outline_open || !self.supports_outline() {
+            return ui.key(id, |ui| self.editor.show(ui, modal));
+        }
+
+        // Keep the toolbar full-width. Only the editor accepts drops as inline attachments.
+        let mut area = cpui::Rect::default();
+        let mut preferred = self.session.workspace.outline_width;
+        ui.resizable(&mut preferred)
+            .size_second()
+            .min(152)
+            .max((width * 0.34).clamp(152., 360.))
+            .min_rest(290)
+            .first(|ui| {
+                area = ui.key(id, |ui| self.editor.show(ui, modal));
+            })
+            .second(|ui| {
+                ui.column()
+                    .fill()
+                    .px(SIDEBAR_GAP)
+                    .children(|ui| self.document_outline(ui));
+            });
+        self.session.workspace.outline_width = preferred;
+        area
     }
 
     pub(super) fn workspace_body(
@@ -307,7 +360,6 @@ impl Notebook {
                     });
                 } else {
                     self.toolbar(ui, width)?;
-                    let id = &self.session.pages[self.session.active].id;
                     if self.chrome.hex_grid {
                         self.hex_table(ui, width)?;
                         if !ui.dropped_files().is_empty() && self.panel.is_none() {
@@ -315,7 +367,7 @@ impl Notebook {
                         }
                         return Ok(());
                     }
-                    let area = ui.key(id, |ui| self.editor.show(ui, self.panel.is_some()));
+                    let area = self.editor_area(ui, width);
                     if self.panel.is_none() {
                         if !ui.dropped_files().is_empty() {
                             let insert = platform::dropped_on_editor(ui, area);
