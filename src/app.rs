@@ -1,9 +1,9 @@
+use crate::editor::{Editor, fonts};
 use crate::{
     backup, files,
     platform::{self, Platform},
     store::{Note, Store, Summary, Tag},
 };
-use antheia_view::{DocEditor, Fonts};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -42,6 +42,8 @@ struct Page {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Session {
+    #[serde(default)]
+    workspace: ui::Preferences,
     pages: Vec<Page>,
     active: usize,
     history: HashMap<String, View>,
@@ -102,6 +104,9 @@ impl Scope {
 
 #[derive(Clone)]
 enum Panel {
+    TabActions(usize),
+    Switcher,
+    Format,
     Note(String),
     Tag(String),
     Menu,
@@ -180,7 +185,7 @@ struct Notebook {
     notes: Vec<Summary>,
     tags: Vec<Tag>,
     note: Option<Note>,
-    editor: DocEditor,
+    editor: Editor,
     readonly: bool,
     missing: bool,
     scope: Scope,
@@ -191,7 +196,7 @@ struct Notebook {
     labels: String,
     pending: Option<(Instant, Instant, u64)>,
     quit: bool,
-    tab_start: usize,
+    chrome: ui::Workspace,
     needle: String,
     toast: Option<(Instant, String)>,
 }
@@ -205,13 +210,14 @@ impl Notebook {
         }
         let stored = store.session()?;
         let mut session: Session = match &stored {
-            Some(data) => serde_json::from_str(&data)
+            Some(data) => serde_json::from_str(data)
                 .map_err(|e| format!("无法读取上次会话，已保留原数据。{e}"))?,
             None => Session {
-                zoom: 17,
+                zoom: 16,
                 ..Default::default()
             },
         };
+        session.zoom = session.zoom.clamp(12, 28);
         let notes = store.notes()?;
         if stored.is_none()
             && let Some(n) = notes.iter().find(|n| !n.deleted)
@@ -231,7 +237,7 @@ impl Notebook {
             notes,
             tags,
             note: None,
-            editor: DocEditor::new("", None),
+            editor: Editor::new("", None),
             readonly: true,
             missing: false,
             scope: Scope::All,
@@ -242,7 +248,7 @@ impl Notebook {
             labels: String::new(),
             pending: None,
             quit: false,
-            tab_start: 0,
+            chrome: ui::Workspace::default(),
             needle: String::new(),
             toast: None,
         };
@@ -280,7 +286,7 @@ impl Notebook {
         self.pending = None;
         let Some(page) = self.session.pages.get_mut(self.session.active) else {
             self.readonly = true;
-            self.editor = DocEditor::new("", None);
+            self.editor = Editor::new("", None);
             return;
         };
         let path = page
@@ -325,24 +331,22 @@ impl Notebook {
             format!("## 暂时无法打开\n\n    {e}\n\n可重新打开文件，或关闭这个标签页。")
         });
         let v = &page.view;
-        let mut editor = DocEditor::new(&text, Some(path));
-        editor.set_theme(&antheia_theme::LIGHT);
-        editor.set_font_size(self.session.zoom.clamp(12, 30) as f32);
+        let mut editor = Editor::new(&text, Some(path));
+
+        editor.set_font_size(self.session.zoom as f32);
         editor.set_source_mode(v.source);
         editor.set_readonly(self.readonly);
-        editor
-            .engine
-            .set_selection(antheia_engine::text::Selection::new(
-                text.floor_char_boundary(v.anchor.min(text.len())),
-                text.floor_char_boundary(v.head.min(text.len())),
-            ));
-        editor.scroll_y = v.y;
+        editor.restore(
+            text.floor_char_boundary(v.anchor.min(text.len())),
+            text.floor_char_boundary(v.head.min(text.len())),
+            v.y,
+        );
         editor.mark_saved();
         editor.focus();
         self.editor = editor;
     }
     fn ready(&self) -> R {
-        if self.editor.ime.marked().is_some() {
+        if self.editor.composing() {
             Err("请先完成输入法组字。".into())
         } else {
             Ok(())
@@ -353,10 +357,7 @@ impl Notebook {
             return;
         }
         if let Some(page) = self.session.pages.get_mut(self.session.active) {
-            let sel = self.editor.engine.buffer().selection();
-            page.view.head = sel.head;
-            page.view.anchor = sel.anchor;
-            page.view.y = self.editor.scroll_y;
+            (page.view.anchor, page.view.head, page.view.y) = self.editor.position();
             if page.path.is_none() {
                 self.session
                     .history
@@ -394,10 +395,10 @@ impl Notebook {
         Ok(())
     }
     fn autosave(&mut self, ui: &mut cpui::Ui<'_>) -> R {
-        if self.readonly || !self.editor.dirty() || self.editor.ime.marked().is_some() {
+        if self.readonly || !self.editor.dirty() || self.editor.composing() {
             return Ok(());
         }
-        let gen_id = self.editor.engine.buffer().generation();
+        let gen_id = self.editor.generation();
         let now = Instant::now();
         let (first, last, g) = self.pending.get_or_insert((now, now, gen_id));
         if *g != gen_id {
@@ -418,7 +419,8 @@ impl Notebook {
             return;
         }
         let text = self.editor.text();
-        let head = self.editor.engine.buffer().selection().end();
+        let (anchor, caret, _) = self.editor.position();
+        let head = anchor.max(caret);
         let found = text[head..]
             .find(&self.needle)
             .map(|i| i + head)
@@ -661,17 +663,6 @@ impl Notebook {
         self.panel = Some(Panel::Error(e));
     }
 }
-fn fonts() -> Fonts {
-    let ui = vec!["Segoe UI".into(), "Microsoft YaHei UI".into()];
-    Fonts {
-        prose: ui.clone(),
-        english: ui.clone(),
-        ui,
-        mono: vec!["Consolas".into()],
-        math: vec!["Cambria Math".into()],
-        ..Default::default()
-    }
-}
 fn run() -> R {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let bin = exe.parent().ok_or("无法定位程序")?;
@@ -697,7 +688,9 @@ fn run() -> R {
             .size(1160, 780)
             .min_size(840, 560)
             .fonts(fonts().font_set())
-            .theme(cpui::Theme::light()),
+            .decorations(false)
+            .themes(crate::winc::theme(false), crate::winc::theme(true))
+            .appearance(nb.session.workspace.mode.cpui()),
         nb,
     )
     .map_err(|e| e.to_string())

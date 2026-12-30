@@ -1,0 +1,394 @@
+use super::*;
+impl Notebook {
+    fn panel_contents(&mut self, ui: &mut Ui<'_>, panel: Panel) -> R<(bool, Option<Panel>)> {
+        let mut enter = false;
+        let mut dismiss = ui.input().preedit.is_empty() && ui.take_key(Key::Escape);
+        let mut next = None;
+        let t = colors(ui);
+        let heading = match &panel {
+            Panel::Switcher => "切换标签页",
+            Panel::TabActions(_) => "标签页",
+            Panel::Format => "Markdown",
+            Panel::Menu => "栖页",
+            Panel::Note(_) => "笔记操作",
+            Panel::Tag(_) => "标签操作",
+            Panel::New => "新建笔记",
+            Panel::Find => "在文中查找",
+            Panel::Properties => "标题与标签",
+            Panel::AddTag => "新建标签",
+            Panel::Rename(_) => "重命名或移动标签",
+            Panel::Remove(_) => "移除标签",
+            Panel::Trash(_) => "移到回收站",
+            Panel::Close => "保存修改吗？",
+            Panel::Info(s, _) => s.as_str(),
+            Panel::Error(_) => "操作未完成",
+            Panel::Context => "编辑",
+        };
+        if !floating(&panel) {
+            ui.row().h(28).w_fill().items_center().children(|ui| {
+                ui.text(heading)
+                    .text_color(t.text)
+                    .font_semibold()
+                    .text_size(17);
+                ui.spacer();
+                if icon(ui, I::Close, "取消") {
+                    dismiss = true;
+                }
+            });
+        }
+        let mut choice = |ui: &mut Ui<'_>, label: &str, i: I, tip: &str| {
+            let click = item(ui, label, i, false, tip).clicked();
+            if click {
+                dismiss = true;
+            }
+            click
+        };
+        match &panel {
+            Panel::Switcher => {
+                let mut activate = None;
+                ui.list(self.session.pages.len())
+                    .row_height(BUTTON)
+                    .h((self.session.pages.len().min(10) as f32) * BUTTON)
+                    .show(|ui, i| {
+                        let page = &self.session.pages[i];
+                        let active = i == self.session.active;
+                        if item(
+                            ui,
+                            &page.title,
+                            I::Hash,
+                            active,
+                            if active { "当前" } else { "" },
+                        )
+                        .clicked()
+                        {
+                            activate = Some(i);
+                        }
+                    });
+                if let Some(i) = activate {
+                    self.activate(i)?;
+                    dismiss = true;
+                }
+            }
+            Panel::TabActions(i) => {
+                let i = *i;
+                let page = self.session.pages.get(i).ok_or("标签页已关闭")?;
+                if page.path.is_none() && !page.pinned && choice(ui, "固定为独立标签页", I::Pin, "")
+                {
+                    self.session.pages[i].pinned = true;
+                    self.session_write()?;
+                }
+                if choice(ui, "关闭标签页", I::Close, "Ctrl+W") {
+                    self.request_close(i)?;
+                    if matches!(self.panel, Some(Panel::Close)) {
+                        next = Some(Panel::Close);
+                    }
+                }
+            }
+            Panel::Format => {
+                for (glyph, s, tip, cmd) in FORMATS {
+                    if choice(ui, s, *glyph, tip) {
+                        self.format_command(*cmd);
+                    }
+                }
+            }
+            Panel::Menu => {
+                if choice(ui, "新建笔记", I::FilePlus, "Ctrl+N") {
+                    self.compose();
+                    next = self.panel.clone();
+                }
+                if choice(ui, "搜索笔记", I::Search, "Ctrl+Shift+F") {
+                    self.set_pane(Pane::Search);
+                }
+                line(ui);
+                if choice(ui, "打开外部文件", I::FolderOpen, "Ctrl+O") {
+                    ui.show_file_dialog("open", FileDialog::open_files());
+                }
+                if choice(ui, "整库备份", I::Database, "含回收站与附件") {
+                    ui.show_file_dialog("backup", FileDialog::open_folder());
+                }
+                if choice(ui, "导出 Markdown", I::Download, "当前版本与附件") {
+                    ui.show_file_dialog("export", FileDialog::open_folder());
+                }
+                if choice(ui, "查看本地库", I::HardDrive, "") {
+                    reveal(&self.root.join(DB))?;
+                }
+                line(ui);
+                if choice(
+                    ui,
+                    "更换主题",
+                    I::Palette,
+                    self.session.workspace.mode.label(),
+                ) {
+                    self.cycle_theme(ui);
+                }
+                if choice(ui, "关于栖页", I::Info, env!("CARGO_PKG_VERSION")) {
+                    next = Some(Panel::Info(
+                        format!("栖页   QiNote  {}", env!("CARGO_PKG_VERSION")),
+                        format!(
+                            "本地 Markdown 笔记\n\nAntheia 编辑器   ·   CPUI 窗口\nWinc 界面参数   {}\n开源许可见随附文档。\n\n当前库\n{}",
+                            &REVISION[..8],
+                            self.root.display()
+                        ),
+                    ));
+                }
+                if choice(ui, "退出栖页", I::LogOut, "Ctrl+Q") {
+                    self.quit = true;
+                }
+            }
+            Panel::Context => {
+                if choice(ui, "复制", I::Copy, "Ctrl+C") {
+                    self.editor.copy();
+                }
+                if !self.readonly {
+                    if choice(ui, "剪切", I::Scissors, "Ctrl+X") {
+                        self.editor.cut();
+                    }
+                    if choice(ui, "粘贴", I::Clipboard, "Ctrl+V") {
+                        self.paste(ui)?;
+                    }
+                    if choice(ui, "撤销", I::Undo, "Ctrl+Z") {
+                        self.editor.undo();
+                    }
+                }
+                if choice(ui, "全选", I::FileText, "Ctrl+A") {
+                    self.editor.select_all();
+                }
+            }
+            Panel::Note(id) => {
+                if choice(ui, "在新标签页中打开", I::FilePlus, "") {
+                    self.open_note(id.clone(), true)?;
+                }
+                if self.notes.iter().any(|n| &n.id == id && n.deleted) {
+                    if choice(ui, "还原笔记", I::Undo, "") {
+                        self.trash(id, true)?;
+                    }
+                } else {
+                    if choice(ui, "编辑标题与标签", I::Edit, "") {
+                        self.open_note(id.clone(), false)?;
+                        self.properties();
+                        next = self.panel.clone();
+                    }
+                    if choice(ui, "移到回收站", I::Trash, "") {
+                        next = Some(Panel::Trash(id.clone()));
+                    }
+                }
+            }
+            Panel::Tag(id) => {
+                let t = self.tags.iter().find(|t| &t.id == id).ok_or("未找到标签")?;
+                caption(ui, &t.path);
+                if choice(ui, "新建子标签", I::Plus, "") {
+                    self.title = format!("{}/", t.path);
+                    next = Some(Panel::AddTag);
+                }
+                if choice(ui, "重命名或移动", I::Edit, "") {
+                    self.title = t.path.clone();
+                    next = Some(Panel::Rename(id.clone()));
+                }
+                if choice(ui, "移除标签", I::Trash, "保留笔记") {
+                    next = Some(Panel::Remove(id.clone()));
+                }
+            }
+            Panel::Find => {
+                enter |= ui
+                    .text_input(&mut self.needle)
+                    .placeholder("查找文字")
+                    .autofocus()
+                    .w_fill()
+                    .submitted();
+                caption(ui, "按 F3 查找下一处，文末自动回到开头。");
+                if button(ui, "查找下一处", I::Search, true) || enter {
+                    self.find_next();
+                    dismiss = true;
+                }
+            }
+            Panel::New | Panel::Properties | Panel::AddTag | Panel::Rename(_) => {
+                let note = matches!(panel, Panel::New | Panel::Properties);
+                if note {
+                    caption(ui, "标题");
+                } else {
+                    caption(ui, "完整标签路径，用 / 分层");
+                    if let Panel::Rename(id) = &panel
+                        && let Some(t) = self.tags.iter().find(|t| &t.id == id)
+                    {
+                        caption(ui, &format!("将连同子标签移动，涉及 {} 篇笔记", t.count));
+                    }
+                }
+                enter |= ui
+                    .text_input(&mut self.title)
+                    .placeholder(if note {
+                        "笔记标题"
+                    } else {
+                        "工作/项目甲"
+                    })
+                    .autofocus()
+                    .w_fill()
+                    .submitted();
+                if note {
+                    caption(ui, "标签可留空，用 / 分层，逗号分隔多个标签");
+                    enter |= ui
+                        .text_input(&mut self.labels)
+                        .placeholder("工作/项目甲，学习/资料")
+                        .w_fill()
+                        .submitted();
+                }
+                let submit = ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.spacer();
+                    if button(ui, "取消", I::Close, false) {
+                        dismiss = true;
+                    }
+                    button(
+                        ui,
+                        if matches!(panel, Panel::New | Panel::AddTag) {
+                            "创建"
+                        } else {
+                            "确定"
+                        },
+                        I::Check,
+                        true,
+                    )
+                });
+                if !dismiss && (submit || enter) {
+                    if note {
+                        self.metadata(matches!(panel, Panel::New))?;
+                    } else {
+                        self.flush()?;
+                        if self.title.contains([',', '，']) {
+                            return Err("单个标签不能包含逗号".into());
+                        }
+                        let id = if let Panel::Rename(id) = &panel {
+                            self.store.move_tag(id, &self.title)?;
+                            id.clone()
+                        } else {
+                            self.store.create_tag(&self.title)?
+                        };
+                        self.refresh()?;
+                        if let Some(t) = self.tags.iter().find(|t| t.id == id) {
+                            self.scope = Scope::branch(&t.path);
+                        }
+                    }
+                    dismiss = true;
+                }
+            }
+            Panel::Remove(id) => {
+                let t = self.tags.iter().find(|t| &t.id == id).ok_or("未找到标签")?;
+                ui.text(format!(
+                    "移除「{}」后子标签上移，{} 篇笔记仍会保留。",
+                    t.path, t.count
+                ))
+                .text_size(14)
+                .line_clamp(4);
+                if choice(ui, "确认移除", I::Trash, "") {
+                    self.flush()?;
+                    self.store.delete_tag(id)?;
+                    self.scope = Scope::All;
+                    self.refresh()?;
+                }
+            }
+            Panel::Trash(id) => {
+                caption(ui, "将从所有标签下移除，可从回收站还原。");
+                if choice(ui, "确认移到回收站", I::Trash, "") {
+                    self.trash(id, false)?;
+                }
+            }
+            Panel::Close => {
+                if let Some(p) = self.page() {
+                    caption(ui, &p.title);
+                }
+                if choice(ui, "保存并关闭", I::Save, "") {
+                    self.save()?;
+                    self.close(false)?;
+                }
+                if choice(ui, "不保存，丢弃本次修改", I::Trash, "") {
+                    self.close(true)?;
+                }
+                choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::Info(_, s) | Panel::Error(s) => {
+                ui.text(s).text_size(14).text_color(t.text).line_clamp(12);
+                if button(ui, "知道了", I::Check, true) {
+                    dismiss = true;
+                }
+            }
+        }
+        Ok((dismiss, next))
+    }
+
+    pub(super) fn dialog(&mut self, ui: &mut Ui<'_>, panel: Panel) -> R {
+        let t = colors(ui);
+        let menu = floating(&panel);
+        let width = if menu { 248. } else { 416. };
+        let rows = match &panel {
+            Panel::Menu | Panel::Format => 9,
+            Panel::Tag(_) => 4,
+            Panel::Note(_) => 3,
+            Panel::Switcher => self.session.pages.len().min(10),
+            Panel::TabActions(_) => 2,
+            _ => 5,
+        };
+        let (w, h) = ui.window_size();
+        let (x, y) = match panel {
+            Panel::Menu => (
+                if self.session.workspace.hidden {
+                    ISLAND_MARGIN * 2. + BUTTON
+                } else {
+                    ISLAND_MARGIN + self.session.workspace.width - SIDEBAR_GAP - width
+                },
+                ISLAND_MARGIN + TOP_BAR - 5.,
+            ),
+            Panel::Switcher => (
+                self.chrome.anchor.0 + BUTTON / 2. - width,
+                ISLAND_MARGIN + TOP_BAR - 5.,
+            ),
+            Panel::Format => (
+                self.chrome.anchor.0 + BUTTON_SMALL / 2. - width,
+                ISLAND_MARGIN + TOP_BAR + SIDEBAR_HEADER - 5.,
+            ),
+            _ => self.chrome.anchor,
+        };
+        let x = x.min(w - width - 6.).max(6.);
+        let y = (y + 3.).min(h - (BUTTON + 2.) * rows as f32 - 26.).max(6.);
+        let ((res, rect), scrim) = ui
+            .overlay(Place::Fill)
+            .fill()
+            .when(menu, |s| s.pl(x).pt(y))
+            .when(!menu, |s| s.center())
+            .bg(t.text.alpha(if menu { 0.001 } else { 0.2 }))
+            .children_with_response(|ui| {
+                let (res, card) = ui
+                    .column()
+                    .w(width)
+                    .p(if menu { 5 } else { 18 })
+                    .gap(if menu { 2 } else { 10 })
+                    .rounded(RADIUS_POPUP)
+                    .bg(t.popup)
+                    .border(1, t.edge)
+                    .shadow_lg()
+                    .children_with_response(|ui| self.panel_contents(ui, panel));
+                (res, card.rect())
+            });
+        let (mut dismiss, next) = res?;
+        if scrim.clicked() && ui.pointer().is_some_and(|(x, y)| !rect.contains(x, y)) {
+            dismiss = true;
+        }
+        if dismiss {
+            self.panel = next;
+            if self.panel.is_none() && !self.chrome.focus_search {
+                self.editor.focus();
+            }
+            ui.request_repaint();
+        }
+        Ok(())
+    }
+}
+fn floating(p: &Panel) -> bool {
+    matches!(
+        p,
+        Panel::Menu
+            | Panel::Tag(_)
+            | Panel::Note(_)
+            | Panel::Context
+            | Panel::TabActions(_)
+            | Panel::Switcher
+            | Panel::Format
+    )
+}

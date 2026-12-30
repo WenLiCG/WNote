@@ -1,6 +1,18 @@
 # Windows 树状笔记软件交接
 
-## 当前进展 · 2026-12-30
+## 当前进展 · 2026-12-30 · 0.2.0
+
+用户要求尽量沿用 Winc 的视觉与交互，保留 Antheia Markdown 编辑器和自研多层 Tag，并让以后跟随 Winc 编译尽量简单。范围仍为本地 Windows 笔记，分类不依赖物理目录。以下记录接续 0.1.0，保留原始研究及开发历史。
+
+1. 复查项目后，从 master 的 448a34d 继续。核对 Winc 官方 dev，检出 74505b3f9768c1325d2309ea5597ac07cb7b75ad。布局、窗口顶栏、侧栏、状态栏和主题基准见 tools/winc/checks.json。当前 Winc 应用与编辑器、IDE 布局和语言服务相互依赖。综合体积、现有功能与上游许可，采用独立实现的 CPUI 外壳。保留 Antheia 携带的老版本组件和原署名。本次没有修改 third_party。
+2. src/winc/ 负责主题、窗口控件及标签栏。src/editor.rs 是 Antheia 唯一的应用编辑器适配入口。src/app/ui.rs 分派事件，src/app/ui/ 分管侧栏、文档与面板。保留 SQLite 库、文件和托盘逻辑，在会话中增加带默认值的 workspace 偏好。优先匹配 Winc 外框、尺寸、颜色、导航和状态栏，保留一排笔记分类与 Markdown 快捷操作。新增搜索与大纲视图、收起与调整侧栏、主题、历史导航、页签固定与拖动排序。Ctrl+Shift+B 经 Antheia passthrough 处理，避免误加粗。
+3. tools/update-winc.ps1 读取官方仓库或本地 Git 对象，锁定提交，验证来源标识、主题字段、范围、明暗对比与许可基准。tools/winc-values.ps1 只生成 42 个数值和版本标识。上游布局逻辑、编辑器、依赖不会自动合并。用 pwsh -File tools/update-winc.ps1 -Build 执行更新、常规测试、release 编译、许可收集和验包。-Check 仅比较，-Path 指向本地仓库时配合 -Build 离线执行。tools/build.ps1 -Offline 用当前固定版本。精简 tools/licenses.ps1 重复读取，tools/package.ps1 核对 PE、版本和 ZIP 内容，仅收集清单文件。程序已运行时避免替换原 EXE。后续若升级 Winc，先复核比对警告和实际渲染图，再更新审核基准。只想恢复旧参数可指定 -Ref 和旧 SHA 重新构建。详见 README 与 THIRD_PARTY。
+4. 初测发现中文字宽估算导致截断，改按 CPUI 字体测量，优先保障活动页。菜单定位改为对齐按钮，实测快速切换未保存圆点为关闭图标时点击可能漏掉，已保留同一点击区域并加拖动后点击的回归用例。验证资料见 [验证记录](./验证记录.md)。
+5. Windows 上实际运行 pwsh -File tools/update-winc.ps1 -Build 核对官方 dev，另跑 pwsh -File tools/update-winc.ps1 -Path "$env:LOCALAPPDATA\Codex\TreeNotes-P0\winc-ui" -Build 验证离线编译与打包。保留该上游 Git 检出用于离线复核，另存 Clippy 在本机项目专用 rustup 下，未修改用户全局工具链。工具自测 25 个断言、根项目常规测试 30 项和 release 含性能用例 31 项均通过。第一次 Clippy 发现解引用、路径前缀条件和单字符追加等四个旧提示，等价清理后 cargo clippy --locked --offline --no-deps --all-targets -- -D warnings 与 cargo fmt --check --package qinote 通过。
+6. 原有 dist/qinote.exe 0.1.0 仍有用户进程，未操作该进程和正式库，核对原 EXE 哈希未变。本次启动均指定隔离测试库。原生首次尝试取进程默认窗口时读到空标题，另一次关窗后又出现空标题句柄。改为枚举仅属于测试 PID 且标题包含 QiNote 的主窗口，按该句柄校验可见性后，关闭隐藏、重启唤回、会话文件与临时目录清理通过。在最终离线产物上复测通过。探测结束只终止本次测试实例，不能当作真实托盘菜单「退出」验收。入口与回退见 README。直接切换版本前先在旧程序整库备份并用 Ctrl+Q 退出。新版仍可读取旧库和会话。旧包保留在 dist/QiNote-0.1.0-win-x64.zip。未测试真实用户数据或实际降级。
+7. 本机交付 dist/QiNote-0.2.0-win-x64/qinote.exe（11,947,008 字节）及 dist/QiNote-0.2.0-win-x64.zip（6,273,366 字节，SHA-256 为 29F6D411ED9B737506B6CA5A3BD3C2E2AB980E9F1E080570EA68DF6F27EF255D）。三轮单独测试后补入验证记录，使用已编译的同一 EXE 重打包，再按字节比较 ZIP 和目录的 40 个文件，确认未打入笔记。dist/QiNote-0.2.0-light.png、dark、menu、outline、switcher 是用隔离合成库生成的界面预览，QA 摘要见 dist/QiNote-0.2.0-tests.txt。性能存在波动，500 篇下 10 KiB 切换中位 14.09–15.02 ms，高于旧版单轮 9.65 ms。10 KiB 输入中位 3.24–3.41 ms。1 MiB 密集文档仍有明显停顿。后续需同机交叉基准、真实 IME 与跨屏复核，切勿把数值更新当成 Winc IDE 功能合并。项目仍无 Git 远端或部署服务器，按约定仅提交本地 master。交付后保留工具与离线源码缓存。
+
+## 0.1.0 进展 · 2026-12-30
 
 用户在研究后明确同意按建议开始创建。项目名暂定栖页 QiNote。Windows x64 首版已进入本地试用验证，保留研究结论和最初范围如下。入口见 [README](./README.md)，源码从 [main.rs](./src/main.rs) 进入。Git 初始分支 master，未配置远端或已有部署服务器。
 

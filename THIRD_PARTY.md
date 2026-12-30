@@ -2,6 +2,10 @@
 
 QiNote 使用以下开源组件。本文件说明来源、改动与随包材料，不指定 QiNote 自有代码的许可。产品名称与图标独立设计。上游项目名称仅用于署名和说明来源。
 
+## 界面参考
+
+栖页 0.2 的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的工作区](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-app/src/view/workspace)。该版本的 [NOTICE](https://github.com/DEEIX-AI/winc/blob/74505b3f9768c1325d2309ea5597ac07cb7b75ad/NOTICE) 与 GPL-3.0-or-later 许可适用于相应的上游代码。界面由栖页用 CPUI 实现，更新工具从 [winc-theme](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-theme/src) 读取尺寸与颜色数值。具体参数来源提交见应用菜单「关于栖页」与源码 src/winc/generated.rs。未打包本次参考的 IDE 工作区实现、商标资源或图标。下表中的旧版 Winc 组件另有独立版本与许可。将来如引入新版实现，发布前需重新核对许可与分发要求。
+
 ## 编辑组件
 
 | 来源 | 本版使用范围 | 许可与随附材料 |

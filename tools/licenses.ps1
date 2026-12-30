@@ -1,7 +1,7 @@
 #requires -Version 7.2
 # Build the Windows x64 distribution's notices from the locked tree, offline.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$LlvmMingw)
+param([Parameter(Mandatory)][string]$LlvmMingw, [switch]$CollectOnly)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -75,13 +75,18 @@ foreach ($line in ($tree | Sort-Object -CaseSensitive)) {
         continue
     }
 
-    $dirs = @($indices | ForEach-Object { Join-Path $_.FullName "$name-$version" } | Where-Object { Test-Path -LiteralPath $_ -PathType Container })
+    # Check each locked source on every run, avoiding per-file provider lookups.
+    $dirs = @(foreach ($idx in $indices) {
+        $candidate = [IO.Path]::Combine($idx.FullName, "$name-$version")
+        if ([IO.Directory]::Exists($candidate)) { $candidate }
+    })
     if ($dirs.Count -ne 1) { throw "Cannot identify a unique cached source for $id" }
     $dir = $dirs[0]
     $entry = [ordered]@{}
-    foreach ($file in Get-ChildItem -LiteralPath $dir -File | Sort-Object Name) {
-        if ($file.Name -match '^(?:UNLICEN[CS]E|LICEN[CS]E|COPYRIGHT|COPYING|AUTHORS|NOTICE|CREDITS|PATENTS)(?:[.-]|$)') {
-            $entry[$file.Name] = [IO.File]::ReadAllText($file.FullName, $utf8)
+    foreach ($path in [IO.Directory]::GetFiles($dir) | Sort-Object) {
+        $label = [IO.Path]::GetFileName($path)
+        if ($label -match '^(?:UNLICEN[CS]E|LICEN[CS]E|COPYRIGHT|COPYING|AUTHORS|NOTICE|CREDITS|PATENTS)(?:[.-]|$)') {
+            $entry[$label] = [IO.File]::ReadAllText($path, $utf8)
         }
     }
     $ref = 'crates.txt'
@@ -121,17 +126,7 @@ foreach ($line in ($tree | Sort-Object -CaseSensitive)) {
 $files['packages.tsv'] = $utf8.GetBytes(($packages -join "`n") + "`n")
 $text = $bundle.ToString()
 $files['crates.txt'] = $utf8.GetBytes($text)
-foreach ($key in $files.Keys) {
-    if (!$files[$key].Length) { throw "Empty document: $key" }
-    $path = Join-Path $dest $key
-    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
-    [IO.File]::WriteAllBytes($path, $files[$key])
-    if (![Linq.Enumerable]::SequenceEqual([byte[]]$files[$key], [IO.File]::ReadAllBytes($path))) {
-        throw "Read-back mismatch: $key"
-    }
-}
-
-$rows = @(Import-Csv -LiteralPath (Join-Path $dest 'packages.tsv') -Delimiter "`t")
+$rows = @($utf8.GetString($files['packages.tsv']) | ConvertFrom-Csv -Delimiter "`t")
 if ($rows.Count -ne $seen.Count -or !$rows.Count) { throw 'Package inventory mismatch' }
 foreach ($row in $rows) {
     foreach ($doc in $row.documents -split ', ') {
@@ -141,4 +136,16 @@ foreach ($row in $rows) {
         throw "Missing text for $($row.package)"
     }
 }
-Write-Output "$target - $($rows.Count) packages ($vendorCount local, $($rows.Count - $vendorCount) registry), $($files.Count) documents verified."
+foreach ($key in $files.Keys) {
+    if (!$files[$key].Length) { throw "Empty document: $key" }
+}
+Write-Host "$target - $($rows.Count) packages ($vendorCount local, $($rows.Count - $vendorCount) registry), $($files.Count) documents verified."
+if ($CollectOnly) { return $files }
+foreach ($key in $files.Keys) {
+    $path = Join-Path $dest $key
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $path))
+    [IO.File]::WriteAllBytes($path, $files[$key])
+    if (![Linq.Enumerable]::SequenceEqual([byte[]]$files[$key], [IO.File]::ReadAllBytes($path))) {
+        throw "Read-back mismatch: $key"
+    }
+}

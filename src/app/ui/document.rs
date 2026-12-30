@@ -1,0 +1,403 @@
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(super) enum Format {
+    Undo,
+    Redo,
+    H1,
+    H2,
+    Bold,
+    Italic,
+    Code,
+    List,
+    Task,
+}
+use Format::*;
+pub(super) const FORMATS: &[(I, &str, &str, Format)] = &[
+    (I::Undo, "撤销", "Ctrl+Z", Undo),
+    (I::Redo, "重做", "Ctrl+Y", Redo),
+    (I::Heading1, "一级标题", "#", H1),
+    (I::Heading2, "二级标题", "##", H2),
+    (I::Bold, "加粗", "Ctrl+B", Bold),
+    (I::Italic, "斜体", "Ctrl+I", Italic),
+    (I::Code, "行内代码", "", Code),
+    (I::List, "项目列表", "", List),
+    (I::Checklist, "任务列表", "", Task),
+];
+
+impl Notebook {
+    pub(super) fn track_visit(&mut self) {
+        let Some(page) = self.session.pages.get(self.session.active) else {
+            return;
+        };
+        let c = &mut self.chrome;
+        if c.visits.get(c.cursor) == Some(&page.id) {
+            return;
+        }
+        c.visits.truncate(c.cursor + 1);
+        c.visits.push(page.id.clone());
+        if c.visits.len() > 128 {
+            c.visits.remove(0);
+        }
+        c.cursor = c.visits.len() - 1;
+    }
+    fn history_target(&self, back: bool) -> Option<usize> {
+        let c = &self.chrome;
+        let mut i = c.cursor;
+        while let Some(step) = if back {
+            i.checked_sub(1)
+        } else {
+            i.checked_add(1)
+        } {
+            let id = c.visits.get(step)?;
+            if self.page().is_none_or(|p| p.id != *id)
+                && (self.session.pages.iter().any(|p| p.id == *id)
+                    || self.notes.iter().any(|n| n.id == *id && !n.deleted))
+            {
+                return Some(step);
+            }
+            i = step;
+        }
+        None
+    }
+    pub(super) fn navigate(&mut self, back: bool) -> R {
+        if let Some(i) = self.history_target(back) {
+            let id = self.chrome.visits[i].clone();
+            if let Some(j) = self.session.pages.iter().position(|p| p.id == id) {
+                self.activate(j)?;
+            } else {
+                self.open_note(id, false)?;
+            }
+            self.chrome.cursor = i;
+        }
+        Ok(())
+    }
+    pub(in crate::app) fn move_tab(&mut self, from: usize, to: usize) -> R {
+        if from == to || from.max(to) >= self.session.pages.len() {
+            return Ok(());
+        }
+        self.before_switch()?;
+        let active = self.session.pages[self.session.active].id.clone();
+        let tab = self.session.pages.remove(from);
+        self.session.pages.insert(to, tab);
+        self.session.active = self
+            .session
+            .pages
+            .iter()
+            .position(|p| p.id == active)
+            .unwrap();
+        self.session_write()
+    }
+    fn strip(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>, width: f32) {
+        use tabs::Intent::*;
+        let models: Vec<_> = self
+            .session
+            .pages
+            .iter()
+            .enumerate()
+            .map(|(i, p)| tabs::Tab {
+                title: &p.title,
+                hint: p.path.as_ref().and_then(|p| p.to_str()).unwrap_or(&p.title),
+                dirty: if i == self.session.active {
+                    self.dirty()
+                } else {
+                    p.draft.is_some() || self.notes.iter().any(|n| n.id == p.id && n.dirty)
+                },
+                icon: if p.path.as_ref().is_none_or(|path| {
+                    path.extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("md"))
+                }) {
+                    I::Hash
+                } else {
+                    I::FileText
+                },
+            })
+            .collect();
+        let bar = tabs::Bar {
+            width,
+            tabs: &models,
+            active: self.session.active,
+            collapsed: self.session.workspace.hidden,
+            back: self.history_target(true).is_some(),
+            forward: self.history_target(false).is_some(),
+        };
+        if let Some(i) = self.chrome.strip.show(ui, bar) {
+            match i {
+                Activate(index) => *action = Some(Action::Tab(index)),
+                Close(index) => *action = Some(Action::Close(index)),
+                Context(index) => self.panel = Some(Panel::TabActions(index)),
+                Move(from, to) => *action = Some(Action::Move(from, to)),
+                New => self.compose(),
+                List => self.panel = Some(Panel::Switcher),
+                Back => *action = Some(Action::Navigate(true)),
+                Forward => *action = Some(Action::Navigate(false)),
+                ExpandSidebar => self.toggle_sidebar(),
+                Menu => self.panel = Some(Panel::Menu),
+            }
+        }
+    }
+    pub(super) fn format_command(&mut self, cmd: Format) {
+        if self.readonly || self.editor.composing() {
+            return;
+        }
+        match cmd {
+            Undo => self.editor.undo(),
+            Redo => self.editor.redo(),
+            H1 => self.editor.set_heading(1),
+            H2 => self.editor.set_heading(2),
+            Bold => self.editor.format(Mark::Strong),
+            Italic => self.editor.format(Mark::Emphasis),
+            Code => self.editor.format(Mark::Code),
+            List => self.editor.toggle_line_prefix("- "),
+            Task => self.editor.toggle_line_prefix("- [ ] "),
+        }
+        self.editor.focus();
+    }
+    fn toolbar(&mut self, ui: &mut Ui<'_>, width: f32) -> R {
+        let t = colors(ui);
+        ui.row()
+            .w_fill()
+            .h(SIDEBAR_HEADER)
+            .px(10)
+            .gap(3)
+            .items_center()
+            .children(|ui| {
+                if let Some(n) = &self.note {
+                    let deleted = n.deleted;
+                    let label = if deleted {
+                        "回收站".to_owned()
+                    } else if n.tags.is_empty() {
+                        "添加标签".to_owned()
+                    } else {
+                        n.tags.join("    ·    ")
+                    };
+                    let (_, r) = ui
+                        .row()
+                        .w_fill()
+                        .h(BUTTON_SMALL)
+                        .items_center()
+                        .rounded(RADIUS_ROW)
+                        .px(6)
+                        .gap(7)
+                        .hover(move |s| s.bg(t.hover))
+                        .children_with_response(|ui| {
+                            ui.glyph(if deleted { I::Trash } else { I::Tag }, 14., t.muted);
+                            ui.text(&label)
+                                .w_fill()
+                                .truncate()
+                                .text_size(UI_FONT_SMALL)
+                                .text_color(t.muted);
+                        });
+                    if r.clicked() {
+                        if deleted {
+                            self.trash(&n.id.clone(), true)?;
+                        } else {
+                            self.properties();
+                        }
+                    }
+                    ui.tooltip(
+                        &r,
+                        if deleted {
+                            "还原笔记"
+                        } else {
+                            "编辑标题与多层标签"
+                        },
+                    );
+                } else if let Some(path) = self.page().and_then(|p| p.path.as_ref()) {
+                    if icon(ui, I::FolderOpen, "定位文件") {
+                        reveal(path)?;
+                    }
+                    ui.text(path.to_string_lossy())
+                        .w_fill()
+                        .text_size(UI_FONT_SMALL)
+                        .text_color(t.muted)
+                        .truncate();
+                } else {
+                    ui.spacer();
+                }
+                if !self.readonly {
+                    for &(i, s, tip, cmd) in FORMATS {
+                        if width
+                            < match cmd {
+                                H1 | List => 730.,
+                                H2 | Italic | Code => 615.,
+                                _ => 520.,
+                            }
+                        {
+                            continue;
+                        }
+                        if matches!(cmd, H1) || (width < 730. && matches!(cmd, H2)) {
+                            divider(ui);
+                        }
+                        if icon(ui, i, &format!("{s}  {tip}")) {
+                            self.format_command(cmd);
+                        }
+                    }
+                    if width < 730. && icon(ui, I::More, "Markdown 格式") {
+                        self.panel = Some(Panel::Format);
+                    }
+                    if self.note.is_some() && icon(ui, I::Paperclip, "插入本地图片或附件")
+                    {
+                        ui.show_file_dialog("attach", FileDialog::open_files());
+                    }
+                    divider(ui);
+                }
+                if icon(ui, I::Search, "在文中查找  Ctrl+F") {
+                    self.panel = Some(Panel::Find);
+                }
+                let source = self.page().is_some_and(|p| p.view.source);
+                if glyph_button(
+                    ui,
+                    if source { I::Eye } else { I::Markdown },
+                    if source {
+                        "切换到即时渲染  Ctrl+E"
+                    } else {
+                        "切换到源码  Ctrl+E"
+                    },
+                    source,
+                    BUTTON_SMALL,
+                )
+                .clicked()
+                {
+                    self.toggle_source();
+                }
+                if !self.readonly && icon(ui, I::Save, "保存  Ctrl+S") {
+                    self.save()?;
+                }
+                Ok(())
+            })
+    }
+
+    pub(super) fn workspace_body(
+        &mut self,
+        ui: &mut Ui<'_>,
+        action: &mut Option<Action>,
+        width: f32,
+    ) -> R {
+        let t = colors(ui);
+        ui.column()
+            .fill()
+            .rounded(RADIUS_ISLAND)
+            .bg(t.card)
+            .pb(ISLAND_MARGIN)
+            .children(|ui| {
+                self.strip(ui, action, width);
+                if self.page().is_none() {
+                    ui.column().fill().gap(14).center().children(|ui| {
+                        ui.glyph(I::Leaf, 34., t.accent);
+                        ui.text("栖页")
+                            .text_color(t.text)
+                            .text_size(21)
+                            .font_semibold();
+                        caption(ui, "选择笔记，或将本地文件拖到标签栏");
+                        if button(ui, "新建笔记", I::Plus, true) {
+                            self.compose();
+                        }
+                    });
+                } else {
+                    self.toolbar(ui, width)?;
+                    let id = &self.session.pages[self.session.active].id;
+                    let area = ui.key(id, |ui| self.editor.show(ui, self.panel.is_some()));
+                    if self.panel.is_none() {
+                        if !ui.dropped_files().is_empty() {
+                            let insert = platform::dropped_on_editor(ui, area);
+                            *action = Some(Action::Files(ui.dropped_files().to_vec(), insert));
+                        }
+                        if self.editor.take_paste() {
+                            self.paste(ui)?;
+                        }
+                        if self.editor.take_context().is_some() {
+                            self.panel = Some(Panel::Context);
+                        }
+                        if let Some(href) = self.editor.take_link() {
+                            if self.note.is_some() && href.starts_with("assets/") {
+                                reveal(&files::asset_path(&self.root, &href)?)?;
+                            } else {
+                                self.panel = Some(Panel::Info("链接地址".into(), href));
+                            }
+                        }
+                    }
+                }
+                if action.is_none() && !ui.dropped_files().is_empty() && self.panel.is_none() {
+                    *action = Some(Action::Files(ui.dropped_files().to_vec(), false));
+                }
+                Ok(())
+            })
+    }
+    pub(super) fn status(&mut self, ui: &mut Ui<'_>) {
+        let t = colors(ui);
+        ui.row()
+            .w_fill()
+            .h(STATUS_HEIGHT)
+            .px(8)
+            .gap(9)
+            .items_center()
+            .children(|ui| {
+                if let Some(p) = self.page() {
+                    ui.glyph(
+                        if p.path.is_some() {
+                            I::FileText
+                        } else {
+                            I::Hash
+                        },
+                        13.,
+                        t.muted,
+                    );
+                    ui.text(&p.title)
+                        .text_size(UI_FONT_SMALL)
+                        .text_color(t.muted)
+                        .truncate()
+                        .w_fill();
+                } else {
+                    caption(ui, "栖页");
+                    ui.spacer();
+                }
+                let status = if let Some((_, s)) = self
+                    .toast
+                    .as_ref()
+                    .filter(|(t, _)| t.elapsed() < Duration::from_secs(3))
+                {
+                    ui.request_repaint_after(Duration::from_secs(1));
+                    s.as_str()
+                } else if self.page().is_none() {
+                    "就绪"
+                } else if self.readonly {
+                    "只读"
+                } else if self.editor.dirty() {
+                    "正在编辑"
+                } else if self.dirty() {
+                    "草稿已保留"
+                } else if self.note.is_none() {
+                    "外部文件"
+                } else {
+                    "已保存到本机"
+                };
+                caption(ui, status);
+                if let Some(p) = self.page() {
+                    divider(ui);
+                    let (line, col) = self.editor.caret_line_col();
+                    caption(ui, &format!("行 {line}，列 {col}"));
+                    if p.path.is_none() {
+                        caption(ui, "UTF-8");
+                    }
+                    caption(
+                        ui,
+                        if p.view.source {
+                            "Markdown 源码"
+                        } else {
+                            "Markdown"
+                        },
+                    );
+                    divider(ui);
+                    if icon(ui, I::Minus, "缩小字号") {
+                        self.session.zoom = self.session.zoom.saturating_sub(1).max(12);
+                    }
+                    caption(ui, &format!("{} px", self.session.zoom));
+                    if icon(ui, I::Plus, "放大字号") {
+                        self.session.zoom = (self.session.zoom + 1).min(28);
+                    }
+                    self.editor.set_font_size(self.session.zoom as f32);
+                }
+            });
+    }
+}

@@ -45,10 +45,10 @@ pub(crate) fn local(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        if let Some(Component::Prefix(p)) = path.components().next() {
-            if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) {
-                return Err("仅支持本地磁盘文件".into());
-            }
+        if let Some(Component::Prefix(p)) = path.components().next()
+            && !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        {
+            return Err("仅支持本地磁盘文件".into());
         }
         if path
             .components()

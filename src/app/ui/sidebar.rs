@@ -1,0 +1,539 @@
+use super::*;
+use std::rc::Rc;
+
+impl Notebook {
+    pub(super) fn toggle_sidebar(&mut self) {
+        if self.session.workspace.hidden {
+            self.set_pane(self.chrome.pane);
+        } else {
+            self.session.workspace.hidden = true;
+            self.chrome.focus_search = false;
+            self.clear_query();
+            self.editor.focus();
+        }
+    }
+
+    pub(super) fn set_pane(&mut self, pane: Pane) {
+        self.session.workspace.hidden = false;
+        self.chrome.pane = pane;
+        self.chrome.focus_search = pane == Pane::Search;
+        if pane != Pane::Search {
+            self.clear_query();
+            self.editor.focus();
+        }
+    }
+
+    fn clear_query(&mut self) {
+        if !self.query.is_empty() || self.search.busy || self.search.hits.is_some() {
+            self.query.clear();
+            // Invalidate in-flight results as well as the currently visible hits.
+            self.search.find("");
+        }
+    }
+
+    pub(super) fn cycle_theme(&mut self, ui: &mut Ui<'_>) {
+        let mode = self.session.workspace.mode.next();
+        self.session.workspace.mode = mode;
+        ui.set_appearance(mode.cpui());
+        self.editor.set_appearance(colors(ui).dark);
+        self.notice(mode.label());
+        ui.request_repaint();
+    }
+
+    pub(super) fn sidebar(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
+        let t = colors(ui);
+        ui.column()
+            .fill()
+            .bg(t.card)
+            .rounded(RADIUS_ISLAND)
+            .px(SIDEBAR_GAP)
+            .children(|ui| {
+                self.pane_bar(ui);
+                match self.chrome.pane {
+                    Pane::Notes => {
+                        self.library_header(ui);
+                        if !self.chrome.folded {
+                            ui.key("tags", |ui| self.tag_tree(ui, action));
+                        }
+                        line(ui);
+                        self.note_list(ui, action, false);
+                        line(ui);
+                        let count = self.notes.iter().filter(|n| n.deleted).count();
+                        ui.row()
+                            .w_fill()
+                            .h(SIDEBAR_HEADER)
+                            .items_center()
+                            .children(|ui| {
+                                if item(
+                                    ui,
+                                    "回收站",
+                                    I::Trash,
+                                    self.scope == Scope::Trash,
+                                    &count.to_string(),
+                                )
+                                .clicked()
+                                {
+                                    self.scope = Scope::Trash;
+                                    ui.request_repaint();
+                                }
+                            });
+                    }
+                    Pane::Search => ui.key("search", |ui| {
+                        let submit = self.search_field(ui);
+                        self.note_list(ui, action, submit);
+                    }),
+                    Pane::Outline => ui.key("outline", |ui| self.document_outline(ui)),
+                }
+            });
+    }
+
+    fn pane_bar(&mut self, ui: &mut Ui<'_>) {
+        ui.row()
+            .w_fill()
+            .h(TOP_BAR)
+            .gap(2)
+            .items_center()
+            .drag_window()
+            .children(|ui| {
+                if glyph_button(ui, I::Sidebar, "收起侧栏  Ctrl+Shift+B", false, BUTTON).clicked()
+                {
+                    self.toggle_sidebar();
+                    ui.request_repaint();
+                }
+                for (pane, glyph, hint) in [
+                    (Pane::Notes, I::Files, "笔记"),
+                    (Pane::Search, I::Search, "搜索笔记  Ctrl+Shift+F"),
+                    (Pane::Outline, I::ListTree, "文档大纲"),
+                ] {
+                    if glyph_button(ui, glyph, hint, self.chrome.pane == pane, BUTTON).clicked() {
+                        self.set_pane(pane);
+                        ui.request_repaint();
+                    }
+                }
+                ui.spacer();
+                let mode = self.session.workspace.mode;
+                let glyph = match mode {
+                    winc::Mode::System => I::Monitor,
+                    winc::Mode::Dark => I::Moon,
+                    winc::Mode::Light => I::Sun,
+                };
+                let tip = format!("{} · 切换到{}", mode.label(), mode.next().label());
+                if glyph_button(ui, glyph, &tip, false, BUTTON).clicked() {
+                    self.cycle_theme(ui);
+                }
+                if glyph_button(ui, I::Menu, "主菜单", false, BUTTON).clicked() {
+                    self.panel = Some(Panel::Menu);
+                }
+            });
+    }
+
+    fn library_header(&mut self, ui: &mut Ui<'_>) {
+        let t = colors(ui);
+        ui.row()
+            .w_fill()
+            .h(SIDEBAR_HEADER)
+            .pl(7)
+            .gap(3)
+            .items_center()
+            .children(|ui| {
+                ui.text("栖页")
+                    .text_color(t.text)
+                    .text_size(UI_FONT)
+                    .font_semibold();
+                caption(ui, " · 本地笔记");
+                ui.spacer();
+                if icon(ui, I::FilePlus, "新建笔记  Ctrl+N") {
+                    self.compose();
+                }
+                if icon(ui, I::Tag, "新建多层标签") {
+                    self.chrome.folded = false;
+                    self.title.clear();
+                    self.panel = Some(Panel::AddTag);
+                }
+                let (glyph, hint) = if self.chrome.folded {
+                    (I::ExpandAll, "展开分类与标签")
+                } else {
+                    (I::CollapseAll, "折叠分类与标签")
+                };
+                if icon(ui, glyph, hint) {
+                    self.chrome.folded = !self.chrome.folded;
+                }
+            });
+    }
+
+    fn tag_tree(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
+        let live = self.notes.iter().filter(|n| !n.deleted);
+        for (scope, glyph, title, count) in [
+            (Scope::All, I::Layers, "全部笔记", live.clone().count()),
+            (
+                Scope::Empty,
+                I::Inbox,
+                "未分类",
+                live.clone().filter(|n| n.tags.is_empty()).count(),
+            ),
+            (
+                Scope::Drafts,
+                I::Edit,
+                "草稿",
+                live.filter(|n| n.dirty).count(),
+            ),
+        ] {
+            if tree_row(ui, glyph, title, self.scope == scope, 0, &count.to_string())
+                .0
+                .clicked()
+            {
+                self.scope = scope;
+            }
+        }
+        ui.row()
+            .h(TREE_ROW)
+            .w_fill()
+            .px(8)
+            .items_center()
+            .children(|ui| {
+                caption(ui, "标签");
+                if self.tags.is_empty() {
+                    ui.spacer();
+                    caption(ui, "暂无标签");
+                }
+            });
+        let mut hidden = None;
+        let visible: Vec<_> = self
+            .tags
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tag)| {
+                if hidden.is_some_and(|d| tag.depth > d) {
+                    return None;
+                }
+                hidden = self
+                    .session
+                    .collapsed
+                    .contains(&tag.id)
+                    .then_some(tag.depth);
+                Some(i)
+            })
+            .collect();
+        if visible.is_empty() {
+            return;
+        }
+        let height = (ui.window_size().1 * 0.30).min(visible.len() as f32 * TREE_ROW);
+        ui.list(visible.len())
+            .row_height(TREE_ROW)
+            .h(height)
+            .row_key(|row| &self.tags[visible[row]].id)
+            .show(|ui, row| {
+                let i = visible[row];
+                let tag = &self.tags[i];
+                let parent = self
+                    .tags
+                    .get(i + 1)
+                    .is_some_and(|next| next.depth > tag.depth);
+                let closed = self.session.collapsed.contains(&tag.id);
+                let glyph = if !parent {
+                    I::Hash
+                } else if closed {
+                    I::ChevronRight
+                } else {
+                    I::ChevronDown
+                };
+                let selected =
+                    matches!(&self.scope, Scope::Branch { paths, .. } if paths.contains(&tag.path));
+                let (r, fold) = tree_row(
+                    ui,
+                    glyph,
+                    &tag.name,
+                    selected,
+                    tag.depth,
+                    &tag.count.to_string(),
+                );
+                if fold {
+                    if closed {
+                        self.session.collapsed.remove(&tag.id);
+                    } else {
+                        self.session.collapsed.insert(tag.id.clone());
+                    }
+                    ui.request_repaint();
+                } else if r.clicked() {
+                    self.scope.choose(&tag.path, ui.input().command);
+                }
+                if r.secondary_clicked() {
+                    self.panel = Some(Panel::Tag(tag.id.clone()));
+                }
+                if let Some(note) = ui.drop_target::<String>(&r).drop() {
+                    *action = Some(Action::Assign(note, tag.path.clone()));
+                }
+                ui.tooltip(&r, format!("{}    Ctrl + 单击多选", tag.path));
+            });
+    }
+
+    fn search_field(&mut self, ui: &mut Ui<'_>) -> bool {
+        let hint = if self.scope == Scope::Trash {
+            "搜索回收站标题"
+        } else {
+            "搜索标题和正文"
+        };
+        ui.row()
+            .h(TOP_BAR)
+            .w_fill()
+            .items_center()
+            .gap(4)
+            .children(|ui| {
+                let field = ui
+                    .text_input(&mut self.query)
+                    .icon(I::Search)
+                    .placeholder(hint)
+                    .w_fill()
+                    .response();
+                if std::mem::take(&mut self.chrome.focus_search) {
+                    ui.focus(&field);
+                }
+                if field.changed() {
+                    // flush() already refreshes the query for a modified library note.
+                    if self.note.is_some() && self.editor.dirty() && !self.readonly {
+                        if let Err(e) = self.flush() {
+                            self.fail(e);
+                        }
+                    } else if self.scope != Scope::Trash {
+                        self.search.find(&self.query);
+                    }
+                    ui.request_repaint();
+                }
+                let escape = self.panel.is_none()
+                    && field.focused()
+                    && ui.input().preedit.is_empty()
+                    && ui.take_key(Key::Escape);
+                if !self.query.is_empty() {
+                    if icon(ui, I::Close, "清除搜索") || escape {
+                        self.clear_query();
+                        ui.focus(&field);
+                    }
+                } else if escape {
+                    self.set_pane(Pane::Notes);
+                    ui.request_repaint();
+                }
+                field.submitted() && !self.search.busy && !self.query.trim().is_empty()
+            })
+    }
+
+    fn note_list(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>, submit: bool) {
+        let filtered: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|n| {
+                self.scope.includes(n)
+                    && if self.scope == Scope::Trash {
+                        n.title.contains(self.query.trim())
+                    } else {
+                        self.search
+                            .hits
+                            .as_ref()
+                            .is_none_or(|hits| hits.contains(&n.id))
+                    }
+            })
+            .collect();
+        ui.row()
+            .h(SIDEBAR_HEADER)
+            .w_fill()
+            .px(8)
+            .gap(4)
+            .items_center()
+            .children(|ui| {
+                let joined;
+                let label = match &mut self.scope {
+                    Scope::Branch { paths, any } if paths.len() > 1 => {
+                        if icon(ui, I::Filter, "切换全部匹配与任一匹配") {
+                            *any = !*any;
+                            ui.request_repaint();
+                        }
+                        joined = format!(
+                            "{} · {}",
+                            if *any { "任一" } else { "全部" },
+                            paths.join("，")
+                        );
+                        joined.as_str()
+                    }
+                    Scope::Branch { paths, .. } => {
+                        paths.first().map(String::as_str).unwrap_or("标签")
+                    }
+                    Scope::Trash => "回收站",
+                    Scope::Empty => "未分类",
+                    Scope::Drafts => "草稿",
+                    Scope::All if self.chrome.pane == Pane::Search => "全部笔记",
+                    Scope::All => "最近编辑",
+                };
+                let t = colors(ui);
+                ui.text(label)
+                    .text_size(UI_FONT_SMALL)
+                    .text_color(t.muted)
+                    .w_fill()
+                    .truncate();
+                if self.search.busy {
+                    caption(ui, "搜索中…");
+                } else {
+                    caption(ui, &format!("{} 篇", filtered.len()));
+                }
+                if self.scope != Scope::All && icon(ui, I::Close, "清除分类筛选") {
+                    self.scope = Scope::All;
+                    self.search.find(&self.query);
+                    ui.request_repaint();
+                }
+            });
+        if filtered.is_empty() {
+            if !self.search.busy {
+                empty_hint(
+                    ui,
+                    if self.query.trim().is_empty() {
+                        "暂无笔记"
+                    } else {
+                        "没有匹配的笔记"
+                    },
+                );
+            }
+            ui.spacer();
+            return;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        ui.list(filtered.len())
+            .row_height(BUTTON)
+            .fill()
+            .row_key(|i| &filtered[i].id)
+            .show(|ui, i| {
+                let n = filtered[i];
+                let active = self.note.as_ref().is_some_and(|note| note.id == n.id);
+                let glyph = if n.dirty { I::Edit } else { I::FileText };
+                let r = item(ui, &n.title, glyph, active, "");
+                if r.clicked() || r.middle_clicked() {
+                    *action = Some(Action::Open(n.id.clone(), r.middle_clicked()));
+                    self.editor.focus();
+                }
+                if r.secondary_clicked() {
+                    self.panel = Some(Panel::Note(n.id.clone()));
+                }
+                if !n.deleted {
+                    ui.drag_source(&r, || n.id.clone());
+                }
+                if r.hovered() {
+                    let minutes = now.saturating_sub(n.updated as u128) / 60000;
+                    let when = match minutes {
+                        0 => "刚刚".into(),
+                        1..60 => format!("{minutes} 分钟前"),
+                        60..1440 => format!("{} 小时前", minutes / 60),
+                        _ => format!("{} 天前", minutes / 1440),
+                    };
+                    ui.tooltip(&r, format!("{}   ·   {when}", n.title));
+                }
+            });
+        if submit {
+            *action = Some(Action::Open(filtered[0].id.clone(), false));
+            self.editor.focus();
+        }
+    }
+
+    fn document_outline(&mut self, ui: &mut Ui<'_>) {
+        let t = colors(ui);
+        ui.row()
+            .w_fill()
+            .h(SIDEBAR_HEADER)
+            .px(7)
+            .items_center()
+            .children(|ui| {
+                ui.text("文档大纲")
+                    .text_size(UI_FONT)
+                    .font_semibold()
+                    .text_color(t.text);
+            });
+        let Some(page) = self.page() else {
+            empty_hint(ui, "未打开文档");
+            return;
+        };
+        // CPUI drops this local on document change, text edit, or pane switch.
+        let headings = ui.local((&page.id, self.editor.generation()), || {
+            Rc::new(self.editor.outline())
+        });
+        if headings.is_empty() {
+            empty_hint(ui, "文档中暂无标题");
+            return;
+        }
+        let head = self.editor.position().1;
+        let active = headings.partition_point(|h| h.at <= head).checked_sub(1);
+        ui.list(headings.len())
+            .row_height(TREE_ROW)
+            .fill()
+            .show(|ui, i| {
+                let h = &headings[i];
+                let title = if h.title.is_empty() {
+                    "无标题"
+                } else {
+                    &h.title
+                };
+                let (r, _) = tree_row(
+                    ui,
+                    I::Hash,
+                    title,
+                    active == Some(i),
+                    h.level.saturating_sub(1) as usize,
+                    "",
+                );
+                if r.clicked() && !self.editor.composing() {
+                    self.editor.jump_to(h.at);
+                    self.editor.focus();
+                    ui.request_repaint();
+                }
+                ui.tooltip(&r, title);
+            });
+    }
+}
+
+fn tree_row(
+    ui: &mut Ui<'_>,
+    glyph: I,
+    title: &str,
+    selected: bool,
+    depth: usize,
+    hint: &str,
+) -> (cpui::Response, bool) {
+    let t = colors(ui);
+    let (fold, row) = ui
+        .row()
+        .w_fill()
+        .h(TREE_ROW)
+        .pl(6. + depth.min(6) as f32 * TREE_INDENT)
+        .pr(9)
+        .gap(6)
+        .items_center()
+        .rounded(RADIUS_ROW)
+        .when(selected, |s| s.bg(t.row))
+        .hover(move |s| s.bg(if selected { t.row } else { t.hover }))
+        .children_with_response(|ui| {
+            let fold = if matches!(glyph, I::ChevronDown | I::ChevronRight) {
+                glyph_button(ui, glyph, "展开或折叠", false, 18.).clicked()
+            } else {
+                ui.row().size(18, 18).center().children(|ui| {
+                    ui.glyph(glyph, 14., if selected { t.accent } else { t.muted });
+                });
+                false
+            };
+            ui.text(title)
+                .text_size(UI_FONT)
+                .text_color(if selected { t.accent } else { t.text })
+                .w_fill()
+                .truncate();
+            if !hint.is_empty() {
+                caption(ui, hint);
+            }
+            fold
+        });
+    (row, fold)
+}
+
+fn empty_hint(ui: &mut Ui<'_>, text: &str) {
+    ui.row()
+        .w_fill()
+        .h(44)
+        .center()
+        .children(|ui| caption(ui, text));
+}

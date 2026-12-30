@@ -92,11 +92,11 @@ fn do_not_persist_preedit() -> R {
     let d = Sandbox::new();
     let mut nb = d.open();
     let id = nb.note.as_ref().unwrap().id.clone();
-    let ed = &mut nb.editor;
+    let ed = nb.editor.raw();
     ed.ime.set_marked(&mut ed.engine, None, "zhongwen", None);
     assert!(nb.flush().is_err());
     assert!(!nb.store.load(&id)?.body.contains("zhongwen"));
-    let ed = &mut nb.editor;
+    let ed = nb.editor.raw();
     ed.ime.commit(&mut ed.engine, None, "中文", ed.typing);
     nb.flush()?;
     let text = nb.store.load(&id)?.body;
@@ -123,7 +123,7 @@ fn offscreen_app() {
     let d = Sandbox::new();
     let mut nb = d.open();
     let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
-    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -155,7 +155,7 @@ fn benchmark() -> R {
     let d = Sandbox::new();
     let mut nb = d.open();
     let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
-    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
     ctx.frame(&mut target, &mut nb);
     let body = "# 记录\n\n用于测试全库查询与恢复。**笔记** 12345\n\n".repeat(160);
     let mut ids = Vec::new();
@@ -198,7 +198,7 @@ fn benchmark() -> R {
         ctx.frame(&mut target, &mut nb);
         let mut times = Vec::new();
         for _ in 0..40 {
-            ctx.input.text.push_str("字");
+            ctx.input.text.push('字');
             let t = Instant::now();
             ctx.frame(&mut target, &mut nb);
             times.push(t.elapsed().as_secs_f64() * 1000.);
@@ -213,8 +213,8 @@ fn benchmark() -> R {
             ctx.frame(&mut target, &mut nb);
             times.push(t.elapsed().as_secs_f64() * 1000.);
         }
-        assert!(nb.editor.scroll_y > 0.);
-        let moved = nb.editor.scroll_y;
+        assert!(nb.editor.position().2 > 0.);
+        let moved = nb.editor.position().2;
         let before = target.snapshot().pixels.clone();
         target.invalidate();
         ctx.frame(&mut target, &mut nb);
@@ -246,7 +246,7 @@ fn benchmark() -> R {
         );
         let mut times = Vec::new();
         for _ in 0..if limit < 200000 { 25 } else { 5 } {
-            ctx.input.text.push_str("字");
+            ctx.input.text.push('字');
             let t = Instant::now();
             ctx.frame(&mut target, &mut nb);
             times.push(t.elapsed().as_secs_f64() * 1000.);
@@ -262,7 +262,7 @@ fn offscreen_drops_and_tabs() -> R {
     let d = Sandbox::new();
     let mut nb = d.open();
     let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
-    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -283,7 +283,7 @@ fn offscreen_drops_and_tabs() -> R {
     }
     assert_eq!(nb.session.pages.len(), 3);
     assert_eq!(nb.editor.text(), "# 我是外部文件");
-    ctx.input.pointer = Some((325., 23.));
+    ctx.input.pointer = Some((399., 25.));
     ctx.frame(&mut target, &mut nb);
     ctx.input.pressed = true;
     ctx.input.down = true;
@@ -301,7 +301,7 @@ fn offscreen_drops_and_tabs() -> R {
     }
     assert!(nb.editor.text().contains("](assets/"));
     assert_eq!(nb.session.pages.len(), 3);
-    ctx.input.pointer = Some((100., 397.));
+    ctx.input.pointer = Some((100., 269.));
     ctx.frame(&mut target, &mut nb);
     ctx.input.secondary = true;
     for _ in 0..3 {
@@ -317,7 +317,7 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     let d = Sandbox::new();
     let mut nb = d.open();
     let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
-    let mut ctx = cpui::Context::new(cpui::Theme::light());
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -330,9 +330,14 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     let mut nb = d.open();
     assert!(nb.editor.text().contains("保留退出前的最后几个字"));
     assert!(nb.dirty());
-    let mut ctx = cpui::Context::new(cpui::Theme::light());
-    nb.panel = Some(Panel::Menu);
-    ctx.input.pointer = Some((582., 526.));
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 275., 26.);
+    assert!(matches!(nb.panel, Some(Panel::Menu)));
+    snapshot(&target, "menu.png");
+    ctx.input.pointer = Some((147., 309.));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -342,4 +347,236 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     ctx.input.released = true;
     ctx.input.down = false;
     assert!(ctx.frame(&mut target, &mut nb).quit);
+}
+
+fn click(ctx: &mut cpui::Context, target: &mut cpui::Offscreen, nb: &mut Notebook, x: f32, y: f32) {
+    ctx.input.pointer = Some((x, y));
+    ctx.frame(target, nb);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(target, nb);
+    ctx.input.released = true;
+    ctx.input.down = false;
+    for _ in 0..3 {
+        ctx.frame(target, nb);
+    }
+}
+fn shortcut(ctx: &mut cpui::Context, target: &mut cpui::Offscreen, nb: &mut Notebook, key: &str) {
+    ctx.input.push_shortcut(cpui::Shortcut::parse(key).unwrap());
+    for _ in 0..3 {
+        ctx.frame(target, nb);
+    }
+}
+
+#[test]
+fn workspace_shortcuts_and_session_upgrade() -> R {
+    let d = Sandbox::new();
+    let nb = d.open();
+    let mut saved = serde_json::to_value(&nb.session).unwrap();
+    saved.as_object_mut().unwrap().remove("workspace");
+    nb.store.set_session(&saved.to_string())?;
+    drop(nb);
+    let mut nb = d.open();
+    assert_eq!(nb.session.workspace.mode, crate::winc::Mode::System);
+    let a = nb.page().unwrap().id.clone();
+    let b = nb
+        .store
+        .create("记录与复盘", "## 总结\n\n测试内容", &["工作/设备".into()])?;
+    let c = nb
+        .store
+        .create("材料清单", "## 物料", &["工作/库存".into()])?;
+    nb.refresh()?;
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    nb.editor.select_range(0..2);
+    let old = nb.editor.text();
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-b");
+    assert_eq!(nb.editor.text(), old);
+    assert!(
+        serde_json::to_value(&nb.session).unwrap()["workspace"]["hidden"]
+            .as_bool()
+            .unwrap()
+    );
+    snapshot(&target, "collapsed.png");
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-b");
+    nb.open_note(b.clone(), false)?;
+    ctx.frame(&mut target, &mut nb);
+    shortcut(&mut ctx, &mut target, &mut nb, "alt-left");
+    assert_eq!(nb.page().unwrap().id, a);
+    shortcut(&mut ctx, &mut target, &mut nb, "alt-right");
+    assert_eq!(nb.page().unwrap().id, b);
+    nb.open_note(c.clone(), true)?;
+    ctx.frame(&mut target, &mut nb);
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-tab");
+    assert_eq!(nb.page().unwrap().id, b);
+    nb.editor.insert("重要修订");
+    nb.move_tab(0, 1)?;
+    assert_eq!(nb.session.active, 1);
+    assert_eq!(nb.page().unwrap().id, b);
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-tab");
+    assert_eq!(nb.page().unwrap().id, c);
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-f");
+    ctx.input.text.push_str("测试内容");
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.query, "测试内容");
+    assert!(!nb.editor.text().contains("测试内容"));
+    snapshot(&target, "search.png");
+    nb.flush()?;
+    drop(nb);
+    let mut later = d.open();
+    assert_eq!(later.page().unwrap().id, c);
+    later.activate(1)?;
+    assert_eq!(later.page().unwrap().id, b);
+    assert!(later.editor.text().contains("重要修订"));
+    Ok(())
+}
+
+#[test]
+fn dark_workspace_and_narrow_overflow() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let first = nb.page().unwrap().id.clone();
+    for (title, tag) in [
+        ("周会纪要", "工作/项目甲"),
+        ("接口说明", "工作/项目乙"),
+        ("阅读清单", "学习/书摘"),
+        ("出行准备", "生活/旅行"),
+        ("季度复盘", "工作/项目甲"),
+    ] {
+        let id = nb
+            .store
+            .create(title, "## 待办\n\n- [ ] 验证需求", &[tag.to_owned()])?;
+        nb.open_note(id, true)?;
+    }
+    nb.refresh()?;
+    nb.activate(0)?;
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut light = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..4 {
+        light.frame(&mut target, &mut nb);
+    }
+    snapshot(&target, "light.png");
+    let mut ctx = cpui::Context::new(crate::winc::theme(true));
+    for _ in 0..4 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    snapshot(&target, "dark.png");
+    click(&mut ctx, &mut target, &mut nb, 118., 26.);
+    snapshot(&target, "outline.png");
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    let mut target = cpui::Offscreen::with_fonts(840., 560., 1.5, &fonts().font_set()).unwrap();
+    nb.activate(5)?;
+    for _ in 0..4 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    snapshot(&target, "narrow.png");
+    click(&mut ctx, &mut target, &mut nb, 700., 26.);
+    assert!(matches!(nb.panel, Some(Panel::Switcher)));
+    for _ in 0..4 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    snapshot(&target, "switcher.png");
+    click(&mut ctx, &mut target, &mut nb, 546., 62.);
+    assert_eq!(nb.page().unwrap().id, first);
+    assert!(nb.panel.is_none());
+    Ok(())
+}
+
+#[test]
+fn window_controls_theme_and_outline() {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    for (i, x) in [1074., 1104., 1134.].into_iter().enumerate() {
+        ctx.input.pointer = Some((x, 26.));
+        ctx.frame(&mut target, &mut nb);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut nb);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let out = ctx.frame(&mut target, &mut nb);
+        assert!(!out.quit && !out.close_window);
+        match i {
+            0 => assert!(out.minimize_window),
+            1 => assert_eq!(out.window_maximized, Some(true)),
+            _ => assert!(out.request_close),
+        }
+    }
+    let before = nb.editor.text();
+    click(&mut ctx, &mut target, &mut nb, 245., 26.);
+    assert_eq!(nb.session.workspace.mode, crate::winc::Mode::Dark);
+    click(&mut ctx, &mut target, &mut nb, 118., 26.);
+    let h = nb.editor.outline();
+    click(&mut ctx, &mut target, &mut nb, 92., 116.);
+    assert_eq!(nb.editor.position().1, h[1].at);
+    assert_eq!(nb.editor.text(), before);
+    nb.flush().unwrap();
+    drop(nb);
+    assert_eq!(d.open().session.workspace.mode, crate::winc::Mode::Dark);
+}
+
+#[test]
+fn tab_context_pin_drag_and_close() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let a = nb.page().unwrap().id.clone();
+    let b = nb.store.create("第二篇", "## 保存内容", &[])?;
+    nb.refresh()?;
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    ctx.input.pointer = Some((400., 24.));
+    ctx.frame(&mut target, &mut nb);
+    ctx.input.secondary = true;
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert!(matches!(nb.panel, Some(Panel::TabActions(0))));
+    click(&mut ctx, &mut target, &mut nb, 456., 48.);
+    assert!(nb.page().unwrap().pinned);
+    nb.open_note(b.clone(), false)?;
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.session.pages.len(), 2);
+    ctx.input.pointer = Some((390., 24.));
+    ctx.frame(&mut target, &mut nb);
+    ctx.input.pressed = true;
+    ctx.input.down = true;
+    ctx.frame(&mut target, &mut nb);
+    for x in [405., 418., 458., 490., 500.] {
+        ctx.input.pointer = Some((x, 24.));
+        ctx.frame(&mut target, &mut nb);
+    }
+    ctx.input.down = false;
+    ctx.input.released = true;
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.session.pages[1].id, a);
+    assert_eq!(nb.page().unwrap().id, b);
+    nb.editor.insert("草稿");
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    snapshot(&target, "beforeclose.png");
+    click(&mut ctx, &mut target, &mut nb, 446., 26.);
+    snapshot(&target, "afterclose.png");
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    assert!(nb.panel.is_none());
+    assert!(nb.editor.text().contains("草稿"));
+    Ok(())
 }
