@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>栖页 QiNote · W 图标选稿</title>
+<style>
+* { box-sizing: border-box }
+:root {
+  font: 15px/1.5 "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-variant-numeric: tabular-nums;
+  color: #21252b;
+  background: #fbfbfc;
+  --light: #fbfbfc;
+  --dark: #1b1e24;
+  --quiet: #5f6673;
+  --line: #e4e6eb;
+  --pad: max(3.5vw, (100vw - 1420px)/2);
+}
+body, h1, h2, p, h3 { margin: 0 }
+body { min-height: 100vh; background: var(--dark) }
+button, a { color: inherit; font: inherit; cursor: pointer; background: none; border: 0; padding: 0 }
+img { display: block }
+:focus-visible { outline: 3px solid #4288ed; outline-offset: -4px }
+::selection { color: #122753; background: #c5defd }
+header, header h1, .theme, .title, nav, .top { display: flex; align-items: center }
+header, .top { justify-content: space-between }
+header { padding: 0 var(--pad); height: 88px; border-bottom: 1px solid var(--line); background: var(--light) }
+h1 { font-size: 26px; letter-spacing: -.03em; font-weight: 640 }
+h1 span { border-left: 1px solid #cdd0d6; margin-left: 20px; padding-left: 20px; font: 500 17px/22px "Microsoft YaHei UI", sans-serif; letter-spacing: normal }
+header p { font-size: 14px; color: var(--quiet) }
+main {
+  --size: clamp(114px, 11.2vw, 168px);
+  display: grid; grid-template-columns: min(9vw, 128px) repeat(5, minmax(0,1fr));
+  grid-template-rows: 80px auto auto;
+  padding: 0 var(--pad);
+  background: linear-gradient(to bottom, var(--light) calc(50% + 40px), var(--dark) 0);
+}
+article { display: contents }
+.title { grid-column: var(--col); grid-row: 1; gap: 11px; justify-content: center; font-size: 18px; font-weight: 600 }
+.title span { color: #616975; font-size: 15px; font-weight: 500 }
+.light { --row: 2; background-color: var(--light) }
+.dark { --row: 3; color: #e9ecf1; --quiet: #a4acbb; --line: #32363f; background-color: var(--dark) }
+.theme { grid-column: 1; grid-row: var(--row); flex-direction: column; align-items: start; justify-content: center; font-size: 17px; gap: 6px }
+.theme svg { width: 24px; height: 24px; margin-bottom: 6px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round }
+.theme small { font: 13px/18px Consolas, monospace; color: var(--quiet); font-weight: normal }
+.sample {
+  grid-column: var(--col); grid-row: var(--row);
+  position: relative; display: grid; justify-items: center; align-content: center;
+  gap: 24px; height: calc(var(--size) + 152px);
+}
+.sample::after { content: ""; position: absolute; top: 16%; bottom: 16%; left: 0; width: 1px; background: var(--line) }
+.sample.light, .theme.light { padding-bottom: 26px }
+.sample:is(:hover,:focus-visible) { background: #6286b410 }
+.hero { width: var(--size); height: var(--size) }
+.strip { display: flex; align-items: end; justify-content: center; gap: clamp(9px, 1.1vw, 20px); color: var(--quiet); font-size: 12px }
+.strip span { display: grid; justify-items: center; gap: 8px }
+.strip img { flex-shrink: 0 }
+dialog { width: min(740px, 96vw); max-height: 94dvh; padding: 0; border: none; border-radius: 18px; color: inherit; background: var(--light) }
+dialog::backdrop { background: #0c101bb5 }
+.top { padding: 16px 24px; border-bottom: 1px solid var(--line) }
+.top h2 { font-size: 20px }
+.close { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 50% }
+.close:hover, nav a:hover { background: #809ac331 }
+.pair { display: grid; grid-template-columns: 1fr 1fr }
+.pair section { text-align: center; padding: 20px 4px 24px }
+.pair h3 { font-size: 15px; font-weight: 600 }
+.original { width: min(26vw,196px); height: auto; margin: 16px auto 20px }
+.pair .strip { gap: clamp(8px,1vw,14px) }
+nav { justify-content: center; gap: 10px; margin-top: 26px; font-size: 14px }
+nav a { border: 1px solid var(--line); padding: 8px 18px; border-radius: 7px; text-decoration: none; font-weight: 600 }
+.hint { color: var(--quiet); font-size: 13px; margin: 14px 12px 0 }
+@media (max-width: 1120px) {
+  :root { --pad: 2.5vw }
+  .sample .strip span:nth-child(2) { display: none }
+  .sample .strip { gap: 9px }
+}
+@media (max-width: 900px) {
+  main { display: block; background: var(--light); padding: 0 }
+  article { display: grid; grid-template-columns: 1fr 1fr }
+  .title { grid-column: 1/-1; height: 62px; border-top: 1px solid var(--line) }
+  .sample, .sample.light { grid-column: auto; grid-row: auto; padding: 20px 0; height: auto; gap: 16px }
+  .sample::after, .theme { display: none }
+  .sample .strip { gap: min(3vw,16px) }
+  .sample .strip span:nth-child(2) { display: grid }
+  header { padding: 16px 5vw; height: auto; flex-wrap: wrap; gap: 6px 18px; border: 0 }
+  h1 { font-size: 22px }
+  h1 span { font-size: 16px; margin-left: 14px; padding-left: 14px }
+  header p { font-size: 13px }
+}
+@media (max-width: 640px) {
+  .pair { grid-template-columns: 1fr }
+  .pair section { padding: 12px 0 18px }
+  .original { margin: 8px auto; width: 108px }
+  .pair nav { margin-top: 12px }
+  .top { padding: 7px 14px }
+  .sample .strip span:nth-child(2), .sample .strip span:nth-child(5) { display: none }
+}
+</style>
+<header>
+  <h1>栖页 QiNote<span>W 图标选稿</span></h1>
+  <p>选择图标，查看各尺寸并下载 SVG、PNG 或 ICO</p>
+</header>
+<main>
+  <h2 class="theme light"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4.2 4.2l2.1 2.1m11.4 11.4 2.1 2.1M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1"/></svg>浅色<small>#FBFBFC</small></h2>
+  <h2 class="theme dark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 14A9.3 9.3 0 0 1 10 3a9.3 9.3 0 1 0 11 11Z"/></svg>深色<small>#1B1E24</small></h2>
+</main>
+<dialog aria-labelledby="choice">
+  <div class="top">
+    <h2 id="choice"></h2>
+    <form method="dialog"><button class="close" aria-label="关闭"><svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4l12 12M4 16 16 4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.7"/></svg></button></form>
+  </div>
+  <div class="pair"></div>
+</dialog>
+<script>
+const designs = /* catalog */[];
+const dialog = document.querySelector('dialog');
+const themes = {light: '浅色', dark: '深色'};
+function strip(frames, sizes) {
+  return '<span class="strip" aria-hidden="true">' + sizes.map(n =>
+    `<span><img width="${n}" height="${n}" src="${frames[n]}" alt="">${n}</span>`).join('') + '</span>';
+}
+function inspect(design) {
+  document.getElementById('choice').textContent = design.id[0] + '　' + design.name;
+  document.querySelector('.pair').innerHTML = Object.entries(themes).map(([theme, label]) => {
+    const links = ['svg','png','ico'].map(ext =>
+      `<a href="${design[theme][ext]}" download="QiNote-${design.id}-${theme}.${ext}" aria-label="下载${label} ${ext}">${ext.toUpperCase()}</a>`).join('');
+    return `<section class="${theme}"><h3>${label}</h3>
+      <img class="original" width="256" height="256" src="${design[theme][256]}" alt="${design.name}${label}">
+      ${strip(design[theme],[16,20,24,32,40,48,64])}
+      <nav aria-label="${label}文件">${links}</nav>
+      <p class="hint">PNG 为 1024 px，ICO 含 16 至 256 px 共 10 档</p></section>`;
+  }).join('');
+  dialog.showModal();
+  dialog.scrollTop = 0;
+}
+for (const [i,design] of designs.entries()) {
+  const article = document.createElement('article');
+  article.style.setProperty('--col', i + 2);
+  article.innerHTML = `<h2 class="title"><span>${design.id[0]}</span>${design.name}</h2>`;
+  for (const [theme,label] of Object.entries(themes)) {
+    const button = document.createElement('button');
+    button.className = 'sample ' + theme;
+    button.setAttribute('aria-label', `查看${design.name}${label}图标与下载选项`);
+    button.innerHTML = `<img class="hero" src="${design[theme][256]}" alt="">${strip(design[theme],[16,20,24,32,48])}`;
+    button.onclick = () => inspect(design);
+    article.append(button);
+  }
+  document.querySelector('main').append(article);
+}
+dialog.addEventListener('click', event => {
+  if (event.target === dialog) dialog.close();
+});
+</script>
+</html>
