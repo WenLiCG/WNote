@@ -13,11 +13,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod directory;
+mod monitor;
 mod outside;
 mod tag_input;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod watcher;
 use outside::OpenMode;
 
 type R<T = ()> = Result<T, String>;
@@ -63,6 +66,7 @@ enum Scope {
     Empty,
     Drafts,
     Trash,
+    Missing,
     Branch {
         paths: Vec<String>,
         any: bool,
@@ -90,7 +94,15 @@ impl Scope {
         }
     }
     fn includes(&self, n: &Summary) -> bool {
+        if n.unavailable {
+            return if n.deleted {
+                matches!(self, Self::Trash)
+            } else {
+                matches!(self, Self::Missing) || matches!(self, Self::Drafts) && n.dirty
+            };
+        }
         match self {
+            Self::Missing => false,
             Self::All => !n.deleted,
             Self::Drafts => n.dirty && !n.deleted,
             Self::Empty => !n.deleted && n.tags.is_empty(),
@@ -118,6 +130,10 @@ enum Panel {
     Note(String),
     Tag(String),
     Menu,
+    Directory(crate::library::Summary),
+    Recover(String),
+    Conflict(String),
+    Busy,
     New,
     Find,
     Properties,
@@ -186,6 +202,7 @@ impl Search {
     }
 }
 struct Notebook {
+    directory: directory::Directory,
     root: PathBuf,
     store: Store,
     platform: Platform,
@@ -212,10 +229,13 @@ struct Notebook {
 }
 impl Notebook {
     fn open(root: PathBuf, platform: Platform) -> R<Self> {
+        Self::open_library(root, platform, true)
+    }
+    fn open_library(root: PathBuf, platform: Platform, welcome: bool) -> R<Self> {
         let path = root.join(DB);
         let first = !path.exists();
-        let store = Store::open(&path)?;
-        if first {
+        let store = Store::open_deferred(&path)?;
+        if first && welcome && !directory::contains_markdown(&root)? {
             store.create("从这里开始", WELCOME, &["栖页/入门".into()])?;
         }
         let stored = store.session()?;
@@ -240,6 +260,7 @@ impl Notebook {
         session.active = session.active.min(session.pages.len().saturating_sub(1));
         let tags = store.tags()?;
         let mut nb = Self {
+            directory: directory::Directory::default(),
             root,
             store,
             session,
@@ -278,6 +299,9 @@ impl Notebook {
     fn refresh(&mut self) -> R {
         self.notes = self.store.notes()?;
         self.tags = self.store.tags()?;
+        if self.scope == Scope::Missing && !self.notes.iter().any(|n| n.unavailable && !n.deleted) {
+            self.scope = Scope::All;
+        }
         self.search.find(&self.query);
         for page in &mut self.session.pages {
             if let Some(n) = self.notes.iter().find(|n| n.id == page.id) {
@@ -288,6 +312,7 @@ impl Notebook {
             && let Some(n) = self.notes.iter().find(|n| n.id == note.id)
         {
             note.tags = n.tags.clone();
+            note.title = n.title.clone();
         }
         Ok(())
     }
@@ -429,6 +454,20 @@ impl Notebook {
             self.notice("未找到匹配的文字");
         }
     }
+    fn save_or_resolve(&mut self) -> R {
+        if let Some(n) = self.note.as_ref()
+            && let Some(row) = self.notes.iter().find(|item| item.id == n.id)
+            && (row.unavailable || row.conflict)
+        {
+            self.panel = Some(if row.unavailable {
+                Panel::Recover(n.id.clone())
+            } else {
+                Panel::Conflict(n.id.clone())
+            });
+            return Ok(());
+        }
+        self.save()
+    }
     fn save(&mut self) -> R {
         if self.readonly || self.page().is_none() {
             return Ok(());
@@ -439,7 +478,7 @@ impl Notebook {
         }
         if let Some(n) = &mut self.note {
             n.body = self.editor.text();
-            n.rev = self.store.save(n)?;
+            self.store.save_current(n)?;
             n.body = String::new();
             n.dirty = false;
             self.refresh()?;
@@ -580,11 +619,18 @@ impl Notebook {
             if n.dirty {
                 self.store.draft(&n)?;
             } else {
-                n.rev = self.store.save(&n)?;
+                self.store.save_current(&mut n)?;
             }
             if self.note.as_ref().is_some_and(|c| c.id == id) {
-                n.body = String::new();
-                self.note = Some(n);
+                // Loading metadata can observe an external edit before the
+                // watcher does. Never pair that newer save token with stale text.
+                if self.note.as_ref().is_some_and(|old| old.base != n.base) {
+                    self.remember();
+                    self.load_current();
+                } else {
+                    n.body = String::new();
+                    self.note = Some(n);
+                }
             }
             self.refresh()?;
             self.notice("已添加标签");
@@ -605,6 +651,20 @@ impl Notebook {
     }
     fn archive(&mut self, folder: &Path, full: bool) -> R {
         self.flush()?;
+        let result = self.write_archive(folder, full);
+        // A backup or export may have reindexed an external change before
+        // the watcher saw it, even if publishing the archive later failed.
+        self.refresh()?;
+        if !self.dirty()
+            && let Some(n) = &self.note
+            && self.store.saved_changed(n)?
+        {
+            self.remember();
+            self.load_current();
+        }
+        result
+    }
+    fn write_archive(&mut self, folder: &Path, full: bool) -> R {
         let name = if full { "整库备份" } else { "Markdown" };
         let dest = folder.join(format!("栖页-{name}-{}", ulid::Ulid::new()));
         if full {
@@ -613,7 +673,7 @@ impl Notebook {
             let docs = self
                 .notes
                 .iter()
-                .filter(|n| !n.deleted)
+                .filter(|n| !n.deleted && (!n.unavailable || n.dirty))
                 .map(|n| {
                     let v = self.store.load(&n.id)?;
                     Ok(files::ExportNote {
@@ -629,7 +689,21 @@ impl Notebook {
         }
         self.panel = Some(Panel::Info(
             format!("{name}已完成"),
-            dest.display().to_string(),
+            if full && dest.join("missing").is_dir() {
+                format!(
+                    "{}\n\n缺失笔记的已保存缓存单独放在 missing 目录中。",
+                    dest.display()
+                )
+            } else if !full
+                && self
+                    .notes
+                    .iter()
+                    .any(|n| n.unavailable && !n.dirty && !n.deleted)
+            {
+                format!("{}\n\n已跳过缺失且没有草稿的笔记。", dest.display())
+            } else {
+                dest.display().to_string()
+            },
         ));
         Ok(())
     }
@@ -640,23 +714,13 @@ impl Notebook {
 fn run() -> R {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let bin = exe.parent().ok_or("无法定位程序")?;
-    let mut args = env::args_os().skip(1);
-    let root = match args.next() {
-        Some(s) if s == "--library" => PathBuf::from(args.next().ok_or("请指定本地库目录")?),
-        Some(_) => return Err("启动参数为 --library 本地目录".into()),
-        _ if bin.join("portable").is_file() => bin.join("notes-data"),
-        _ => PathBuf::from(env::var_os("LOCALAPPDATA").ok_or("未找到本地应用数据目录")?)
-            .join("QiNote"),
-    };
-    let root = std::path::absolute(root).map_err(|e| e.to_string())?;
-    if root.to_string_lossy().starts_with("\\\\") {
-        return Err("笔记库需要位于本地磁盘".into());
-    }
-    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let (root, settings) = directory::startup(bin)?;
     let Some(platform) = Platform::acquire(&root)? else {
         return Ok(());
     };
-    let nb = Notebook::open(root, platform)?;
+    let mut nb = Notebook::open(root, platform)?;
+    nb.directory.settings = settings;
+    nb.directory.enabled = true;
     cpui::run(
         cpui::Options::new("栖页    ·    QiNote")
             .size(1160, 780)

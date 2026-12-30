@@ -65,6 +65,12 @@ fn copy_assets(
             if owner.is_some() {
                 return Err(format!("发现多余的附件子目录，{}", path.display()));
             }
+            if files::assets::validate_id(&name).is_err() {
+                // Ordinary Markdown folders can use assets/<title>/picture.png.
+                // Copy referenced files separately, never traverse arbitrary trees.
+                files::regular(&path, true)?;
+                continue;
+            }
             copy_assets(root, &copy, Some(&name), hashes)?;
             continue;
         }
@@ -98,14 +104,18 @@ fn snapshot(store: &Store, root: &Path, temp: &Path) -> Result<(), String> {
     store.backup(&db)?;
     store.backup_documents(temp)?;
     let mut references = BTreeSet::new();
-    Store::open_reader(&db)?.visit_bodies(|body| files::links(body, &mut references))?;
+    let snapshot = Store::open_reader(&db)?;
+    snapshot.visit_bodies(|body| files::links(body, &mut references))?;
+    crate::library::ensure_included(root, temp)?;
 
     // Attachments are published before their links. Preserve unlinked files too, but never
     // copy through reparse points, reach outside the library, or include session contents.
     let mut hashes = BTreeMap::new();
     copy_assets(root, &temp.join("assets"), None, &mut hashes)?;
+    let linked = crate::library::copy_linked_files(&snapshot, root, temp)?;
+    drop(snapshot);
     for href in references {
-        files::asset_path(temp, &href)
+        crate::library::verify_link(temp, &href)
             .map_err(|reason| format!("笔记引用的附件缺失或无效（{href}）。{reason}"))?;
     }
     let manifest = serde_json::json!({
@@ -114,6 +124,7 @@ fn snapshot(store: &Store, root: &Path, temp: &Path) -> Result<(), String> {
         "library_sha256": checksum(&db)?,
         "documents_sha256": checksum(&temp.join("documents.json"))?,
         "assets_sha256": hashes,
+        "linked_files_sha256": linked,
     });
     let mut file = File::create_new(temp.join("manifest.json")).map_err(|e| e.to_string())?;
     let data = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
@@ -139,6 +150,36 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn ordinary_asset_folders_follow_links_and_unindexed_notes_block_partial_backups() {
+        let dir = Sandbox::new();
+        let root = dir.0.as_path();
+        let live = Store::open(&root.join("library.sqlite")).unwrap();
+        let media = root.join("assets/英语学习");
+        fs::create_dir_all(&media).unwrap();
+        fs::write(media.join("图 1.png"), b"image").unwrap();
+        fs::write(media.join("private.txt"), b"unrelated").unwrap();
+        live.create("课程", "![图](assets/英语学习/图%201.png)", &[])
+            .unwrap();
+        let dest = root.join("快照");
+        fs::write(root.join("刚复制.MD"), "新内容").unwrap();
+        assert!(backup(&live, root, &dest).unwrap_err().contains("尚未收录"));
+        assert!(!dest.exists());
+        crate::store::sync::Scanner::default()
+            .scan(&live, &[], &[], true)
+            .unwrap();
+        backup(&live, root, &dest).unwrap();
+        assert_eq!(
+            fs::read(dest.join("assets/英语学习/图 1.png")).unwrap(),
+            b"image"
+        );
+        assert!(!dest.join("assets/英语学习/private.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dest.join("刚复制.MD")).unwrap(),
+            "新内容"
+        );
     }
 
     #[test]

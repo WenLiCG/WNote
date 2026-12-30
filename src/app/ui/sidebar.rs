@@ -152,7 +152,7 @@ impl Notebook {
     }
 
     fn tag_tree(&mut self, ui: &mut Ui<'_>, action: &mut Option<Action>) {
-        let live = self.notes.iter().filter(|n| !n.deleted);
+        let live = self.notes.iter().filter(|n| !n.deleted && !n.unavailable);
         for (scope, glyph, title, count) in [
             (Scope::All, I::Layers, "全部笔记", live.clone().count()),
             (
@@ -165,7 +165,7 @@ impl Notebook {
                 Scope::Drafts,
                 I::Edit,
                 "草稿",
-                live.filter(|n| n.dirty).count(),
+                self.notes.iter().filter(|n| !n.deleted && n.dirty).count(),
             ),
         ] {
             if tree_row(ui, glyph, title, self.scope == scope, 0, &count.to_string())
@@ -174,6 +174,25 @@ impl Notebook {
             {
                 self.scope = scope;
             }
+        }
+        let missing = self
+            .notes
+            .iter()
+            .filter(|n| n.unavailable && !n.deleted)
+            .count();
+        if missing > 0
+            && tree_row(
+                ui,
+                I::FolderOpen,
+                "文件缺失",
+                self.scope == Scope::Missing,
+                0,
+                &missing.to_string(),
+            )
+            .0
+            .clicked()
+        {
+            self.scope = Scope::Missing;
         }
         ui.row()
             .h(TREE_ROW)
@@ -312,7 +331,7 @@ impl Notebook {
             .iter()
             .filter(|n| {
                 self.scope.includes(n)
-                    && if self.scope == Scope::Trash {
+                    && if matches!(self.scope, Scope::Trash | Scope::Missing) {
                         n.title.contains(self.query.trim())
                     } else {
                         self.search
@@ -347,6 +366,7 @@ impl Notebook {
                         paths.first().map(String::as_str).unwrap_or("标签")
                     }
                     Scope::Trash => "回收站",
+                    Scope::Missing => "文件缺失",
                     Scope::Empty => "未分类",
                     Scope::Drafts => "草稿",
                     Scope::All if self.chrome.pane == Pane::Search => "全部笔记",
@@ -395,7 +415,18 @@ impl Notebook {
                 let n = filtered[i];
                 let active = self.note.as_ref().is_some_and(|note| note.id == n.id);
                 let glyph = if n.dirty { I::Edit } else { I::FileText };
-                let r = item(ui, &n.title, glyph, active, "");
+                let hint = if n.unavailable {
+                    "找回"
+                } else if n.conflict {
+                    "有冲突"
+                } else {
+                    ""
+                };
+                let r = item(ui, &n.title, glyph, active, hint);
+                if n.unavailable && (r.clicked() || r.secondary_clicked() || r.middle_clicked()) {
+                    self.panel = Some(Panel::Recover(n.id.clone()));
+                    return;
+                }
                 if r.clicked() || r.middle_clicked() {
                     *action = Some(Action::Open(n.id.clone(), r.middle_clicked()));
                     self.editor.focus();

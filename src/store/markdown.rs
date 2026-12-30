@@ -63,8 +63,12 @@ fn stem(title: &str) -> String {
     s
 }
 
-fn checked(root: &Path, name: &str) -> Result<PathBuf> {
-    if !name.ends_with(".md") || name.len() <= 3 || name.chars().any(invalid) || reserved(name) {
+pub(super) fn checked(root: &Path, name: &str) -> Result<PathBuf> {
+    if !name.to_ascii_lowercase().ends_with(".md")
+        || name.len() <= 3
+        || name.chars().any(invalid)
+        || reserved(name)
+    {
         return Err("笔记文件名无效，请检查库索引".into());
     }
     Ok(root.join(name))
@@ -79,6 +83,9 @@ fn read(path: &Path) -> Result<String> {
     files::open_managed(path)?
         .read_to_string(&mut body)
         .map_err(|e| format!("无法读取 UTF-8 笔记 {}（{e}）", path.display()))?;
+    if body.contains('\0') {
+        return Err("正文包含空字符，请确认 Markdown 使用 UTF-8 编码".into());
+    }
     Ok(body)
 }
 
@@ -97,7 +104,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 
 // Publish only fully flushed, verified UTF-8 text. The same directory keeps
 // the eventual move or replacement on one volume.
-fn staged<T>(root: &Path, body: &str, finish: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+pub(super) fn staged<T>(
+    root: &Path,
+    body: &str,
+    finish: impl FnOnce(&Path) -> Result<T>,
+) -> Result<T> {
     let tmp = root.join(format!(".{}.tmp", new_id()));
     let output = File::create_new(&tmp).map_err(|e| e.to_string())?;
     let result = flush(output, body.as_bytes()).and_then(|()| {
@@ -248,6 +259,9 @@ pub(super) fn save(
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .map_err(db_error)?;
+    if note.base.is_some_and(|base| base != expected) {
+        return Err(CONFLICT.into());
+    }
     let path = checked(root, &name)?;
     let rename = stem(previous_title) != stem(&note.title);
     let original = guard(&path, rename, &expected)?;
@@ -392,7 +406,14 @@ impl Store {
         }
         write(&self.library, |db| {
             for id in ids(db)? {
-                self.refresh_saved(&id, strict)?;
+                if strict && !files::present(&self.document_path(&id)?)? {
+                    // A missing file remains missing in a backup. The saved cache
+                    // is verified and included in a separate recovery directory.
+                    db.execute("UPDATE markdown SET unavailable=1 WHERE note_id=?1", [&id])
+                        .map_err(db_error)?;
+                } else {
+                    self.refresh_saved(&id, strict)?;
+                }
             }
             Ok(())
         })
@@ -413,10 +434,14 @@ impl Store {
             Err(e) => return Err(e),
         };
         let digest = sha(&body);
-        let (changed, unavailable, has_draft): (bool, bool, bool) = self.library.query_row(
-            "SELECT digest<>?2,unavailable,draft_base IS NOT NULL FROM markdown WHERE note_id=?1",
-            params![id,digest.as_slice()], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
-        ).map_err(db_error)?;
+        let (changed, unavailable): (bool, bool) = self
+            .library
+            .query_row(
+                "SELECT digest<>?2,unavailable FROM markdown WHERE note_id=?1",
+                params![id, digest.as_slice()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .map_err(db_error)?;
         if changed || unavailable {
             self.library
                 .execute(
@@ -432,15 +457,21 @@ impl Store {
                     params![id, body, now()],
                 )
                 .map_err(db_error)?;
-            // A checkpoint may continue after an external edit. The original
-            // draft_base still prevents that checkpoint overwriting the file.
-            if !has_draft {
-                self.library
-                    .execute("UPDATE notes SET rev=rev+1 WHERE id=?1", [id])
-                    .map_err(db_error)?;
-            }
+            // As in sync::publish, indexing never invalidates an editor revision.
+            // Its original base digest guards both pending and persisted drafts.
         }
         Ok(Some(body))
+    }
+
+    pub fn saved_changed(&self, n: &Note) -> Result<bool> {
+        let Some(base) = n.base else { return Ok(false) };
+        self.library
+            .query_row(
+                "SELECT digest<>?2 OR unavailable FROM markdown WHERE note_id=?1",
+                params![n.id, base.as_slice()],
+                |r| r.get(0),
+            )
+            .map_err(db_error)
     }
 
     pub(super) fn read_saved(&self, note: &mut Note) -> Result<()> {
@@ -448,12 +479,6 @@ impl Store {
             note.body = read(&self.document_path(&note.id)?)?;
         } else {
             note.body = self.refresh_saved(&note.id, true)?.ok_or("笔记不可用")?;
-            note.rev = self
-                .library
-                .query_row("SELECT rev FROM notes WHERE id=?1", [&note.id], |r| {
-                    r.get(0)
-                })
-                .map_err(db_error)?;
         }
         Ok(())
     }
@@ -498,11 +523,27 @@ impl Store {
                 )
                 .map_err(db_error)?;
             let original = self.document_path(&id)?;
-            let copy = checked(dest, &name)?;
-            files::regular(&original, false)?;
+            let missing = !files::present(&original)?;
+            let copy = if missing {
+                let recovery = dest.join("missing");
+                if !files::present(&recovery)? {
+                    fs::create_dir(&recovery).map_err(|e| e.to_string())?;
+                }
+                files::regular(&recovery, true)?;
+                checked(&recovery, &name)?
+            } else {
+                files::regular(&original, false)?;
+                checked(dest, &name)?
+            };
             let mut out = File::create_new(&copy).map_err(|e| format!("无法备份 {name}（{e}）"))?;
-            let hash = files::transfer(files::open_managed(&original)?, &mut out)
-                .map_err(|e| e.to_string())?;
+            let hash = if missing {
+                let cached: String = index.library.query_row(
+                    "SELECT body FROM documents d JOIN markdown m ON d.note_id=m.note_id WHERE d.note_id=?1 AND draft=0 AND m.unavailable=1",
+                    [&id], |r|r.get(0)).map_err(|_|format!("备份期间文件消失（{name}），请重试"))?;
+                files::transfer(cached.as_bytes(), &mut out)
+            } else {
+                files::transfer(files::open_managed(&original)?, &mut out)
+            }.map_err(|e| e.to_string())?;
             out.sync_all().map_err(|e| e.to_string())?;
             drop(out);
             if hash
@@ -526,7 +567,7 @@ impl Store {
             };
             notes.push(serde_json::json!({
                 "id":id,"file":name,"title":title,"tags":saved,
-                "trashed":deleted,"sha256":hash,"draft":working,
+                "trashed":deleted,"sha256":hash,"draft":working,"missing":missing,
             }));
         }
         let tags = index

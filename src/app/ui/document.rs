@@ -259,7 +259,7 @@ impl Notebook {
                     self.toggle_source();
                 }
                 if !self.readonly && icon(ui, I::Save, "保存  Ctrl+S") {
-                    self.save()?;
+                    self.save_or_resolve()?;
                 }
                 Ok(())
             })
@@ -361,6 +361,22 @@ impl Notebook {
                     caption(ui, "栖页");
                     ui.spacer();
                 }
+                if let Some(p) = self.page().filter(|p| p.path.is_none())
+                    && let Some(n) = self.notes.iter().find(|n| n.id == p.id)
+                {
+                    let action = if n.unavailable {
+                        Some(("找回文件", Panel::Recover(n.id.clone())))
+                    } else if n.conflict {
+                        Some(("处理冲突", Panel::Conflict(n.id.clone())))
+                    } else {
+                        None
+                    };
+                    if let Some((text, panel)) = action
+                        && button(ui, text, I::Copy, false)
+                    {
+                        self.panel = Some(panel);
+                    }
+                }
                 let status = if let Some((_, s)) = self
                     .toast
                     .as_ref()
@@ -368,6 +384,8 @@ impl Notebook {
                 {
                     ui.request_repaint_after(Duration::from_secs(1));
                     s.as_str()
+                } else if self.directory.checking {
+                    "正在检查目录"
                 } else if self.page().is_none() {
                     "就绪"
                 } else if self.readonly {

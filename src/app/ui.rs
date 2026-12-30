@@ -138,6 +138,7 @@ impl Notebook {
         Ok(())
     }
     fn frame(&mut self, ui: &mut Ui<'_>) -> R {
+        self.directory_frame(ui)?;
         self.platform.attach(ui);
         if self.panel.is_none() && !self.queue.is_empty() {
             self.advance_queue()?;
@@ -153,6 +154,23 @@ impl Notebook {
         let panel = self.panel.clone();
         let has_panel = panel.is_some();
         if panel.is_none() {
+            if let Some(path) = ui
+                .file_dialog_result("library")
+                .and_then(|list| list.first())
+            {
+                self.panel = Some(Panel::Directory(crate::library::inspect(&self.root, path)?));
+                ui.request_repaint();
+            }
+            if let Some(path) = ui
+                .file_dialog_result("recover")
+                .and_then(|list| list.first())
+                && let Some(id) = self.directory.restore_id.take()
+            {
+                self.recover_file(&id, Some(path))?;
+            }
+            if ui.key_pressed(Key::F5) && !self.editor.composing() {
+                self.request_scan(ui)?;
+            }
             for (key, full) in [("backup", true), ("export", false)] {
                 if let Some(p) = ui.file_dialog_result(key).and_then(|files| files.first()) {
                     self.archive(p, full)?;
@@ -204,7 +222,7 @@ impl Notebook {
                         }
                         'n' => self.compose(),
                         'f' if self.page().is_some() => self.panel = Some(Panel::Find),
-                        's' => self.save()?,
+                        's' => self.save_or_resolve()?,
                         'q' => self.quit = true,
                         'w' if self.page().is_some() => {
                             action = Some(Action::Close(self.session.active))
@@ -273,7 +291,7 @@ impl Notebook {
         if std::mem::take(&mut self.quit) {
             self.flush()?;
             ui.quit();
-        } else if !matches!(self.panel, Some(Panel::Error(_))) {
+        } else if !self.busy() && !matches!(self.panel, Some(Panel::Error(_))) {
             self.autosave(ui)?;
         }
         Ok(())
@@ -292,6 +310,10 @@ impl cpui::App for Notebook {
         }
     }
     fn close_requested(&mut self, _: cpui::Window) -> bool {
+        if self.busy() {
+            self.platform.hide();
+            return false;
+        }
         match self.flush() {
             Ok(()) => self.platform.hide(),
             Err(e) => self.fail(e),
@@ -300,6 +322,10 @@ impl cpui::App for Notebook {
     }
     fn update(&mut self, app: &mut cpui::AppControl<'_>) {
         if self.platform.update(app) {
+            if self.busy() {
+                app.focus_window(cpui::Window::MAIN);
+                return;
+            }
             match self.flush() {
                 Ok(()) => app.quit(),
                 Err(e) => {

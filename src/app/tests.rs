@@ -337,7 +337,7 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
     snapshot(&target, "menu.png");
-    ctx.input.pointer = Some((147., 186.));
+    ctx.input.pointer = Some((147., 246.));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -525,7 +525,7 @@ fn window_controls_theme_and_outline() {
     shortcut(&mut ctx, &mut target, &mut nb, "escape");
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
-    click(&mut ctx, &mut target, &mut nb, 147., 126.);
+    click(&mut ctx, &mut target, &mut nb, 147., 186.);
     assert_eq!(nb.session.workspace.mode, crate::winc::Mode::Dark);
     click(&mut ctx, &mut target, &mut nb, 118., 26.);
     let h = nb.editor.outline();
@@ -1005,3 +1005,5 @@ fn unmodified_non_text_files_close_without_importing() -> R {
     assert!(!d.0.join("assets").exists());
     Ok(())
 }
+
+mod disk;

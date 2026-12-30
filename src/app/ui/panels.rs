@@ -10,6 +10,10 @@ impl Notebook {
             Panel::TabActions(_) => "标签页",
             Panel::Format => "Markdown",
             Panel::Menu => "栖页",
+            Panel::Directory(_) => "更换笔记库目录",
+            Panel::Busy => "正在处理笔记库",
+            Panel::Conflict(_) => "磁盘和草稿都有修改",
+            Panel::Recover(_) => "找回笔记文件",
             Panel::Note(_) => "笔记操作",
             Panel::Tag(_) => "标签操作",
             Panel::New => "新建笔记",
@@ -35,7 +39,7 @@ impl Notebook {
                     .font_semibold()
                     .text_size(17);
                 ui.spacer();
-                if icon(ui, I::Close, "取消") {
+                if !matches!(panel, Panel::Busy) && icon(ui, I::Close, "取消") {
                     dismiss = true;
                 }
             });
@@ -137,12 +141,141 @@ impl Notebook {
                     }
                 }
             }
+            Panel::Busy => {
+                ui.text("正在核对文件和附件，请稍候。完成后会自动显示结果。")
+                    .text_size(14)
+                    .text_color(t.text)
+                    .line_clamp(3);
+                dismiss = false;
+            }
+            Panel::Directory(dir) => {
+                caption(ui, "当前目录");
+                ui.text(self.root.display().to_string())
+                    .text_size(14)
+                    .text_color(t.text)
+                    .w_fill()
+                    .line_clamp(2);
+                caption(
+                    ui,
+                    &format!(
+                        "目标目录 · {} · {} 个 Markdown 文件",
+                        if dir.existing {
+                            "已有笔记库"
+                        } else if dir.empty {
+                            "空目录"
+                        } else {
+                            "本地目录"
+                        },
+                        dir.count
+                    ),
+                );
+                ui.text(dir.path.display().to_string())
+                    .text_size(14)
+                    .text_color(t.text)
+                    .w_fill()
+                    .line_clamp(2);
+                line(ui);
+                if dir.empty {
+                    if choice(ui, "复制整库到这里并切换", I::Copy, "含本机会话") {
+                        self.change_directory(dir, directory::Operation::Copy)?;
+                        next = Some(Panel::Busy);
+                    }
+                } else if (dir.count > 0 || dir.existing)
+                    && choice(ui, "合并到当前库", I::FilePlus, "导入已保存的笔记")
+                {
+                    self.change_directory(dir, directory::Operation::Merge)?;
+                    next = Some(Panel::Busy);
+                }
+                if choice(
+                    ui,
+                    if dir.empty {
+                        "新建空库并切换"
+                    } else {
+                        "切换到此目录"
+                    },
+                    I::FolderOpen,
+                    "保留原库",
+                ) {
+                    self.change_directory(dir, directory::Operation::Switch)?;
+                    next = Some(Panel::Busy);
+                }
+                caption(
+                    ui,
+                    if self.directory.settings.is_some() {
+                        "切换后，栖页会记住新目录。"
+                    } else {
+                        "已指定启动目录，本次切换仅对当前会话生效。"
+                    },
+                );
+                choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::Recover(id) => {
+                let path = self.store.document_path(id)?;
+                ui.text(path.display().to_string())
+                    .text_size(14)
+                    .text_color(t.text)
+                    .w_fill()
+                    .line_clamp(3);
+                caption(ui, "文件缺失或无法读取，原有标签和草稿已保留。");
+                if !files::present(&path)? {
+                    if choice(ui, "恢复上次保存的正文", I::Undo, "从本地缓存恢复") {
+                        self.recover_file(id, None)?;
+                    }
+                    if choice(ui, "从文件恢复副本", I::FolderOpen, "保留所选原件") {
+                        self.directory.restore_id = Some(id.clone());
+                        ui.show_file_dialog("recover", FileDialog::open_file());
+                    }
+                }
+                if self.notes.iter().any(|n| &n.id == id && n.dirty)
+                    && choice(ui, "查看保留的草稿", I::Edit, "")
+                {
+                    self.open_note(id.clone(), true)?;
+                }
+                if self.notes.iter().any(|n| &n.id == id && n.deleted) {
+                    if choice(ui, "还原笔记记录", I::Undo, "保留缺失状态") {
+                        self.trash(id, true)?;
+                        self.scope = Scope::Missing;
+                    }
+                } else if choice(ui, "移到回收站", I::Trash, "保留缓存与附件") {
+                    next = Some(Panel::Trash(id.clone()));
+                }
+                if choice(ui, "重新检查目录", I::Search, "F5") {
+                    self.request_scan(ui)?;
+                }
+                choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::Conflict(id) => {
+                let n = self
+                    .notes
+                    .iter()
+                    .find(|n| &n.id == id)
+                    .ok_or("找不到这篇笔记")?;
+                ui.text(&n.title)
+                    .text_size(15)
+                    .text_color(t.text)
+                    .w_fill()
+                    .truncate();
+                caption(ui, "磁盘文件保持原样，可将编辑中的草稿另存为新笔记。");
+                if choice(ui, "保留两份", I::FilePlus, "草稿另存为新笔记") {
+                    self.resolve_copy(id, true)?;
+                }
+                if choice(ui, "丢弃草稿，使用磁盘版本", I::Undo, "") {
+                    self.resolve_copy(id, false)?;
+                }
+                choice(ui, "暂不处理", I::Close, "Esc");
+            }
             Panel::Menu => {
                 if choice(ui, "整库备份", I::Database, "含回收站与附件") {
                     ui.show_file_dialog("backup", FileDialog::open_folder());
                 }
                 if choice(ui, "查看本地库", I::HardDrive, "") {
                     reveal(&self.root.join(DB))?;
+                }
+                if choice(ui, "更换笔记库目录", I::FolderOpen, "") {
+                    ui.show_file_dialog("library", FileDialog::open_folder());
+                }
+                if choice(ui, "刷新笔记库", I::Search, "F5") {
+                    self.request_scan(ui)?;
                 }
                 line(ui);
                 if choice(
@@ -187,6 +320,11 @@ impl Notebook {
                 }
             }
             Panel::Note(id) => {
+                if self.notes.iter().any(|n| &n.id == id && n.conflict)
+                    && choice(ui, "处理版本冲突", I::Copy, "")
+                {
+                    next = Some(Panel::Conflict(id.clone()));
+                }
                 if choice(ui, "在新标签页中打开", I::FilePlus, "") {
                     self.open_note(id.clone(), true)?;
                 }
@@ -450,8 +588,9 @@ impl Notebook {
         let width = if menu { 248. } else { 416. };
         let rows = match &panel {
             Panel::Format => 9,
+            Panel::Menu => 7,
             Panel::Tag(_) => 4,
-            Panel::Note(_) => 5,
+            Panel::Note(_) => 6,
             Panel::Switcher => self.session.pages.len().min(10),
             Panel::TabActions(_) => 2,
             _ => 5,
@@ -498,7 +637,10 @@ impl Notebook {
                 (res, card.rect())
             });
         let (mut dismiss, next) = res?;
-        if scrim.clicked() && ui.pointer().is_some_and(|(x, y)| !rect.contains(x, y)) {
+        if !self.busy()
+            && scrim.clicked()
+            && ui.pointer().is_some_and(|(x, y)| !rect.contains(x, y))
+        {
             dismiss = true;
         }
         if dismiss {

@@ -1,0 +1,723 @@
+//! Single-library directory operations. A merge commits one complete note at a
+//! time. Copying a library to an empty directory leaves the original in place.
+use crate::{backup, files, store::Store};
+use pulldown_cmark::CowStr;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use ulid::Ulid;
+use unicode_normalization::UnicodeNormalization;
+
+type Result<T> = std::result::Result<T, String>;
+const DB: &str = "library.sqlite";
+
+#[derive(Clone, Debug)]
+pub struct Summary {
+    pub path: PathBuf,
+    pub count: usize,
+    pub empty: bool,
+    pub existing: bool,
+}
+
+fn local_dir(dir: &Path) -> Result<PathBuf> {
+    files::local(dir)?;
+    let abs = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+        let drive = abs.ancestors().last().ok_or("请选择本地磁盘目录")?;
+        let wide: Vec<u16> = drive.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: wide is a NUL-terminated volume root. DRIVE_REMOTE is 4.
+        if unsafe { GetDriveTypeW(wide.as_ptr()) } == 4 {
+            return Err("请选择本地磁盘目录".into());
+        }
+    }
+    for parent in abs.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        files::regular(parent, true)?;
+    }
+    let full = fs::canonicalize(&abs).map_err(|e| e.to_string())?;
+    files::local(&full)?;
+    Ok(antheia_io::plain_path(&full))
+}
+
+fn markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+}
+
+fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
+    fs::read_dir(dir)
+        .and_then(|rows| rows.map(|e| e.map(|v| v.path())).collect())
+        .map_err(|e| format!("无法列出 {}（{e}）", dir.display()))
+}
+
+pub fn inspect(root: &Path, dir: &Path) -> Result<Summary> {
+    let root = local_dir(root)?;
+    let path = local_dir(dir)?;
+    let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    if key(&root).starts_with(key(&path)) || key(&path).starts_with(key(&root)) {
+        return Err("请另选目录，两个笔记库不能相同或互相包含。".into());
+    }
+    let list = entries(&path)?;
+    let mut count = 0;
+    for p in &list {
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        if name.starts_with(DB) || name == ".qinote.lock" {
+            files::regular(p, false)?;
+        }
+        if name == "assets" {
+            files::regular(p, true)?;
+        }
+        if markdown(p) && fs::symlink_metadata(p).is_ok_and(|m| m.is_file()) {
+            count += 1;
+        }
+    }
+    let existing = files::present(&path.join(DB))?;
+    Ok(Summary {
+        path,
+        count,
+        empty: list.is_empty(),
+        existing,
+    })
+}
+
+fn text(path: &Path) -> Result<String> {
+    let mut body = String::new();
+    files::open_managed(path)?
+        .read_to_string(&mut body)
+        .map_err(|e| format!("无法读取 UTF-8 正文（{e}）"))?;
+    if body.contains('\0') {
+        return Err("文件含二进制内容".into());
+    }
+    Ok(body)
+}
+
+fn digest(path: &Path) -> Result<String> {
+    files::transfer(files::open_managed(path)?, io::sink()).map_err(|e| e.to_string())
+}
+
+// Reject Windows device names, alternate streams, short-name aliases,
+// hidden/configuration paths and internal artifacts before filesystem access.
+fn safe_part(part: &str) -> bool {
+    let key = part.nfkc().collect::<String>().to_lowercase();
+    if key.is_empty()
+        || key.starts_with('.')
+        || key.ends_with(['.', ' ', '~'])
+        || key
+            .chars()
+            .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c))
+        || key
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
+        || key.starts_with("library.sqlite")
+        || key.starts_with("library.v1-")
+        || key.starts_with("qinote.")
+        || key.contains(".sqlite-")
+        || matches!(
+            key.as_str(),
+            "manifest.json" | "documents.json" | "desktop.ini" | "thumbs.db"
+        )
+        || [".tmp", ".temp", ".partial", ".part", ".sqlite"]
+            .iter()
+            .any(|s| key.ends_with(s))
+    {
+        return false;
+    }
+    let base = key.split('.').next().unwrap_or_default().trim_end();
+    !matches!(
+        base,
+        "con" | "prn" | "aux" | "nul" | "clock$" | "conin$" | "conout$"
+    ) && !["com", "lpt"].iter().any(|prefix| {
+        base.strip_prefix(prefix)
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+    })
+}
+
+// Decode before checking containment. Never interpret a linked URL as a
+// command, a device path or a request to follow a junction out of the folder.
+fn relative(url: &str) -> Result<Option<PathBuf>> {
+    if url.is_empty() || url.starts_with(['#', '/', '?']) || url.contains(':') {
+        return Ok(None);
+    }
+    let mut bytes = url.as_bytes();
+    let mut plain = Vec::new();
+    while let Some((&head, tail)) = bytes.split_first() {
+        if head == b'%'
+            && let Some([a, b, ..]) = tail.get(..2)
+            && let (Some(a), Some(b)) = ((*a as char).to_digit(16), (*b as char).to_digit(16))
+        {
+            plain.push((a * 16 + b) as u8);
+            bytes = &tail[2..];
+        } else {
+            plain.push(head);
+            bytes = tail;
+        }
+    }
+    let decoded = String::from_utf8(plain).map_err(|_| "附件地址编码无效")?;
+    let path = PathBuf::from(decoded.strip_prefix("./").unwrap_or(&decoded));
+    if path.as_os_str().is_empty()
+        || path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(n) if safe_part(&n.to_string_lossy())))
+    {
+        return Err("附件路径不安全或属于笔记库内部文件".into());
+    }
+    if path.components().count() == 1
+        && markdown(Path::new(url.split(['?', '#']).next().unwrap_or_default()))
+    {
+        return Ok(None);
+    }
+    if url.contains(['#', '?']) {
+        return Err("请检查附件地址中的查询字符串或片段".into());
+    }
+    Ok(Some(path))
+}
+
+fn checked_link(base: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut path = base.to_path_buf();
+    let mut parts = relative.iter().peekable();
+    while let Some(part) = parts.next() {
+        path.push(part);
+        files::regular(&path, parts.peek().is_some())?;
+    }
+    Ok(path)
+}
+
+// Borrowed destinations include reference definitions. Offset replacement
+// preserves link text, code samples, titles, front matter and other URLs.
+struct Plan {
+    body: String,
+    resources: HashMap<PathBuf, String>,
+    urls: BTreeMap<usize, (usize, PathBuf)>,
+}
+
+impl Plan {
+    fn prepare(root: &Path, path: &Path) -> Result<Self> {
+        let body = text(path)?;
+        let mut urls = BTreeMap::new();
+        let mut resources = HashMap::new();
+        for dest in files::assets::destinations(&body) {
+            let Some(rel) = relative(&dest)? else {
+                continue;
+            };
+            let CowStr::Borrowed(url) = dest else {
+                return Err("附件地址包含无法安全替换的转义字符".into());
+            };
+            let start = url
+                .as_ptr()
+                .addr()
+                .checked_sub(body.as_ptr().addr())
+                .filter(|&i| body.get(i..).is_some_and(|s| s.starts_with(url)))
+                .ok_or("无法识别附件地址")?;
+            if !resources.contains_key(&rel) {
+                let source = checked_link(root, &rel)?;
+                let mut filename = digest(&source)?;
+                let ext = files::extension(&rel);
+                if !ext.is_empty() {
+                    filename.push('.');
+                    filename.push_str(&ext);
+                }
+                if let Some(stem) = rel.file_stem().and_then(|s| s.to_str())
+                    && stem.len() == 64
+                    && stem.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !filename[..64].eq_ignore_ascii_case(stem)
+                {
+                    return Err("附件内容校验失败".into());
+                }
+                resources.insert(rel.clone(), filename);
+            }
+            urls.insert(start, (url.len(), rel));
+        }
+        Ok(Self {
+            body,
+            resources,
+            urls,
+        })
+    }
+
+    fn render(&self, id: &str) -> String {
+        let mut body = String::with_capacity(self.body.len());
+        let mut pos = 0;
+        for (&at, (len, key)) in &self.urls {
+            body.push_str(&self.body[pos..at]);
+            body.push_str(&format!("assets/{id}/{}", self.resources[key]));
+            pos = at + len;
+        }
+        body.push_str(&self.body[pos..]);
+        body
+    }
+}
+
+fn import_one(
+    store: &Store,
+    root: &Path,
+    source: &Path,
+    path: &Path,
+    title: &str,
+    tags: &[String],
+    ids: &mut Vec<String>,
+) -> Result<bool> {
+    let plan = Plan::prepare(source, path)?;
+    for id in ids.iter() {
+        let local = store.document_path(id)?;
+        if text(&local).is_ok_and(|s| s == plan.render(id)) {
+            return Ok(false);
+        }
+    }
+    let id = Ulid::new().to_string().to_ascii_lowercase();
+    for (rel, filename) in &plan.resources {
+        let src = files::open_managed(&checked_link(source, rel)?)?;
+        let link = files::assets::place(root, &id, rel, src)?;
+        if !link.ends_with(&format!("](assets/{id}/{filename})")) {
+            return Err("复制期间附件有变化，请重试".into());
+        }
+    }
+    store.create_with_id(&id, title, &plan.render(&id), tags)?;
+    ids.push(id);
+    Ok(true)
+}
+
+/// Preserve the source's saved classification even if it has an unsaved title
+/// or different draft tags. Unregistered Markdown files are also candidates.
+pub fn merge(store: &Store, root: &Path, source: &Path) -> Result<String> {
+    let info = inspect(root, source)?;
+    let mut originals = HashMap::new();
+    if info.existing {
+        let reader = Store::open_reader(&info.path.join(DB))?;
+        for n in reader.saved_notes()? {
+            let p = reader.document_path(&n.id)?;
+            originals.insert(
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_lowercase(),
+                n,
+            );
+        }
+    }
+    let mut known: HashMap<String, Vec<String>> = HashMap::new();
+    for n in store.saved_notes()?.into_iter().filter(|n| !n.deleted) {
+        known.entry(n.title.to_lowercase()).or_default().push(n.id);
+    }
+    let mut files = entries(&info.path)?;
+    files.sort();
+    let mut imported = 0;
+    let mut duplicate = 0;
+    let mut errors = Vec::new();
+    for path in files.into_iter().filter(|p| markdown(p)) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let original = originals.remove(&name.to_lowercase());
+        if original.as_ref().is_some_and(|n| n.deleted) {
+            continue;
+        }
+        let (title, tags) = match original {
+            Some(n) => (n.title, n.tags),
+            None => (
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .to_string(),
+                vec![],
+            ),
+        };
+        let ids = known.entry(title.to_lowercase()).or_default();
+        match import_one(store, root, &info.path, &path, &title, &tags, ids) {
+            Ok(true) => imported += 1,
+            Ok(false) => duplicate += 1,
+            Err(e) => errors.push(format!("{name}（{e}）")),
+        }
+    }
+    for (name, _) in originals.into_iter().filter(|(_, n)| !n.deleted) {
+        errors.push(format!("{name}（源文件缺失）"));
+    }
+    let mut report = format!(
+        "已导入 {imported} 篇，重复 {duplicate} 篇，未完成 {} 篇。",
+        errors.len()
+    );
+    for e in errors.iter().take(3) {
+        report.push('\n');
+        report.push_str(e);
+    }
+    Ok(report)
+}
+
+fn prepare_copy(store: &Store, root: &Path, stage: &Path) -> Result<()> {
+    // The snapshot manifest describes a backup only. The new working library
+    // is verified before publication and receives its own session database.
+    for name in ["manifest.json", "documents.json"] {
+        fs::remove_file(stage.join(name)).map_err(|e| e.to_string())?;
+    }
+    let copy = Store::open_deferred(&stage.join(DB))?;
+    if let Some(state) = store.session()? {
+        copy.set_session(&state)?;
+        if copy.session()?.as_deref() != Some(&state) {
+            return Err("会话复制校验失败".into());
+        }
+    }
+    ensure_included(root, stage)
+}
+
+pub(crate) fn ensure_included(root: &Path, stage: &Path) -> Result<()> {
+    for path in entries(root)?.into_iter().filter(|p| markdown(p)) {
+        let file = path.file_name().ok_or("文件名无效")?;
+        if file.to_string_lossy().starts_with(['.', '~'])
+            || fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir())
+        {
+            continue;
+        }
+        let staged = stage.join(file);
+        if !files::present(&staged)? {
+            return Err(format!(
+                "{} 尚未收录，请按 F5 刷新并检查文件格式。",
+                file.to_string_lossy()
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_link(stage: &Path, href: &str) -> Result<()> {
+    if files::assets::managed_link(href) {
+        files::asset_path(stage, href)?;
+    } else {
+        let rel = relative(href)?.ok_or("附件路径无效")?;
+        checked_link(stage, &rel)?;
+    }
+    Ok(())
+}
+
+/// Called with the frozen backup DB. Copy only safe, explicitly referenced
+/// local resources outside the managed layout. Ordinary broken links and non-file syntax
+/// shouldn't prevent a backup. Once a source has been accepted, verify the copy.
+pub(crate) fn copy_linked_files(
+    store: &Store,
+    root: &Path,
+    stage: &Path,
+) -> Result<BTreeMap<String, String>> {
+    files::regular(root, true)?;
+    files::regular(stage, true)?;
+    let mut paths = BTreeSet::new();
+    store.visit_bodies(|body| {
+        for url in files::assets::destinations(body) {
+            if let Ok(Some(rel)) = relative(&url)
+                && !files::assets::managed_link(&url)
+                && !markdown(&rel)
+            {
+                paths.insert(rel);
+            }
+        }
+    })?;
+    let mut hashes = BTreeMap::new();
+    for rel in paths {
+        let Ok(src) = checked_link(root, &rel) else {
+            continue;
+        };
+        let mut parent = stage.to_path_buf();
+        if let Some(dir) = rel.parent() {
+            for part in dir.iter() {
+                parent.push(part);
+                if !files::present(&parent)? {
+                    fs::create_dir(&parent).map_err(|e| e.to_string())?;
+                }
+                files::regular(&parent, true)?;
+            }
+        }
+        let dest = stage.join(&rel);
+        if files::present(&dest)? {
+            if digest(&dest)? != digest(&src)? {
+                return Err("备份附件重名且内容不一致".into());
+            }
+            continue;
+        }
+        let input = files::open_managed(&src)?;
+        let mut f = File::create_new(&dest).map_err(|e| e.to_string())?;
+        let sha = files::transfer(input, &mut f).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        drop(f);
+        if digest(&dest)? != sha {
+            return Err("复制的附件校验失败".into());
+        }
+        hashes.insert(rel.to_string_lossy().replace('\\', "/"), sha);
+    }
+    Ok(hashes)
+}
+
+pub fn relocate(store: &Store, root: &Path, empty_dest: &Path) -> Result<()> {
+    let info = inspect(root, empty_dest)?;
+    if !info.empty {
+        return Err("整库迁移需要一个空目录。".into());
+    }
+    let stage = info.path.join(format!(".qinote-{}.partial", Ulid::new()));
+    backup::backup(store, root, &stage)?;
+    let result = (|| {
+        prepare_copy(store, root, &stage)?;
+        if entries(&info.path)?.as_slice() != std::slice::from_ref(&stage) {
+            return Err("目标目录已发生变化，已停止迁移。".into());
+        }
+        // Keep the selected directory and its ACLs. Never replace a path if a
+        // concurrent writer got there first. Publish the main DB last.
+        let db = stage.join(DB);
+        let mut paths = entries(&stage)?;
+        paths.sort_by_key(|p| p == &db);
+        for path in paths {
+            let target = info.path.join(path.file_name().ok_or("迁移文件名无效")?);
+            files::move_new(&path, &target)
+                .map_err(|e| format!("无法完成迁移，原库保留，目标可能有部分副本（{e}）"))?;
+        }
+        Ok(())
+    })();
+    if files::present(&stage)? {
+        files::regular(&stage, true)?;
+        fs::remove_dir_all(&stage)
+            .map_err(|e| format!("无法清理临时目录 {}（{e}）", stage.display()))?;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Sandbox(PathBuf);
+    impl Sandbox {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("qinote-lib-{}", Ulid::new()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn folder(&self, name: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::create_dir(&path).unwrap();
+            path
+        }
+    }
+
+    impl Drop for Sandbox {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    #[test]
+    fn merge_preserves_labels_and_rewrites_only_local_link_destinations() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("当前库");
+        let src = d.folder("导入");
+        let store = Store::open(&root.join(DB))?;
+        let old = store.create("单词", "其他同名笔记", &[])?;
+        fs::create_dir(src.join("media")).unwrap();
+        fs::write(src.join("media/图 1.png"), b"img").unwrap();
+        fs::write(src.join("doc.pdf"), b"attachment").unwrap();
+        let original = "![单词图](media/图%201.png)\n[资料][ref]\n\n[ref]: doc.pdf\n\n`doc.pdf` [在线](https://example.org)";
+        fs::write(src.join("单词.MD"), original).unwrap();
+        fs::write(src.join("失效.md"), "![图](missing.png)").unwrap();
+        fs::write(src.join("越界.md"), "[越界](%2e%2e/outside.txt)").unwrap();
+        fs::write(d.0.join("outside.txt"), "不得读取").unwrap();
+        let s = inspect(&root, &src)?;
+        assert_eq!(s.count, 3);
+        assert!(!s.empty && !s.existing);
+        let msg = merge(&store, &root, &src)?;
+        assert!(
+            msg.contains("已导入 1 篇") && msg.contains("未完成 2 篇"),
+            "{msg}"
+        );
+        assert_eq!(store.load(&old)?.body, "其他同名笔记");
+        let list = store.notes()?;
+        assert_eq!(list.len(), 2);
+        let id = &list.iter().find(|n| n.id != old).unwrap().id;
+        let imported = store.load(id)?;
+        assert!(imported.body.contains(&format!("![单词图](assets/{id}/")));
+        assert!(imported.body.contains(&format!("[ref]: assets/{id}/")));
+        assert!(
+            imported
+                .body
+                .contains("`doc.pdf` [在线](https://example.org)")
+        );
+        assert_eq!(text(&src.join("单词.MD"))?, original);
+        assert_eq!(entries(&files::asset_dir(&root, id)?)?.len(), 2);
+        assert!(merge(&store, &root, &src)?.contains("重复 1 篇"));
+        assert_eq!(store.notes()?.len(), 2);
+        assert_eq!(entries(&root.join("assets"))?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_uses_saved_tags_and_body_and_excludes_trash() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let src = d.folder("source");
+        let store = Store::open(&root.join(DB))?;
+        let source = Store::open(&src.join(DB))?;
+        let id = Ulid::new().to_string().to_ascii_lowercase();
+        let link = files::attach_bytes(&src, &id, Path::new("说明.pdf"), b"contents")?;
+        source.create_with_id(&id, "保存版", &link, &["英语/阅读".into()])?;
+        let mut draft = source.load(&id)?;
+        draft.title = "草稿".to_string();
+        draft.tags = vec!["修改后".into()];
+        draft.body = "未保存".into();
+        source.draft(&draft)?;
+        source.trash(&source.create("回收站", "不导入", &[])?)?;
+        let msg = merge(&store, &root, &src)?;
+        let notes = store.notes()?;
+        assert_eq!(notes.len(), 1, "{msg}");
+        let note = store.load(&notes[0].id)?;
+        assert_eq!(note.title, "保存版");
+        assert_eq!(note.tags, ["英语/阅读"]);
+        assert!(note.body.contains(&format!("assets/{}/", note.id)));
+        assert_eq!(source.load(&id)?.body, "未保存");
+        assert!(merge(&store, &root, &src)?.contains("重复 1 篇"));
+        Ok(())
+    }
+
+    #[test]
+    fn relocate_preserves_session_saved_note_draft_tags_trash_and_attachments() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let dest = d.folder("new");
+        let store = Store::open(&root.join(DB))?;
+        fs::create_dir(root.join("media")).unwrap();
+        fs::write(root.join("media/x.png"), b"photo").unwrap();
+        let id = store.create("示例", "![x](media/x.png)", &["资料/图片".to_owned()])?;
+        let mut draft = store.load(&id)?;
+        draft.body = files::attach_bytes(&root, &id, Path::new("doc.pdf"), b"contents")?;
+        fs::write(root.join("media/draft.png"), b"draft image").unwrap();
+        draft.body.push_str("\n![草稿](media/draft.png)");
+        store.draft(&draft)?;
+        store.trash(&id)?;
+        store.set_session("本机草稿")?;
+        assert!(inspect(&root, &dest)?.empty);
+        relocate(&store, &root, &dest)?;
+        assert!(inspect(&root, &dest)?.existing);
+        let copied = Store::open(&dest.join(DB))?;
+        assert_eq!(copied.session()?.as_deref(), Some("本机草稿"));
+        let note = copied.load(&id)?;
+        assert!(note.deleted && note.dirty);
+        assert_eq!(note.tags, ["资料/图片"]);
+        assert_eq!(note.body, draft.body);
+        assert!(files::asset_dir(&dest, &id)?.is_dir());
+        assert_eq!(
+            fs::read(dest.join("media/draft.png")).unwrap(),
+            b"draft image"
+        );
+        assert_eq!(fs::read(dest.join("media/x.png")).unwrap(), b"photo");
+        assert_eq!(text(&copied.document_path(&id)?)?, "![x](media/x.png)");
+        assert!(!dest.join("manifest.json").exists());
+        assert!(store.load(&id)?.deleted);
+        assert!(relocate(&store, &root, &dest).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn overlapping_dirs_and_partial_copies_are_rejected() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let dest = d.folder("new");
+        let store = Store::open(&root.join(DB))?;
+        assert!(inspect(&root, &root).is_err());
+        assert!(inspect(&root, &d.0).is_err());
+        let nested = d.folder("current/nested");
+        assert!(inspect(&root, &nested).is_err());
+        fs::write(root.join("unregistered.md"), "new").unwrap();
+        assert!(relocate(&store, &root, &dest).is_err());
+        assert!(entries(&dest)?.is_empty());
+        fs::write(dest.join("preserved.txt"), "existing").unwrap();
+        assert!(relocate(&store, &root, &dest).is_err());
+        assert_eq!(text(&dest.join("preserved.txt"))?, "existing");
+        Ok(())
+    }
+    #[test]
+    fn local_backup_never_follows_unsafe_links_or_overwrites_files() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let stage = d.folder("stage");
+        let media = d.folder("current/media");
+        let store = Store::open(&root.join(DB))?;
+        fs::write(media.join("doc 1.pdf"), b"document").unwrap();
+        fs::write(media.join("secret.tmp"), b"temp").unwrap();
+        fs::write(root.join(".env"), b"private").unwrap();
+        fs::write(d.0.join("outside.pdf"), b"outside").unwrap();
+        let links = [
+            "../outside.pdf",
+            "%2e%2e/outside.pdf",
+            "C%3A/some.file",
+            "https://example.org/a",
+            "file:///outside",
+            "//remote/file",
+            "media/secret.tmp",
+            "media/doc.pdf:other",
+            "media/doc.pdf%3aother",
+            "a/..%20/x",
+            "%2Eenv",
+            "CON.txt",
+            "LPT².jpg",
+            "MANIFE~1.JSO",
+            "library.sqlite",
+            "library.sqlite.session",
+            "library.v1-example.sqlite",
+            "documents.json",
+            ".qinote-123.partial/x",
+            "manifest.json",
+        ];
+        for url in links {
+            assert!(!matches!(relative(url), Ok(Some(_))), "{url}");
+        }
+        let mut body = "[说明](media/doc%201.pdf) [未找到](not-found.png)".to_string();
+        for url in links {
+            body.push_str(&format!("\n[测试]({url})"));
+        }
+        let id = store.create("说明", &body, &[])?;
+        let hashes = copy_linked_files(&store, &root, &stage)?;
+        assert_eq!(hashes.len(), 1);
+        assert_eq!(hashes["media/doc 1.pdf"], digest(&media.join("doc 1.pdf"))?);
+        let dest = stage.join("media/doc 1.pdf");
+        assert_eq!(text(&dest)?, "document");
+        fs::write(&dest, "other").unwrap();
+        assert!(copy_linked_files(&store, &root, &stage).is_err());
+        assert_eq!(text(&dest)?, "other");
+        assert_eq!(store.load(&id)?.body, body);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn linked_file_source_and_destination_refuse_junctions() -> Result<()> {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let stage = d.folder("stage");
+        let outside = d.folder("outside");
+        let store = Store::open(&root.join(DB))?;
+        store.create("example", "![test](media/a.png)", &[])?;
+        fs::write(outside.join("a.png"), b"outside").unwrap();
+        let link = |alias: &str| {
+            let out = Command::new("cmd.exe")
+                .current_dir(&d.0)
+                .args(["/d", "/c", "mklink", "/J", alias, "outside"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        link(r"current\media");
+        assert!(copy_linked_files(&store, &root, &stage)?.is_empty());
+        assert!(entries(&stage)?.is_empty());
+        fs::remove_dir(root.join("media")).unwrap();
+        let media = d.folder("current/media");
+        fs::write(media.join("a.png"), b"personal").unwrap();
+        link(r"stage\media");
+        assert!(copy_linked_files(&store, &root, &stage).is_err());
+        fs::remove_dir(stage.join("media")).unwrap();
+        assert_eq!(text(&outside.join("a.png"))?, "outside");
+        Ok(())
+    }
+}

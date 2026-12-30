@@ -133,7 +133,7 @@ fn stale_revisions_or_failed_saves_cannot_overwrite_content() {
     let stale = db.load(&id).unwrap();
     let mut n = stale.clone();
     n.body = "v2".into();
-    n.rev = db.save(&n).unwrap();
+    db.save_current(&mut n).unwrap();
     assert!(db.save(&stale).is_err());
     assert!(db.draft(&stale).is_err());
     n.body = "v3".into();
@@ -235,7 +235,7 @@ fn disk_create_checkpoint_save_and_retitle_never_replace_another_file() {
     n.body = "工作副本😀".into();
     db.draft(&n).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), "# 内容\r\n");
-    n.rev = db.save(&n).unwrap();
+    db.save_current(&mut n).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), n.body);
     n.title = "CON".into();
     n.body = "改名".into();

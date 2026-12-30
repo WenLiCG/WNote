@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
-mod assets;
+pub(crate) mod assets;
 mod export;
 mod external;
 mod hex;
@@ -20,7 +20,7 @@ pub use external::{
     External, open_external, open_hex, open_text_view, save_external, suggest_text,
 };
 
-fn extension(path: &Path) -> String {
+pub(crate) fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|v| v.to_str())
         .filter(|v| v.len() <= 24 && v.bytes().all(|b| b.is_ascii_alphanumeric()))

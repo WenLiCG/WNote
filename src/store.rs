@@ -14,6 +14,7 @@ use ulid::Ulid;
 use unicode_normalization::UnicodeNormalization;
 
 mod markdown;
+pub mod sync;
 #[cfg(test)]
 mod tests;
 
@@ -84,6 +85,7 @@ pub struct Note {
     pub dirty: bool,
     pub deleted: bool,
     pub rev: i64,
+    pub base: Option<[u8; 32]>,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +96,8 @@ pub struct Summary {
     pub dirty: bool,
     pub deleted: bool,
     pub updated: i64,
+    pub unavailable: bool,
+    pub conflict: bool,
 }
 
 impl Summary {
@@ -199,7 +203,15 @@ fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Con
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
+        let store = Self::open_deferred(path)?;
+        store.index_files(false)?;
+        Ok(store)
+    }
+
+    /// Load mappings now. File enumeration belongs to the background worker.
+    pub fn open_deferred(path: &Path) -> Result<Self> {
         let library = connect(path, LIBRARY_ID, SCHEMA, false)?;
         let mut session = path.as_os_str().to_owned();
         if path != Path::new(":memory:") {
@@ -211,7 +223,6 @@ impl Store {
             root: markdown::root(path)?,
             local: Some(local),
         };
-        store.index_files(false)?;
         Ok(store)
     }
 
@@ -249,7 +260,17 @@ impl Store {
 
     pub fn load(&self, id: &str) -> Result<Note> {
         // Query the text once. Joining it to each tag would duplicate large bodies when sorted.
-        let tx = self.library.unchecked_transaction().map_err(db_error)?;
+        // Refreshing a mapped file may write its digest. Reserve the writer
+        // before reading to avoid upgrading a snapshot after a concurrent scan.
+        let tx = Transaction::new_unchecked(
+            &self.library,
+            if self.local.is_some() {
+                TransactionBehavior::Immediate
+            } else {
+                TransactionBehavior::Deferred
+            },
+        )
+        .map_err(db_error)?;
         let mut note = tx
             .query_row(
                 "SELECT title, CASE WHEN draft OR ?2 THEN body ELSE '' END, draft,
@@ -263,6 +284,7 @@ impl Store {
                         dirty: r.get(2)?,
                         deleted: r.get(3)?,
                         rev: r.get(4)?,
+                        base: None,
                         tags: Vec::new(),
                     })
                 },
@@ -283,6 +305,16 @@ impl Store {
         if self.root.is_some() && !note.dirty {
             self.read_saved(&mut note)?;
         }
+        if self.root.is_some() {
+            note.base = Some(
+                tx.query_row(
+                    "SELECT coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
+                    [&note.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?,
+            );
+        }
         tx.commit().map_err(db_error)?;
         Ok(note)
     }
@@ -299,12 +331,21 @@ impl Store {
             }
             put_document(tx, &note.id, true, &note.title, &note.body, &note.tags)?;
             tx.execute(
-                "UPDATE markdown SET draft_base=coalesce(draft_base,digest) WHERE note_id=?1",
-                [&note.id],
+                "UPDATE markdown SET draft_base=coalesce(draft_base,?2,digest) WHERE note_id=?1",
+                params![note.id, note.base.as_ref().map(|b| &b[..])],
             )
             .map_err(db_error)?;
             Ok(())
         })
+    }
+
+    pub fn save_current(&self, note: &mut Note) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        note.rev = self.save(note)?;
+        if self.root.is_some() {
+            note.base = Some(Sha256::digest(note.body.as_bytes()).into());
+        }
+        Ok(())
     }
 
     pub fn save(&self, note: &Note) -> Result<i64> {
@@ -381,15 +422,30 @@ impl Store {
     }
 
     pub fn notes(&self) -> Result<Vec<Summary>> {
+        self.summaries(false)
+    }
+
+    pub(crate) fn saved_notes(&self) -> Result<Vec<Summary>> {
+        self.summaries(true)
+    }
+
+    fn summaries(&self, saved_only: bool) -> Result<Vec<Summary>> {
+        let source = if saved_only {
+            "(SELECT n.id,n.deleted_at,d.title,d.updated,d.draft FROM notes n JOIN documents d ON d.note_id=n.id AND d.draft=0)"
+        } else {
+            "effective"
+        };
         let mut stmt = self
             .library
-            .prepare(
-                "SELECT e.id, e.title, e.draft, e.deleted_at IS NOT NULL, e.updated, p.path
-             FROM effective e
+            .prepare(&format!(
+                "SELECT e.id, e.title, e.draft, e.deleted_at IS NOT NULL, e.updated, p.path,
+                        coalesce(m.unavailable,0), coalesce(m.draft_base<>m.digest,0)
+             FROM {source} e
+             LEFT JOIN markdown m ON m.note_id=e.id
              LEFT JOIN links l ON l.note_id=e.id AND l.draft=e.draft
              LEFT JOIN paths p ON p.id=l.tag_id
-             ORDER BY e.updated DESC, e.id, l.position",
-            )
+             ORDER BY e.updated DESC, e.id, l.position"
+            ))
             .map_err(db_error)?;
         let mut rows = stmt.query([]).map_err(db_error)?;
         let mut notes: Vec<Summary> = Vec::new();
@@ -402,6 +458,8 @@ impl Store {
                     dirty: row.get(2).map_err(db_error)?,
                     deleted: row.get(3).map_err(db_error)?,
                     updated: row.get(4).map_err(db_error)?,
+                    unavailable: row.get(6).map_err(db_error)?,
+                    conflict: row.get(7).map_err(db_error)?,
                     tags: Vec::new(),
                 });
             }
@@ -462,6 +520,7 @@ impl Store {
                 "WITH RECURSIVE members(tag, note) AS (
                 SELECT l.tag_id, e.id FROM effective e
                 JOIN links l ON l.note_id=e.id AND l.draft=e.draft WHERE e.deleted_at IS NULL
+                AND e.id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1)
                 UNION
                 SELECT t.parent, m.note FROM members m JOIN tags t ON m.tag=t.id
                 WHERE t.parent IS NOT NULL

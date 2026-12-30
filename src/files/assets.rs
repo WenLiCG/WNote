@@ -63,6 +63,10 @@ fn parts(href: &str) -> Result<(Option<&str>, &str), String> {
     Ok((owner, name))
 }
 
+pub(crate) fn managed_link(href: &str) -> bool {
+    parts(href).is_ok_and(|(owner, _)| owner.is_none_or(|s| validate_id(s).is_ok()))
+}
+
 pub fn asset_path(root: &Path, href: &str) -> Result<PathBuf, String> {
     let (owner, name) = parts(href)?;
     let file = directory(root, owner, false)?.join(name);
@@ -139,7 +143,12 @@ fn escaped_label(label: &str) -> String {
     out
 }
 
-fn place(root: &Path, id: &str, name: &Path, source: impl Read) -> Result<String, String> {
+pub(crate) fn place(
+    root: &Path,
+    id: &str,
+    name: &Path,
+    source: impl Read,
+) -> Result<String, String> {
     let dir = directory(root, Some(id), true)?;
     let staged = Staged::copy(&dir, source)?;
     let ext = extension(name);
@@ -165,7 +174,7 @@ pub fn attach_bytes(root: &Path, id: &str, name: &Path, bytes: &[u8]) -> Result<
     place(root, id, name, bytes)
 }
 
-fn destinations(body: &str) -> impl Iterator<Item = CowStr<'_>> {
+pub(crate) fn destinations(body: &str) -> impl Iterator<Item = CowStr<'_>> {
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_YAML_STYLE_METADATA_BLOCKS
