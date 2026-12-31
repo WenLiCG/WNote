@@ -21,6 +21,7 @@ export interface Call {
   body?: unknown;
   batch?: Operation[];
   registration?: Registration;
+  abandonLease?: string;
   bytes?: number;
 }
 export type Reply = {status:number; data?:unknown};
@@ -183,6 +184,10 @@ export class Library extends DurableObject<Env> {
         return ok({key:meta.dataset+"/"+arg,bytes:row.bytes});
       }
       if (verb==="PUT") {
+        if (c.abandonLease) {
+          sql.exec("DELETE FROM leases WHERE id=? AND hash=? AND actor=?",c.abandonLease,arg,actor.id);
+          return empty;
+        }
         if (!writable) fail(409,"read_only","库已暂停写入");
         if (!c.registration) return ok(store.beginUpload(arg,actor,c.bytes!));
         return ok(this.ctx.storage.transactionSync(()=>store.register(arg,this.authenticate(c),c.registration!)));

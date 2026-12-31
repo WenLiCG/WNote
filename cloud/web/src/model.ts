@@ -103,11 +103,15 @@ export class Store extends Dexie {
       return {notes:[...notes.values()],tree,queue,drafts:includeDrafts?await this.drafts.toArray():[],cursor:(await this.meta.get('cursor') as number|undefined)??-1}
     })
   }
+  async savedGeneration(editorId:string,noteId:string){
+    return Number(await this.meta.get('saved:'+editorId+':'+noteId))||0
+  }
   async draft(d:Draft) {
     await this.transaction('rw',[this.drafts,this.meta],async()=>{
-      const key='saved:'+d.editorId+':'+d.noteId
       const old=await this.drafts.get([d.editorId,d.noteId])
-      if((Number(await this.meta.get(key))||0)<d.generation && (!old||old.generation<d.generation))await this.drafts.put(d)
+      if(d.generation<=await this.savedGeneration(d.editorId,d.noteId)||old&&old.generation>=d.generation)
+        throw Error('草稿版本已变化，请核对后重试')
+      await this.drafts.put(d)
     })
   }
   async clearCache(){

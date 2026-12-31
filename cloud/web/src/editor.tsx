@@ -86,13 +86,14 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     let stopped=false
     fail('')
     setD(undefined);latest.current=undefined
-    client.text(n.body).then(text=>{
+    Promise.all([client.text(n.body),db.savedGeneration(editorId,current.noteId)]).then(([text,saved])=>{
       if(stopped)return
-      const value={editorId,noteId:current.noteId,title:n.title,tagIds:n.tagIds,assets:n.assets,text,base,generation:Date.now(),updated:current.updatedAt}
+      // A clock adjustment must never put a new draft behind its saved revision.
+      const value={editorId,noteId:current.noteId,title:n.title,tagIds:n.tagIds,assets:n.assets,text,base,generation:Math.max(saved,Date.now()),updated:current.updatedAt}
       setD(value);latest.current=value
     }).catch(e=>{if(!stopped)fail(reason(e))})
     return ()=>{stopped=true}
-  },[base,editorId,client,dirty,retry]) // only reload when the saved content changes
+  },[base,editorId,client,db,dirty,retry]) // only reload when the saved content changes
   useEffect(()=>{
     if(safe)return
     const unload=(e:BeforeUnloadEvent)=>{e.preventDefault();e.returnValue=true}

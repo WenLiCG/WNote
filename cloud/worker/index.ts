@@ -110,8 +110,20 @@ async function transfer(req: Request, env: Env, stub: Stub, c: Call, sha: string
     checkStored(object,sha,bytes);
     return respond({status:200,data:object!.body});
   }
-  const length = c.bytes!;
-  const registration = {lease,bytes:length} as NonNullable<Call["registration"]>;
+  let registered = false;
+  try {
+    const registration = await storeUpload(req,env,key,lease,sha,c.bytes!,body);
+    const reply = await stub.execute({...c,registration});
+    registered = reply.status===200;
+    return respond(reply);
+  } finally {
+    // Failed transfers must not count as in-flight uploads for 15 minutes.
+    // If the DO is unavailable, let the lease expire and keep the original error.
+    if (!registered) await stub.execute({...c,abandonLease:lease}).catch(()=>{});
+  }
+}
+async function storeUpload(req:Request, env:Env, key:string, lease:string, sha:string, length:number, body:boolean) {
+  const registration:NonNullable<Call["registration"]> = {lease,bytes:length};
   let content: Uint8Array | ReadableStream = req.body ?? new Uint8Array(0);
   if (body) {
     const bytes = new Uint8Array(await req.arrayBuffer());
@@ -120,7 +132,8 @@ async function transfer(req: Request, env: Env, stub: Stub, c: Call, sha: string
     try { registration.paths=assetPaths(text); }
     catch { fail(422,"invalid_path","正文中含无效的本地附件链接"); }
     check(registration.paths.length<=512,"invalid_manifest","正文引用的附件数过多");
-    registration.excerpt=[...text.slice(0,512).replace(/\s+/g," ").trim()].slice(0,120).join("");
+    const end = (text.codePointAt(511) ?? 0) > 0xffff ? 513 : 512;
+    registration.excerpt=[...text.slice(0,end).replace(/\s+/g," ").trim()].slice(0,120).join("");
     content=bytes;
   }
   // Attachments stream directly to R2 with native checksum validation. On
@@ -145,7 +158,7 @@ async function transfer(req: Request, env: Env, stub: Stub, c: Call, sha: string
     }
     checkStored(stored ?? await env.BUCKET.head(key),sha,length);
   }
-  return respond(await stub.execute({...c,registration}));
+  return registration;
 }
 async function api(req:Request, env:Env, url:URL):Promise<Response> {
   const verb=req.method, path=url.pathname;

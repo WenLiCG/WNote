@@ -71,6 +71,22 @@ async function spec(name,run){
 }
 try{
   browser=await chromium.launch({channel:process.env.WNOTE_BROWSER||'chrome',headless:true})
+  await spec('draft survives clock rollback and offline restart',async(page,context)=>{
+    await create(page,'时钟测试')
+    await create(page,'时钟对照')
+    await context.setOffline(true)
+    await page.clock.setFixedTime(new Date('2024-01-01T00:00:00Z'))
+    await item(page,'时钟测试').click()
+    await seeTitle(page,'时钟测试')
+    assert.equal(await page.evaluate(()=>Date.now()),Date.parse('2024-01-01T00:00:00Z'))
+    await title(page).fill('时钟回拨之后的草稿')
+    await local(page)
+    assert.equal((await countRecords(page)).drafts,1)
+    await page.reload()
+    await item(page,'时钟回拨之后的草稿').click()
+    await seeTitle(page,'时钟回拨之后的草稿')
+    assert.equal(await title(page).inputValue(),'时钟回拨之后的草稿')
+  })
   await spec('stale tag dialog cannot overwrite another tab',async(page,context)=>{
     await page.getByTitle('新建标签',{exact:true}).click()
     await page.locator('dialog input').fill('改名前')
