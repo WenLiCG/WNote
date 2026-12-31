@@ -13,6 +13,7 @@ use rusqlite::{
 use ulid::Ulid;
 use unicode_normalization::UnicodeNormalization;
 
+mod batch;
 mod markdown;
 pub mod sync;
 #[cfg(test)]
@@ -103,6 +104,7 @@ impl Note {
 #[derive(Clone, Debug)]
 pub struct Summary {
     pub id: String,
+    pub rev: i64,
     pub title: String,
     pub tags: Vec<String>,
     pub dirty: bool,
@@ -271,12 +273,22 @@ impl Store {
     }
 
     pub fn load(&self, id: &str) -> Result<Note> {
+        self.load_version(id, false)
+    }
+
+    /// Read the indexed saved revision for export without publishing a draft
+    /// or refreshing the index behind the open editor.
+    pub(crate) fn load_saved(&self, id: &str) -> Result<Note> {
+        self.load_version(id, true)
+    }
+
+    fn load_version(&self, id: &str, saved_only: bool) -> Result<Note> {
         // Query the text once. Joining it to each tag would duplicate large bodies when sorted.
         // Refreshing a mapped file may write its digest. Reserve the writer
         // before reading to avoid upgrading a snapshot after a concurrent scan.
         let tx = Transaction::new_unchecked(
             &self.library,
-            if self.local.is_some() {
+            if self.local.is_some() && !saved_only {
                 TransactionBehavior::Immediate
             } else {
                 TransactionBehavior::Deferred
@@ -285,10 +297,13 @@ impl Store {
         .map_err(db_error)?;
         let mut note = tx
             .query_row(
-                "SELECT title, CASE WHEN draft OR ?2 THEN body ELSE '' END, draft,
+                &format!(
+                    "SELECT title, CASE WHEN draft OR ?2 THEN body ELSE '' END, draft,
                     deleted_at IS NOT NULL, rev,
                     (SELECT title FROM documents WHERE note_id=?1 AND draft=0)
-                 FROM effective WHERE id=?1",
+                 FROM {} WHERE id=?1",
+                    document_source(saved_only)
+                ),
                 params![id, self.root.is_none()],
                 |r| {
                     Ok(Note {
@@ -317,18 +332,8 @@ impl Store {
             .map_err(db_error)?
             .collect::<rusqlite::Result<_>>()
             .map_err(db_error)?;
-        if self.root.is_some() && !note.dirty {
-            self.read_saved(&mut note)?;
-        }
         if self.root.is_some() {
-            note.base = Some(
-                tx.query_row(
-                    "SELECT coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
-                    [&note.id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?,
-            );
+            self.load_markdown(&mut note, saved_only)?;
         }
         tx.commit().map_err(db_error)?;
         Ok(note)
@@ -436,28 +441,11 @@ impl Store {
     }
 
     pub fn trash(&self, id: &str) -> Result<()> {
-        let changed = self
-            .library
-            .execute(
-                "UPDATE notes SET deleted_at=?2, rev=rev+1 WHERE id=?1 AND deleted_at IS NULL",
-                params![id, now()],
-            )
-            .map_err(db_error)?;
-        if changed != 1 {
-            return Err("笔记不存在或已在回收站".into());
-        }
-        Ok(())
+        set_deleted(&self.library, id, Some(now()))
     }
 
     pub fn restore(&self, id: &str) -> Result<()> {
-        let changed = self.library.execute(
-            "UPDATE notes SET deleted_at=NULL, rev=rev+1 WHERE id=?1 AND deleted_at IS NOT NULL",
-            [id],
-        ).map_err(db_error)?;
-        if changed != 1 {
-            return Err("回收站中未找到这篇笔记".into());
-        }
-        Ok(())
+        set_deleted(&self.library, id, None)
     }
 
     pub fn notes(&self) -> Result<Vec<Summary>> {
@@ -469,16 +457,12 @@ impl Store {
     }
 
     fn summaries(&self, saved_only: bool) -> Result<Vec<Summary>> {
-        let source = if saved_only {
-            "(SELECT n.id,n.deleted_at,d.title,d.updated,d.draft FROM notes n JOIN documents d ON d.note_id=n.id AND d.draft=0)"
-        } else {
-            "effective"
-        };
+        let source = document_source(saved_only);
         let mut stmt = self
             .library
             .prepare(&format!(
                 "SELECT e.id, e.title, e.draft, e.deleted_at IS NOT NULL, e.updated, p.path,
-                        coalesce(m.unavailable,0), coalesce(m.draft_base<>m.digest,0)
+                        coalesce(m.unavailable,0), coalesce(m.draft_base<>m.digest,0), e.rev
              FROM {source} e
              LEFT JOIN markdown m ON m.note_id=e.id
              LEFT JOIN links l ON l.note_id=e.id AND l.draft=e.draft
@@ -493,6 +477,7 @@ impl Store {
             if notes.last().is_none_or(|n| n.id != id) {
                 notes.push(Summary {
                     id,
+                    rev: row.get(8).map_err(db_error)?,
                     title: row.get(1).map_err(db_error)?,
                     dirty: row.get(2).map_err(db_error)?,
                     deleted: row.get(3).map_err(db_error)?,
@@ -585,19 +570,7 @@ impl Store {
 
     // Resolve every requested path in one transaction, including shared parents.
     pub fn create_tags(&self, paths: &[String]) -> Result<Vec<String>> {
-        if paths.is_empty() {
-            return Err("请输入标签路径".into());
-        }
-        write(&self.library, |tx| {
-            let mut ids = Vec::new();
-            for path in paths {
-                let id = ensure_path(tx, path)?;
-                if !ids.contains(&id) {
-                    ids.push(id);
-                }
-            }
-            Ok(ids)
-        })
+        write(&self.library, |tx| ensure_paths(tx, paths))
     }
 
     #[cfg(test)]
@@ -738,6 +711,15 @@ fn backup_sqlite(library: &Connection, dst: &Path) -> Result<()> {
     result
 }
 
+fn document_source(saved_only: bool) -> &'static str {
+    if saved_only {
+        "(SELECT n.id,n.rev,n.deleted_at,d.title,d.updated,d.draft,d.body
+          FROM notes n JOIN documents d ON d.note_id=n.id AND d.draft=0)"
+    } else {
+        "effective"
+    }
+}
+
 fn segment_key(name: &str) -> Result<String> {
     let key = name.nfkc().collect::<String>().to_lowercase();
     if key.is_empty() || key.trim() != key || key.contains('/') || key.chars().any(char::is_control)
@@ -755,6 +737,20 @@ fn sibling(db: &Connection, parent: Option<&str>, key: &str) -> Result<Option<St
     )
     .optional()
     .map_err(db_error)
+}
+
+fn ensure_paths(db: &Connection, paths: &[String]) -> Result<Vec<String>> {
+    if paths.is_empty() {
+        return Err("请输入标签路径".into());
+    }
+    let mut ids = Vec::new();
+    for path in paths {
+        let id = ensure_path(db, path)?;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
 }
 
 fn ensure_path(db: &Connection, path: &str) -> Result<String> {
@@ -776,6 +772,24 @@ fn ensure_path(db: &Connection, path: &str) -> Result<String> {
         parent = Some(id);
     }
     parent.ok_or_else(|| "标签路径为空".into())
+}
+
+fn set_deleted(db: &Connection, id: &str, deleted_at: Option<i64>) -> Result<()> {
+    let changed = db
+        .prepare_cached(
+            "UPDATE notes SET deleted_at=?2, rev=rev+1
+             WHERE id=?1 AND (deleted_at IS NULL)=?3",
+        )
+        .map_err(db_error)?
+        .execute(params![id, deleted_at, deleted_at.is_some()])
+        .map_err(db_error)?;
+    if changed == 1 {
+        Ok(())
+    } else if deleted_at.is_some() {
+        Err("笔记不存在或已在回收站".into())
+    } else {
+        Err("回收站中未找到这篇笔记".into())
+    }
 }
 
 fn delete_draft(db: &Connection, id: &str) -> Result<()> {

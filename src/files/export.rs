@@ -3,6 +3,7 @@
 
 use super::*;
 use serde_json::json;
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 
 pub struct ExportNote {
@@ -42,10 +43,16 @@ fn front_matter(note: &ExportNote) -> String {
     format!("---\ntags: {}\n---\n", json!(note.tags))
 }
 
-fn snapshot(root: &Path, directory: &Path, notes: &[ExportNote]) -> Result<(), String> {
+fn snapshot<T: Borrow<ExportNote>>(
+    root: &Path,
+    directory: &Path,
+    notes: impl Iterator<Item = Result<T, String>>,
+) -> Result<(), String> {
     let mut files = BTreeSet::new();
-    let mut entries = Vec::with_capacity(notes.len());
-    for (i, note) in notes.iter().enumerate() {
+    let mut entries = Vec::with_capacity(notes.size_hint().0);
+    for (i, note) in notes.enumerate() {
+        let item = note?;
+        let note = item.borrow();
         let name = filename(i + 1, &note.title);
         let header = front_matter(note);
         let mut out = String::with_capacity(header.len() + note.text.len());
@@ -71,6 +78,16 @@ fn snapshot(root: &Path, directory: &Path, notes: &[ExportNote]) -> Result<(), S
 /// Destination must be a new child of an existing directory. Publish only
 /// after every note, asset and the manifest have been written successfully.
 pub fn export(root: &Path, dest: &Path, notes: &[ExportNote]) -> Result<(), String> {
+    export_iter(root, dest, notes.iter().map(Ok))
+}
+
+/// Load selected documents one at a time. A read error discards the same
+/// staging directory as a failed attachment copy, even late in the batch.
+pub(crate) fn export_iter<T: Borrow<ExportNote>>(
+    root: &Path,
+    dest: &Path,
+    notes: impl Iterator<Item = Result<T, String>>,
+) -> Result<(), String> {
     local(dest)?;
     if dest.file_name().is_none() || present(dest)? {
         return Err("请选择尚不存在的导出目录，原目录未更改".into());

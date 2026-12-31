@@ -1,4 +1,4 @@
-//! Modified by WNote 2026-12-31. Consume text before the command that follows it.
+//! Modified by WNote 2026-12-31. Preserve input order and batch visible search highlights.
 //! 超过 500 行：DocEditor 的绘制、鼠标交互与视图更新共用完整帧布局数据。
 //! 在绘制时把可见块画到帧上。光标、选区和输入法候选窗读同一份排版结果。
 
@@ -334,21 +334,14 @@ impl DocEditor {
                 clip,
             );
         }
-        let window_src = laid.source_window(vy0, vy1);
-        for r in self
-            .highlights
-            .iter()
-            .filter(|r| r.end >= window_src.start && r.start <= window_src.end)
-        {
-            for (x, y, w, h) in laid.selection_rects(r.start, r.end) {
-                frame.rect_clipped(
-                    Rect::new(ox + x, oy + y, w, h),
-                    2.0,
-                    color(self.palette.find),
-                    clip,
-                );
-            }
-        }
+        laid.highlight_rects(&self.highlights, vy0, vy1, |(x, y, w, h)| {
+            frame.rect_clipped(
+                Rect::new(ox + x, oy + y, w, h),
+                2.0,
+                color(self.palette.find),
+                clip,
+            );
+        });
         // 组字中的文字：底部 1.5px 下划线，提示尚未上屏。
         if let Some(m) = self.ime.marked() {
             for (x, y, w, h) in laid.selection_rects(m.start, m.end) {

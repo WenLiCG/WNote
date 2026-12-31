@@ -278,8 +278,17 @@ impl Notebook {
             }
             divider(ui);
         }
-        if icon(ui, I::Search, "在文中查找  Ctrl+F") {
-            self.panel = Some(Panel::Find);
+        if self.supports_outline()
+            && glyph_button(
+                ui,
+                I::Search,
+                "在文中查找  Ctrl+F",
+                self.chrome.find.open,
+                BUTTON_SMALL,
+            )
+            .clicked()
+        {
+            self.open_find();
         }
         let source = self.page().is_some_and(|p| p.view.source);
         if glyph_button(
@@ -360,6 +369,9 @@ impl Notebook {
                     });
                 } else {
                     self.toolbar(ui, width)?;
+                    if self.chrome.find.open && self.supports_outline() {
+                        self.find_bar(ui, width);
+                    }
                     if self.chrome.hex_grid {
                         self.hex_table(ui, width)?;
                         if !ui.dropped_files().is_empty() && self.panel.is_none() {

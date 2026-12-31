@@ -1,3 +1,4 @@
+//! Modified by WNote 2026-12-31. Batch search highlights by visible text span.
 //! 选区的底色矩形：按显示行合并成整块，跨行时除末行外延伸到版心右缘（Typora 式的选区框）；
 //! 没有文字的块（图片、分隔线、图表、公式）整块落在选区内时整块染色。
 //!
@@ -9,6 +10,43 @@ use crate::layout::{Laid, line_box};
 pub type Rect = (f32, f32, f32, f32);
 
 impl Laid {
+    /// Paint sorted, non-overlapping search hits in one pass over the visible
+    /// spans. Calling selection_rects per hit would rescan an entire paragraph
+    /// for each matching character, including the lines outside the viewport.
+    pub fn highlight_rects(
+        &self,
+        hits: &[std::ops::Range<usize>],
+        y0: f32,
+        y1: f32,
+        mut draw: impl FnMut(Rect),
+    ) {
+        if hits.is_empty() {
+            return;
+        }
+        for s in self.spans(self.block_at(y0)..self.block_at(y1) + 1) {
+            let Some(start) = s.span.source else { continue };
+            let (y, h) = line_box(s.top + s.baseline, s.size);
+            if y + h < y0 || y > y1 {
+                continue;
+            }
+            let base = self.ranges[s.block].start;
+            let advances = &s.span.advances;
+            let first = hits.partition_point(|r| r.end <= base + start as usize);
+            for hit in &hits[first..] {
+                let a = s.span.chars_before(s.text, hit.start.saturating_sub(base));
+                if a >= advances.len() {
+                    break;
+                }
+                let b = s.span.chars_before(s.text, hit.end - base);
+                if b > a {
+                    let x = s.x + advances[..a].iter().sum::<f32>();
+                    let width = advances[a..b].iter().sum::<f32>();
+                    draw((x, y, width.max(1.0), h));
+                }
+            }
+        }
+    }
+
     /// 原文 `from..to` 的选区底色。
     pub fn selection_rects(&self, from: usize, to: usize) -> Vec<Rect> {
         if from >= to {

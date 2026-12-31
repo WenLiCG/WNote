@@ -17,7 +17,7 @@ impl Notebook {
             Panel::Note(_) => "笔记操作",
             Panel::Tag(_) => "标签操作",
             Panel::New => "新建笔记",
-            Panel::Find => "在文中查找",
+            Panel::Batch(kind, _) => kind.title(),
             Panel::Properties => "标题与标签",
             Panel::AddTag => "新建标签",
             Panel::Rename(_) => "重命名或移动标签",
@@ -375,18 +375,8 @@ impl Notebook {
                     next = Some(Panel::Remove(id.clone()));
                 }
             }
-            Panel::Find => {
-                enter |= ui
-                    .text_input(&mut self.needle)
-                    .placeholder("查找文字")
-                    .autofocus()
-                    .w_fill()
-                    .submitted();
-                caption(ui, "按 F3 查找下一处，文末自动回到开头。");
-                if button(ui, "查找下一处", I::Search, true) || enter {
-                    self.find_next();
-                    dismiss = true;
-                }
+            Panel::Batch(kind, targets) => {
+                dismiss |= self.batch_dialog(ui, *kind, targets, dismiss)?;
             }
             Panel::New | Panel::Properties | Panel::AddTag | Panel::Rename(_) => {
                 let note = matches!(panel, Panel::New | Panel::Properties);

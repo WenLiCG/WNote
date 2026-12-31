@@ -406,13 +406,71 @@ impl Notebook {
             .collect();
         let selection = &mut self.chrome.note_selection;
         selection.sync(&self.scope, &self.query, self.search.busy, &filtered);
+        if selection.anchor.is_some()
+            && self.panel.is_none()
+            && !self.chrome.find.open
+            && !self.editor.composing()
+            && ui.input().preedit.is_empty()
+            && ui.take_key(Key::Escape)
+        {
+            selection.clear();
+            ui.request_repaint();
+        }
         ui.row()
             .h(SIDEBAR_HEADER)
             .w_fill()
-            .px(8)
-            .gap(4)
+            .px(if selection.anchor.is_some() { 2 } else { 8 })
+            .gap(if selection.anchor.is_some() { 1 } else { 4 })
             .items_center()
             .children(|ui| {
+                if selection.anchor.is_some() && !self.search.busy {
+                    let total = filtered.len();
+                    let count = selection.ids.len();
+                    let all = total > 0 && count == total;
+                    let tip = if all {
+                        "取消全选"
+                    } else {
+                        "全选当前列表"
+                    };
+                    let check = if all { I::SquareCheck } else { I::Checklist };
+                    if glyph_button(ui, check, tip, all, BUTTON_SMALL).clicked() {
+                        selection.ids.clear();
+                        if !all {
+                            selection.ids.extend(filtered.iter().map(|n| n.id.clone()));
+                        }
+                        ui.clear_focus();
+                        ui.request_repaint();
+                    }
+                    let accent = colors(ui).accent;
+                    ui.text(format!("已选 {count}"))
+                        .text_size(UI_FONT_SMALL)
+                        .text_color(accent)
+                        .font_semibold()
+                        .w_fill()
+                        .truncate();
+                    if count > 0 {
+                        let actions: &[Batch] = match self.scope {
+                            Scope::Trash => &[Batch::Restore],
+                            Scope::Missing => &[Batch::Trash],
+                            _ => &[Batch::Tag, Batch::Export, Batch::Trash],
+                        };
+                        for &kind in actions {
+                            if kind.tool(ui, self.session.workspace.width) {
+                                let ids = filtered
+                                    .iter()
+                                    .filter(|n| selection.ids.contains(&n.id))
+                                    .map(|n| n.id.clone())
+                                    .collect();
+                                *action = Some(Action::Batch(kind, ids));
+                            }
+                        }
+                    }
+                    if icon(ui, I::Close, "退出多选  Esc") {
+                        selection.clear();
+                        ui.request_repaint();
+                    }
+                    return;
+                }
                 let joined;
                 let label = match &mut self.scope {
                     Scope::Branch { paths, any } if paths.len() > 1 => {
@@ -445,11 +503,6 @@ impl Notebook {
                     .truncate();
                 if self.search.busy {
                     caption(ui, "搜索中…");
-                } else if selection.anchor.is_some() {
-                    caption(
-                        ui,
-                        &format!("已选 {} / {} 篇", selection.ids.len(), filtered.len()),
-                    );
                 } else {
                     caption(ui, &format!("{} 篇", filtered.len()));
                 }

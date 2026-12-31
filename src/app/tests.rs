@@ -1097,5 +1097,7 @@ fn unmodified_non_text_files_close_without_importing() -> R {
     Ok(())
 }
 
+mod batch_export;
 mod disk;
+mod find;
 mod selection;

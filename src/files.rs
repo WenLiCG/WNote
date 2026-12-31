@@ -14,6 +14,7 @@ mod external;
 mod hex;
 pub use assets::{asset_dir, asset_path, attach, attach_bytes, migrate_assets};
 pub(crate) use assets::{links, validate_id};
+pub(crate) use export::export_iter;
 pub use export::{ExportNote, export};
 pub(crate) use external::replace_checked;
 pub use external::{

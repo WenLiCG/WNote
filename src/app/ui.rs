@@ -5,10 +5,13 @@ use crate::winc::{self, colors, controls::*, generated::*, tabs};
 use cpui::{FileDialog, IconName as I, Key, KeyCode, Place, Ui};
 use std::process::Command;
 
+mod batch;
 mod document;
 mod file_ui;
+mod find;
 mod panels;
 mod sidebar;
+pub(super) use batch::Batch;
 use document::FORMATS;
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +44,8 @@ enum Pane {
 #[derive(Default)]
 pub(super) struct Workspace {
     pub(super) note_selection: sidebar::NoteSelection,
+    pub(super) find: find::Find,
+    pending_export: Option<std::rc::Rc<[Summary]>>,
     pane: Pane,
     pub(super) hex_grid: bool,
     strip: tabs::Strip,
@@ -61,6 +66,8 @@ fn reveal(path: &Path) -> R {
     Ok(())
 }
 enum Action {
+    FindStep(bool),
+    Batch(Batch, Vec<String>),
     Open(String, bool),
     Tab(usize),
     Navigate(bool),
@@ -73,6 +80,11 @@ enum Action {
 impl Notebook {
     fn perform(&mut self, a: Action) -> R {
         match a {
+            Action::FindStep(back) => {
+                self.step_find(back);
+                Ok(())
+            }
+            Action::Batch(kind, ids) => self.begin_batch(kind, &ids),
             Action::Open(id, extra) => self.open_note(id, extra),
             Action::Tab(i) => self.activate(i),
             Action::Navigate(back) => self.navigate(back),
@@ -187,8 +199,16 @@ impl Notebook {
                     action = Some(Action::Files(files.to_vec(), insert));
                 }
             }
-            if ui.key_pressed(Key::F3) && !self.editor.composing() {
-                self.find_next();
+            self.batch_export_result(ui)?;
+            if self.supports_outline()
+                && !self.editor.composing()
+                && ui.input().preedit.is_empty()
+                && ui.key_pressed(Key::F3)
+            {
+                let back = find::shift_pressed(ui, Key::F3);
+                // Let the previous target consume text that preceded F3 in
+                // this input frame before selecting a different range.
+                action = Some(Action::FindStep(back));
             }
             for key in ui.input().shortcuts.clone() {
                 // The editor consumes text (including an IME result) later in this frame.
@@ -233,7 +253,9 @@ impl Notebook {
                             self.panel = Some(Panel::HexJump);
                         }
                         'n' => self.compose(),
-                        'f' if self.page().is_some() => self.panel = Some(Panel::Find),
+                        'f' if self.supports_outline() && ui.input().preedit.is_empty() => {
+                            self.open_find();
+                        }
                         'q' => self.quit = true,
                         'w' if self.page().is_some() => {
                             action = Some(Action::Close(self.session.active))

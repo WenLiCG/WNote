@@ -31,7 +31,8 @@ WNote 从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的�
 以下路径相对于 `third_party/antheia/`。改动处以 `Modified by WNote` 标识。
 
 - `crates/antheia-engine/src/{engine,ime}.rs` 和 `crates/antheia-text/src/{buffer,history,lib}.rs` 记录输入法组字前的选区、段落和历史位置。取消时还原，提交后可以一次撤销。
-- `crates/antheia-view/src/view.rs` 和 `vendor/cpui/cpui/src/{input,app/view}.rs` 保持同一帧中输入、粘贴和编辑快捷键的顺序。
+- `crates/antheia-view/src/view.rs` 和 `vendor/cpui/cpui/src/{input,app/view}.rs` 保持同一帧中输入、粘贴和编辑快捷键的顺序。Ctrl+F 移交焦点前先处理正文输入，后续查找词交给查找框。
+- `crates/antheia-engine/src/selection.rs` 和 `crates/antheia-view/src/view.rs` 按可见文字段批量绘制查找高亮，避免逐个命中重复计算整段选区。查找条的选区预填、计数和双向导航参考 [Quiet MD](https://github.com/s1dashu/quiet-md/blob/2ee19b333c3fb1d7f69876f74d6823eafbe85c14/src/editor/find.rs) 的交互，由 WNote 用 CPUI 独立实现，未引入 Quiet 的代码或依赖。
 
 ## 发行包中的许可材料
 

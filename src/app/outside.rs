@@ -202,6 +202,7 @@ impl Notebook {
         editor.set_font_size(page.font_size(self.session.zoom));
         editor.mark_saved();
         editor.focus();
+        self.chrome.find.reset(true);
         self.editor = editor;
         self.session_write()
     }

@@ -114,7 +114,7 @@ impl Notebook {
             switch = Some(OpenMode::Hex(0));
         }
         divider(ui);
-        let searchable = hex.is_none();
+        let searchable = self.supports_outline();
         let md = p.can_render_markdown();
         let source = p.view.source;
         if md
@@ -126,8 +126,17 @@ impl Notebook {
         {
             self.toggle_source();
         }
-        if searchable && icon(ui, I::Search, "在文中查找  Ctrl+F") {
-            self.panel = Some(Panel::Find);
+        if searchable
+            && glyph_button(
+                ui,
+                I::Search,
+                "在文中查找  Ctrl+F",
+                self.chrome.find.open,
+                BUTTON_SMALL,
+            )
+            .clicked()
+        {
+            self.open_find();
         }
         if !self.readonly && icon(ui, I::Save, "保存到原位置  Ctrl+S") {
             self.chrome.save_requested = true;

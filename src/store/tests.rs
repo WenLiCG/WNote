@@ -175,6 +175,186 @@ fn literal_search_and_trash_keep_the_unsaved_copy() {
 }
 
 #[test]
+fn batch_links_follow_the_visible_version_and_count_each_changed_note_once() -> Result<()> {
+    let db = memory();
+    let saved = db.create("笔记", "原文", &["旧".into()])?;
+    let pending = db.create("保存标题", "保存正文", &["保存标签".into()])?;
+    let unchanged = db.create("已有", "", &["项目/Ａ".into(), "归档".into()])?;
+    let mut draft = db.load(&pending)?;
+    draft.title = "草稿标题".into();
+    draft.body = "草稿正文".into();
+    draft.tags = vec!["待办".into()];
+    db.draft(&draft)?;
+
+    let mut selected = db.notes()?;
+    selected.push(selected[0].clone());
+    let other = db.create("未选择", "", &[])?;
+    let tags = ["项目/a".into(), "项目/Ａ".into(), "归档".into()];
+    assert_eq!(db.batch_add_tags(&selected, &tags)?, 2);
+    let updated = db.notes()?;
+    for before in &selected {
+        let after = updated.iter().find(|n| n.id == before.id).unwrap();
+        assert_eq!(after.updated, before.updated);
+        assert_eq!(after.rev, before.rev + i64::from(after.id != unchanged));
+    }
+    assert_eq!(db.load(&saved)?.tags, ["旧", "项目/Ａ", "归档"]);
+    assert!(db.load(&other)?.tags.is_empty());
+    let active = db.load(&pending)?;
+    assert!(active.dirty);
+    assert_eq!(active.body, draft.body);
+    assert_eq!(active.tags, ["待办", "项目/Ａ", "归档"]);
+    assert!(db.draft(&draft).is_err());
+    assert!(db.save(&draft).is_err());
+    let selected: Vec<_> = updated.iter().filter(|n| n.id != other).cloned().collect();
+    assert_eq!(db.batch_add_tags(&selected, &tags)?, 0);
+    assert_eq!(db.load(&pending)?.rev, active.rev);
+    db.discard(&pending)?;
+    let original = db.load(&pending)?;
+    assert_eq!(original.title, "保存标题");
+    assert_eq!(original.body, "保存正文");
+    assert_eq!(original.tags, ["保存标签"]);
+    Ok(())
+}
+
+#[test]
+fn batch_failure_rolls_back_prior_notes_and_new_tags() -> Result<()> {
+    let db = memory();
+    for i in 1..=8 {
+        db.create(&i.to_string(), "", &[])?;
+    }
+    let mut selected = db.notes()?;
+    selected.sort_by(|a, b| a.title.cmp(&b.title));
+    let tags = ["新建/测试".into()];
+    assert!(db.batch_add_tags(&[], &tags).is_err());
+    assert!(db.batch_add_tags(&selected, &[]).is_err());
+    assert!(
+        db.batch_add_tags(&selected, &["甲".into(), "乙//丙".into()])
+            .is_err()
+    );
+    db.library
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_eighth BEFORE INSERT ON links
+             WHEN NEW.note_id=(SELECT note_id FROM documents WHERE title='8')
+             BEGIN SELECT RAISE(ABORT,'eighth'); END;",
+        )
+        .map_err(db_error)?;
+    let err = db.batch_add_tags(&selected, &tags).unwrap_err();
+    assert!(err.contains("eighth"), "{err}");
+    assert!(db.tags()?.is_empty());
+    assert!(db.notes()?.iter().all(|n| n.rev == 1 && n.tags.is_empty()));
+
+    // The first seven would succeed, but the eighth has gained a draft
+    // since confirmation without changing its revision.
+    let mut draft = db.load(&selected[7].id)?;
+    draft.body = "新草稿".into();
+    db.draft(&draft)?;
+    assert!(db.batch_trash(&selected, false).is_err());
+    assert!(db.notes()?.iter().all(|n| !n.deleted && n.rev == 1));
+    assert_eq!(db.load(&draft.id)?.body, draft.body);
+    Ok(())
+}
+
+#[test]
+fn batch_trash_and_restore_check_every_revision_and_range() -> Result<()> {
+    let db = memory();
+    db.create("甲", "原文", &[])?;
+    db.create("乙", "", &[])?;
+    let mut live = db.notes()?;
+    live.push(live[0].clone());
+    assert!(db.batch_trash(&[], false).is_err());
+    assert!(db.batch_trash(&live, true).is_err());
+    assert_eq!(db.batch_trash(&live, false)?, 2);
+    let deleted = db.notes()?;
+    assert!(deleted.iter().all(|n| n.deleted && n.rev == 2));
+    assert!(db.batch_trash(&deleted, false).is_err());
+    assert!(db.batch_add_tags(&deleted, &["甲".into()]).is_err());
+    assert!(db.tags()?.is_empty());
+
+    db.restore(&deleted[1].id)?;
+    assert!(db.batch_trash(&db.notes()?, true).is_err());
+    db.trash(&deleted[1].id)?;
+    assert!(db.batch_trash(&deleted, true).is_err());
+    assert!(db.notes()?.iter().all(|n| n.deleted));
+    assert_eq!(db.batch_trash(&db.notes()?, true)?, 2);
+    assert!(db.notes()?.iter().all(|n| !n.deleted));
+    assert!(db.batch_add_tags(&live, &["已过期".into()]).is_err());
+    assert!(db.tags()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn batch_tagging_leaves_unindexed_external_edits_for_the_watcher() -> Result<()> {
+    let temp = Sandbox::new();
+    let db = Store::open(&temp.0.join("library.sqlite"))?;
+    let id = db.create("已保存", "原文", &[])?;
+    let file = db.document_path(&id)?;
+    let selected = db.notes()?;
+    fs::write(&file, "外部刚写入\r\n").unwrap();
+    assert_eq!(db.batch_add_tags(&selected, &["工作".into()])?, 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "外部刚写入\r\n");
+    assert_eq!(db.search("原文")?, [id.as_str()]);
+    assert!(db.load_saved(&id).is_err());
+    db.index_files(false)?;
+    let saved = db.load_saved(&id)?;
+    assert_eq!(saved.body, "外部刚写入\r\n");
+    assert_eq!(saved.tags, ["工作"]);
+    Ok(())
+}
+
+#[test]
+fn batch_operations_protect_saved_text_drafts_missing_files_and_conflicts() -> Result<()> {
+    let temp = Sandbox::new();
+    let path = temp.0.join("library.sqlite");
+    let db = Store::open(&path)?;
+    let id = db.create("保存标题", "保存\r\n正文", &["原标签".into()])?;
+    let missing = db.create("另一篇", "另一篇原文", &[])?;
+    let file = db.document_path(&id)?;
+    let missing_file = db.document_path(&missing)?;
+    let mut draft = db.load(&id)?;
+    draft.title = "未提交标题".into();
+    draft.body = "未提交正文".into();
+    draft.tags = vec!["草稿标签".into()];
+    db.draft(&draft)?;
+    let reader = Store::open_reader(&path)?;
+    let saved = reader.load_saved(&id)?;
+    assert!(!saved.dirty);
+    assert_eq!(saved.base, draft.base);
+    assert_eq!(saved.title, "保存标题");
+    assert_eq!(saved.body, "保存\r\n正文");
+    assert_eq!(saved.tags, ["原标签"]);
+
+    let selected = db.notes()?;
+    fs::write(&file, "外部改动").unwrap();
+    fs::remove_file(&missing_file).unwrap();
+    assert!(reader.load_saved(&id).is_err());
+    assert!(db.load_saved(&id).is_err());
+    assert!(db.notes()?.iter().all(|n| !n.conflict));
+    db.index_files(false)?;
+    assert!(reader.load_saved(&id).is_err());
+    fs::write(&missing_file, "另一篇原文").unwrap();
+    assert!(reader.load_saved(&missing).is_err());
+    assert!(db.batch_trash(&selected, false).is_err());
+    let current = db.notes()?;
+    for n in &current {
+        assert!(
+            db.batch_add_tags(std::slice::from_ref(n), &["新增".into()])
+                .is_err()
+        );
+    }
+    assert_eq!(db.batch_trash(&current, false)?, 2);
+    assert_eq!(db.batch_trash(&db.notes()?, true)?, 2);
+    let restored = db.notes()?;
+    assert!(restored.iter().any(|n| n.id == id && n.conflict && n.dirty));
+    assert!(restored.iter().any(|n| n.id == missing && n.unavailable));
+    let after = db.load(&id)?;
+    assert_eq!(after.base, draft.base);
+    assert_eq!(after.body, draft.body);
+    assert_eq!(after.tags, draft.tags);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "外部改动");
+    Ok(())
+}
+
+#[test]
 fn session_survives_reopen_but_is_not_copied_to_the_backup() {
     let sandbox = Sandbox::new();
     let path = sandbox.0.join("笔记.sqlite");

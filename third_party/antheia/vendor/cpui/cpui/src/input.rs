@@ -971,6 +971,11 @@ impl Input {
             }
             let offset = &self.shortcut_offsets[i];
             let (k, at) = (offset.keys, offset.text);
+            // Modified by WNote 2026-12-31. Search moves keyboard focus.
+            // Finish text for the previous field before opening the new one.
+            if at > 0 && s.mods.ctrl && !s.mods.alt && matches!(s.key, KeyCode::Char('f' | 'F')) {
+                return Some((k, at, i));
+            }
             if s.pastes() {
                 if i != 0 || at != 0 || k != 0 {
                     return Some((k, at, i));

@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod batch_export;
 mod directory;
 mod monitor;
 mod outside;
@@ -136,7 +137,7 @@ enum Panel {
     Conflict(String),
     Busy,
     New,
-    Find,
+    Batch(ui::Batch, std::rc::Rc<[Summary]>),
     Properties,
     AddTag,
     Rename(String),
@@ -224,7 +225,6 @@ struct Notebook {
     pending: Option<(Instant, Instant, u64)>,
     quit: bool,
     chrome: ui::Workspace,
-    needle: String,
     toast: Option<(Instant, String)>,
     queue: std::collections::VecDeque<PathBuf>,
     offset_input: String,
@@ -283,7 +283,6 @@ impl Notebook {
             pending: None,
             quit: false,
             chrome: ui::Workspace::default(),
-            needle: String::new(),
             toast: None,
             queue: Default::default(),
             offset_input: String::new(),
@@ -328,6 +327,7 @@ impl Notebook {
         self.load_page(true);
     }
     fn load_page(&mut self, focus: bool) {
+        self.chrome.find.reset(focus);
         self.chrome.hex_grid = false;
         self.note = None;
         self.readonly = false;
@@ -461,25 +461,6 @@ impl Notebook {
             ui.request_repaint_after(due - now);
         }
         Ok(())
-    }
-    fn find_next(&mut self) {
-        if self.needle.is_empty() || self.page().is_none() {
-            return;
-        }
-        let text = self.editor.text();
-        let (anchor, caret, _) = self.editor.position();
-        let head = anchor.max(caret);
-        let found = text[head..]
-            .find(&self.needle)
-            .map(|i| i + head)
-            .or_else(|| text.find(&self.needle));
-        if let Some(i) = found {
-            self.chrome.hex_grid = false;
-            self.editor.select_range(i..i + self.needle.len());
-            self.editor.focus();
-        } else {
-            self.notice("未找到匹配的文字");
-        }
     }
     fn save_or_resolve(&mut self) -> R {
         if let Some(n) = self.note.as_ref()

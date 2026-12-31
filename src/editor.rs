@@ -133,6 +133,15 @@ impl Editor {
         self.doc.text()
     }
 
+    pub fn short_selection(&self) -> Option<String> {
+        let (a, b, _) = self.position();
+        if !(1..=1024).contains(&a.abs_diff(b)) {
+            return None;
+        }
+        let (_, selected) = self.doc.selected();
+        (!selected.contains(['\r', '\n'])).then_some(selected)
+    }
+
     pub fn caret_line_col(&self) -> (usize, usize) {
         self.doc.caret_line_col()
     }
@@ -143,6 +152,7 @@ impl Editor {
 
     commands! {
         focus(), select_range(range: Range<usize>), jump_to(at: usize),
+        set_highlights(ranges: Vec<Range<usize>>),
         copy(), paste(), cut(), undo(), redo(), select_all(), insert(text: &str),
         format(mark: Mark), toggle_line_prefix(prefix: &str), set_heading(level: u8),
     }

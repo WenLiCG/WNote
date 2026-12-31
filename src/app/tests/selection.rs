@@ -43,6 +43,126 @@ fn settle_search(ctx: &mut cpui::Context, target: &mut cpui::Offscreen, nb: &mut
 }
 
 #[test]
+fn batch_tag_dialog_keeps_active_draft_undo_and_targets_only_the_selection() -> R {
+    let (_d, mut nb, mut ctx, mut target) = fixture(false)?;
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-f");
+    let ids: Vec<_> = nb.notes.iter().map(|n| n.id.clone()).collect();
+    click(&mut ctx, &mut target, &mut nb, 70., search_row(0));
+    let body = nb.editor.text();
+    ctx.input.shift = true;
+    click(&mut ctx, &mut target, &mut nb, 70., search_row(2));
+    ctx.input.shift = false;
+    nb.editor.insert("未保存的改动");
+    let draft = nb.editor.text();
+    click(&mut ctx, &mut target, &mut nb, 152., search_row(0) - BUTTON);
+    assert!(
+        matches!(&nb.panel, Some(Panel::Batch(ui::Batch::Tag, selected)) if selected.len()==3 && selected[0].dirty)
+    );
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    assert_selected(&nb, &ids[..3]);
+    assert!(nb.store.load(&ids[1])?.tags.is_empty());
+    click(&mut ctx, &mut target, &mut nb, 152., search_row(0) - BUTTON);
+    ctx.input.text.push_str("设备/电机; 待复核");
+    ctx.frame(&mut target, &mut nb);
+    shortcut(&mut ctx, &mut target, &mut nb, "enter");
+    assert!(nb.panel.is_none());
+    assert_selected(&nb, &[]);
+    assert_eq!(nb.editor.text(), draft);
+    assert_eq!(nb.store.load_saved(&ids[0])?.body, body);
+    assert!(nb.store.load_saved(&ids[0])?.tags.is_empty());
+    for id in &ids[..3] {
+        assert_eq!(nb.store.load(id)?.tags, ["设备/电机", "待复核"]);
+    }
+    assert!(nb.store.load(&ids[3])?.tags.is_empty());
+    nb.editor.undo();
+    assert_eq!(nb.editor.text(), body);
+    nb.save()?;
+    assert_eq!(nb.store.load_saved(&ids[0])?.tags, ["设备/电机", "待复核"]);
+    Ok(())
+}
+
+#[test]
+fn batch_export_uses_confirmed_ids_and_handles_folder_cancel() -> R {
+    let (_d, mut nb, mut ctx, mut target) = fixture(false)?;
+    let output = Sandbox::new();
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-f");
+    let ids: Vec<_> = nb.notes.iter().take(2).map(|n| n.id.clone()).collect();
+    click(&mut ctx, &mut target, &mut nb, 70., search_row(0));
+    ctx.input.shift = true;
+    click(&mut ctx, &mut target, &mut nb, 70., search_row(1));
+    ctx.input.shift = false;
+    for folders in [vec![], vec![output.0.clone()]] {
+        click(&mut ctx, &mut target, &mut nb, 209., search_row(0) - BUTTON);
+        assert!(matches!(nb.panel, Some(Panel::Batch(ui::Batch::Export, _))));
+        ctx.input.pointer = Some((700., 430.));
+        ctx.frame(&mut target, &mut nb);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        ctx.frame(&mut target, &mut nb);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let (picker, _) = ctx
+            .frame(&mut target, &mut nb)
+            .file_dialog
+            .expect("folder picker");
+        let cancel = folders.is_empty();
+        nb.notes.reverse();
+        ctx.input.file_dialog = Some((picker, folders));
+        ctx.frame(&mut target, &mut nb);
+        if cancel {
+            assert!(nb.panel.is_none());
+            assert_selected(&nb, &ids);
+            assert!(fs::read_dir(&output.0).unwrap().next().is_none());
+            nb.notes.reverse();
+        }
+    }
+    assert_selected(&nb, &[]);
+    assert!(matches!(nb.panel, Some(Panel::Info(_, _))));
+    let path = fs::read_dir(&output.0)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(path.join("manifest.json")).unwrap()).unwrap();
+    let items = manifest["notes"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["id"], ids[0]);
+    assert_eq!(items[1]["id"], ids[1]);
+    Ok(())
+}
+
+#[test]
+fn batch_select_all_respects_filter_and_cancellation() -> R {
+    let (_d, mut nb, mut ctx, mut target) = fixture(true)?;
+    nb.session.workspace = serde_json::from_str(r#"{"width":206}"#).unwrap();
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-f");
+    ctx.input.text.push_str("点检");
+    settle_search(&mut ctx, &mut target, &mut nb);
+    let ids: Vec<_> = nb
+        .notes
+        .iter()
+        .filter(|n| n.title.contains("点检"))
+        .map(|n| n.id.clone())
+        .collect();
+    ctx.input.command = true;
+    click(&mut ctx, &mut target, &mut nb, 70., search_row(0));
+    ctx.input.command = false;
+    let header = search_row(0) - BUTTON;
+    click(&mut ctx, &mut target, &mut nb, 28., header);
+    assert_selected(&nb, &ids);
+    snapshot(&target, "batch-narrow.png");
+    click(&mut ctx, &mut target, &mut nb, 28., header);
+    assert_selected(&nb, &[]);
+    click(&mut ctx, &mut target, &mut nb, 28., header);
+    shortcut(&mut ctx, &mut target, &mut nb, "escape");
+    assert_selected(&nb, &[]);
+    assert_eq!(nb.query, "点检");
+    Ok(())
+}
+
+#[test]
 fn modified_note_clicks_preserve_editor_and_undo() -> R {
     let (_d, mut nb, mut ctx, mut target) = fixture(false)?;
     let ids: Vec<_> = nb.notes.iter().map(|n| n.id.clone()).collect();

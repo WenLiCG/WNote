@@ -560,12 +560,44 @@ impl Store {
             .map_err(db_error)
     }
 
-    pub(super) fn read_saved(&self, note: &mut Note) -> Result<()> {
-        if self.local.is_none() {
+    pub(super) fn load_markdown(&self, note: &mut Note, saved_only: bool) -> Result<()> {
+        if saved_only {
+            // An export uses one saved revision. A pending watcher event must
+            // not silently pair newer bytes with an older title or tag list.
+            let digest: [u8; 32] = self
+                .library
+                .query_row(
+                    "SELECT digest FROM markdown WHERE note_id=?1 AND unavailable=0
+                     AND (draft_base IS NULL OR draft_base=digest)",
+                    [&note.id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_error)?
+                .ok_or("笔记文件缺失或草稿与磁盘版本冲突，请先处理后再导出。")?;
             note.body = self.read_owned(&note.id)?;
-        } else {
-            note.body = self.refresh_saved(&note.id, true)?.ok_or("笔记不可用")?;
+            if sha(&note.body) != digest {
+                return Err("笔记文件已变化，请按 F5 核对后再导出。".into());
+            }
+            note.base = Some(digest);
+            return Ok(());
         }
+        if !note.dirty {
+            note.body = if self.local.is_none() {
+                self.read_owned(&note.id)?
+            } else {
+                self.refresh_saved(&note.id, true)?.ok_or("笔记不可用")?
+            };
+        }
+        note.base = Some(
+            self.library
+                .query_row(
+                    "SELECT coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
+                    [&note.id],
+                    |r| r.get(0),
+                )
+                .map_err(db_error)?,
+        );
         Ok(())
     }
 
