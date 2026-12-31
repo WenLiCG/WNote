@@ -59,13 +59,14 @@ function Preview({d,client,warn}:{d:Draft;client:Client;warn:(e:unknown)=>void})
     }}>{d.text}</ReactMarkdown>
   </article>
 }
-type Props={client:Client;m:Mirror;current?:Entry;draft?:Draft;editorId:string;readonly:boolean;open:(key:string)=>void;warn:(e:unknown)=>void;back:()=>void;trash:()=>void;history:()=>void}
-export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,trash,history}:Props){
+type Props={client:Client;m:Mirror;current?:Entry;draft?:Draft;editorId:string;readonly:boolean;open:(key:string)=>void;warn:(e:unknown)=>void;back:()=>void;trash:()=>void;history:()=>void;protect:(key:string)=>void}
+export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,trash,history,protect}:Props){
   const {db}=client
   const [d,setD]=useState<Draft|undefined>(draft)
   const latest=useRef(d)
   const [dirty,setDirty]=useState(!!draft)
   const [safe,setSafe]=useState(true)
+  const [writeError,writeFailed]=useState('')
   const [busy,setBusy]=useState(false)
   const [preview,read]=useState(false)
   const [panel,show]=useState<'tags'|'newTag'|'more'|'compare'|null>(null)
@@ -98,13 +99,18 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     window.addEventListener('beforeunload',unload)
     return ()=>window.removeEventListener('beforeunload',unload)
   },[safe])
+  function durable(){
+    setSafe(true);protect('');writeFailed('')
+  }
   function modify(patch:Partial<Draft>) {
     const old=latest.current
     if(!old||!canEdit)return
     const next={...old,...patch,editorId,generation:Math.max(old.generation+1,Date.now()),updated:Date.now()}
     latest.current=next
-    setD(next);setDirty(true);setSafe(false)
-    db.draft(next).then(()=>{if(latest.current?.generation===next.generation)setSafe(true)}).catch(warn)
+    setD(next);setDirty(true);setSafe(false);protect(next.noteId);writeFailed('')
+    db.draft(next).then(()=>{if(latest.current?.generation===next.generation)durable()}).catch(e=>{
+      if(latest.current?.generation===next.generation)writeFailed(reason(e))
+    })
   }
   async function save(){
     const captured=latest.current
@@ -116,7 +122,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
       const same=latest.current.generation===captured.generation
       const newer={...latest.current,base:next}
       latest.current=newer;setD(newer)
-      if(same){setDirty(false);setSafe(true)}
+      if(same){setDirty(false);durable()}
     }finally{setBusy(false)}
   }
   async function duplicate(){
@@ -130,10 +136,10 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     await db.transaction('rw',db.drafts,async()=>{
       const key:[string,string]=[d.editorId,d.noteId]
       const old=await db.drafts.get(key)
-      if(old&&old.generation!==d.generation)throw Error('另一窗口已更新草稿，请先重新核对')
+      if(old&&old.generation!==d.generation&&(!writeError||old.generation>d.generation))throw Error('另一窗口已更新草稿，请先重新核对')
       await db.drafts.delete(key)
     })
-    show(null);setDirty(false);setSafe(true);latest.current=undefined;setD(undefined)
+    show(null);setDirty(false);durable();latest.current=undefined;setD(undefined)
     refresh(retry+1)
     if(!current){open('');back()}
   }
@@ -170,7 +176,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     window.addEventListener('keydown',key)
     return ()=>window.removeEventListener('keydown',key)
   })
-  const stateText=!safe?'草稿写入中…':dirty?'草稿仅在本机':pending.some(o=>o.issue)?'同步需处理':pending.length?'已保存到本机 · '+pending.length+' 版待发送':'已同步至第 '+current?.rev+' 版'
+  const stateText=writeError?'草稿写入失败':!safe?'草稿写入中…':dirty?'草稿仅在本机':pending.some(o=>o.issue)?'同步需处理':pending.length?'已保存到本机 · '+pending.length+' 版待发送':'已同步至第 '+current?.rev+' 版'
   function compare(){
     if(!state)return
     client.text(state.body).then(text=>{setSavedText(text);show('compare')}).catch(warn)
@@ -189,6 +195,10 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
       <button className="primary" title="保存 (Ctrl+S)" disabled={!dirty||!canEdit||busy||outdated} onClick={()=>save().catch(warn)}><Save/>保存</button>}
     </header>
     {!d?<div className="empty">{error||'正在加载正文…'}{error&&<button onClick={()=>refresh(retry+1)}>重试</button>}</div>:<>
+      {writeError&&<div className="notice" role="alert" title={writeError}>草稿未写入本机，已暂停切换。请先导出或重试。
+        <button onClick={()=>modify({})}>重试</button>
+        <button onClick={()=>download(new Blob([d.text]),(d.title||'笔记')+'.md')}>导出 Markdown</button>
+      </div>}
       {outdated&&<div className="notice">已保存的版本已变化，草稿仍在本机。
         {state&&<button onClick={compare}>比较</button>}<button onClick={()=>duplicate().catch(warn)}>另存副本</button></div>}
       {dirty&&d.editorId!==editorId&&<div className="notice">这是另一个窗口留下的草稿。继续编辑会在本窗口保留独立草稿。</div>}
@@ -227,7 +237,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
           <button onClick={()=>duplicate().catch(warn)}><Copy/>另存副本</button>
           <button onClick={()=>download(new Blob([d.text]),(d.title||'笔记')+'.md')}><Download/>导出 Markdown</button>
           {dirty&&current&&<button onClick={compare}><History/>与保存版比较</button>}
-          {dirty?<button className="danger" disabled={busy||!safe} onClick={()=>discard().catch(warn)}><Trash2/>放弃草稿</button>:
+          {dirty?<button className="danger" disabled={busy||(!safe&&!writeError)} onClick={()=>discard().catch(warn)}><Trash2/>放弃草稿</button>:
             !state?.trashed&&<button className="danger" disabled={!canEdit} onClick={()=>{show(null);trash()}}><Trash2/>移至回收站</button>}
           {d.assets.map(a=><Attachment key={a.path} asset={a} client={client} warn={warn}/>)}
         </div>

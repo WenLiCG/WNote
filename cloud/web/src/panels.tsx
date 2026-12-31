@@ -19,12 +19,15 @@ export function Dialog({title,close,children,wide=false}:{title:string;close:()=
   </dialog>
 }
 export function Tags({client,m,close,warn,tag,initial,after}:Base&{tag?:Tag;initial:string;after:(key?:string)=>void}){
-  const all=paths(m.tree.nodes)
+  // This form edits the tree the user saw when the dialog opened.
+  const [tree]=useState(m.tree)
+  const all=paths(tree.nodes)
   const [name,setName]=useState(tag?.name??'')
   const [parent,choose]=useState(tag?tag.parentId??'':all.has(initial)?initial:'')
   async function update(remove=false){
     const key=tag?.id??id()
     if(remove&&!confirm('删除这个标签？子标签会移到上一级，笔记内容保留。'))return
+    if(JSON.stringify(tree.nodes)!==JSON.stringify(m.tree.nodes))throw Error('标签树已变更，请关闭后重新编辑')
     await client.db.tagEdit(remove?{upsert:[],removeIds:[key]}:{upsert:[{id:key,parentId:parent||null,name:name.trim()}],removeIds:[]},m.tree)
     after(remove?undefined:key);close()
   }

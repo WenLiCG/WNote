@@ -10,6 +10,7 @@ import {Devices,Dialog,History,Queue,Tags} from './panels'
 import './style.css'
 
 const pointer='wnote:local-library'
+const logoutSignal='wnote:logout'
 const tab='wnote:editor'
 // A duplicated tab inherits sessionStorage. Only a reload should keep the editor identity.
 const reload=(performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming|undefined)?.type==='reload'
@@ -81,6 +82,8 @@ function Workspace({client}:{client:Client}) {
   const [tag,setTag]=useState<TagNode>()
   const [collapsed,collapse]=useState(false)
   const [busy,working]=useState(false)
+  const [writing,protect]=useState('')
+  const [loggingOut,setLoggingOut]=useState(false)
   const [problem,fail]=useState('')
   const [error,report]=useState('')
   const [online,setOnline]=useState(navigator.onLine)
@@ -89,6 +92,17 @@ function Workspace({client}:{client:Client}) {
   const syncing=useRef(false),again=useRef(false)
   const close=useCallback(()=>{setPanel(null);if(historyLink()||location.hash==='#devices')history.replaceState(null,'',location.pathname)},[])
   const warn=useCallback((e:unknown)=>report(reason(e)),[])
+  useEffect(()=>{
+    const loggedOut=(e:StorageEvent)=>{
+      if(e.key!==logoutSignal||e.newValue!==db.name)return
+      if(writing){
+        client.session=undefined
+        fail('其他窗口已退出。请保留当前编辑，重新登录后再同步')
+      }else location.reload()
+    }
+    window.addEventListener('storage',loggedOut)
+    return ()=>window.removeEventListener('storage',loggedOut)
+  },[db,client,writing])
   const sync=useCallback(async()=>{
     if(syncing.current){again.current=true;return}
     syncing.current=true;working(true)
@@ -156,7 +170,8 @@ function Workspace({client}:{client:Client}) {
   const list=rows.filter(r=>(filter==='draft'?r.draft:filter==='trash'?r.trash:
     !r.trash&&(filter==='all'||r.tags.some(t=>t===filter||names.get(t)?.startsWith(names.get(filter)+'/'))))&&
     (!term||[r.title,r.draft?.text??r.excerpt,...r.tags.map(t=>names.get(t))].some(x=>x?.toLowerCase().includes(term))||match.has(r.noteId)))
-  const active=selected||list[0]?.noteId||''
+  // Keep the editor mounted even if a live query or another tab changes the list.
+  const active=writing||selected||list[0]?.noteId||''
   const row=rows.find(r=>r.noteId===active)
   const current=m.notes.find(n=>n.noteId===active)
   const chosen=multi?checked:[active]
@@ -211,24 +226,41 @@ function Workspace({client}:{client:Client}) {
       if(panel)return
       if(e.key==='Escape'){cancel();return}
       if(!e.metaKey&&!e.ctrlKey)return
-      if(e.key.toLowerCase()==='k'){e.preventDefault();show('list');requestAnimationFrame(()=>input.current?.focus())}
+      if(e.key.toLowerCase()==='k'){e.preventDefault();if(writing)return;show('list');requestAnimationFrame(()=>input.current?.focus())}
       if(e.key.toLowerCase()==='a'&&multi&&e.target!==input.current){e.preventDefault();check(list.map(r=>r.noteId))}
     }
     window.addEventListener('keydown',key)
     return ()=>window.removeEventListener('keydown',key)
   })
   async function logout(){
-    if(m.queue.length||m.drafts.length)throw Error('请先处理未发送的保存版和草稿')
-    await request('/session','DELETE',undefined,client.session?.csrf)
-    localStorage.removeItem(pointer)
-    await db.delete()
-    location.reload()
+    if(loggingOut)return
+    if(writing||m.queue.length||m.drafts.length)throw Error('请先处理未发送的保存版和草稿')
+    const clear=async()=>{
+      await request('/session','DELETE',undefined,client.session?.csrf)
+      client.session=undefined
+      await db.clearCache()
+      localStorage.removeItem(pointer)
+      localStorage.setItem(logoutSignal,db.name)
+      localStorage.removeItem(logoutSignal)
+      location.reload()
+    }
+    setLoggingOut(true)
+    try{
+      if(navigator.locks)await navigator.locks.request(db.name,clear)
+      else await clear()
+    }catch(e){
+      if(!client.session)fail('已退出登录，本机缓存未清除。请重新登录')
+      throw e
+    }finally{setLoggingOut(false)}
+  }
+  function holdEditor(e:MouseEvent){
+    if(writing||loggingOut){e.preventDefault();e.stopPropagation()}
   }
   const title=filter==='all'?'全部笔记':filter==='trash'?'回收站':filter==='draft'?'草稿':names.get(filter)
   const status=!online?'离线':busy?'同步中':problem?'同步暂停':issues.length?'需处理':m.queue.length?'待发送':m.cursor<0?'正在打开':'已同步'
   const nav=[['all','全部笔记',Files,count],['draft','草稿',FilePenLine,rows.filter(r=>r.draft).length],['trash','回收站',Trash2,rows.length-count]] as const
   return <main className={'workspace '+(collapsed?'compact ':'')+'view-'+view}>
-    <aside className="side">
+    <aside className="side" onClickCapture={holdEditor}>
       <header><div className="brand"><img src="/icon-192.png" alt=""/>WNote</div>
         <button className="icon onlyMobile" onClick={()=>show('list')} aria-label="关闭导航"><X/></button></header>
       <button className="primary create" onClick={()=>create().catch(warn)}><Plus/>新建笔记</button>
@@ -253,7 +285,7 @@ function Workspace({client}:{client:Client}) {
         </div>
       </footer>
     </aside>
-    <section className="list">
+    <section className="list" onClickCapture={holdEditor}>
       <header>
         <button className="icon desktop" title="切换侧栏" onClick={()=>collapse(!collapsed)}><PanelLeft/></button>
         <button className="icon onlyMobile" aria-label="打开导航" onClick={()=>show('nav')}><Menu/></button>
@@ -282,8 +314,9 @@ function Workspace({client}:{client:Client}) {
     </section>
     <section className="document">
       {(problem||issues.length>0)&&<div className="notice"><button onClick={()=>setPanel('queue')}><AlertCircle/>{problem||'有 '+issues.length+' 项需要处理'}<ChevronRight/></button></div>}
-      {row?<Editor key={active} {...base} current={current} draft={row.draft} editorId={editorId} open={open}
-        back={()=>show('list')} trash={()=>trash(row.trash)} history={()=>setPanel('history')} readonly={multi}/>
+      {row||writing?<Editor key={active} {...base} current={current} draft={row?.draft} editorId={editorId} open={open}
+        protect={noteId=>{if(noteId)select(noteId);protect(old=>noteId||old===active?noteId:old)}}
+        back={()=>{if(!writing)show('list')}} trash={()=>trash(!!row?.trash)} history={()=>setPanel('history')} readonly={multi}/>
         :<div className="empty">
           <button className="onlyMobile" onClick={()=>show('list')}><ArrowLeft/>返回列表</button>
           <FilePenLine/><h2>{term?'选择一篇笔记':'从一篇笔记开始'}</h2>
@@ -303,7 +336,7 @@ function Workspace({client}:{client:Client}) {
     </Dialog>}
     {panel==='logout'&&<Dialog title="退出登录" close={close}>
       <p>{m.queue.length||m.drafts.length?'本机还有草稿或待同步内容，请先保存并完成同步。':'将清除此笔记库在本机的缓存。'}</p>
-      <div className="actions"><button onClick={close}>取消</button><button className="primary" disabled={busy||!!m.queue.length||!!m.drafts.length} onClick={()=>logout().catch(warn)}><Check/>确认退出</button></div>
+      <div className="actions"><button onClick={close} disabled={loggingOut}>取消</button><button className="primary" disabled={loggingOut||busy||!!writing||!!m.queue.length||!!m.drafts.length} onClick={()=>logout().catch(warn)}><Check/>确认退出</button></div>
     </Dialog>}
     {error&&createPortal(<div className="toast" role="alert">{error}<button className="icon" onClick={()=>report('')}><X/></button></div>,document.querySelector('dialog[open]')??document.body)}
   </main>

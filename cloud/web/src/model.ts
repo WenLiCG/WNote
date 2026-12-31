@@ -110,6 +110,14 @@ export class Store extends Dexie {
       if((Number(await this.meta.get(key))||0)<d.generation && (!old||old.generation<d.generation))await this.drafts.put(d)
     })
   }
+  async clearCache(){
+    // Other tabs can edit while the server is invalidating the session.
+    // Check and clear under one lock so no local save can land between them.
+    await this.transaction('rw',this.tables,async()=>{
+      if(await this.drafts.count()||await this.queue.count())throw Error('本机新增了草稿或待发版本，已保留缓存。请重新登录后处理')
+      for(const table of this.tables)await table.clear()
+    })
+  }
   async save(d:Draft) {
     const data=new Blob([utf8(d.text)]), sha256=await digest(data)
     if(data.size>this.info.maxBodyBytes)throw Error('正文超过当前服务支持的大小，草稿仍可导出')

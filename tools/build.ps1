@@ -65,7 +65,8 @@ try {
     cargo test @flags | Out-Host
     if ($LASTEXITCODE) { throw 'Tests failed' }
     if ($Benchmark) {
-        cargo test @flags --release -- --include-ignored --test-threads 1 --nocapture | Out-Host
+        # The Windows/Worker integration test requires cloud/test/desktop.mjs.
+        cargo test @flags --release -- --include-ignored --skip remote::interop::desktop_worker_roundtrip --test-threads 1 --nocapture | Out-Host
         if ($LASTEXITCODE) { throw 'Release checks failed' }
     }
     # Accept the executable reported by this invocation, including Cargo cache hits.

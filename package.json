@@ -11,7 +11,7 @@
     "dev": "wrangler dev --local",
     "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p cloud/worker.tsconfig.json",
     "test": "node --test cloud/worker/*.test.mjs",
-    "test:web": "npm run build && node cloud/test/browser.mjs && node cloud/web/browser.mjs",
+    "test:web": "npm run build && node cloud/test/browser.mjs && node cloud/web/browser.mjs && node cloud/test/resilience.mjs",
     "deploy": "wrangler deploy"
   },
   "dependencies": {
