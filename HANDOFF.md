@@ -1,6 +1,20 @@
 # Windows 树状笔记软件交接
 
-## 当前进展 · 2026-12-30 · WNote 0.4.2
+## 2026-12-31 · WNote 源码交接与首次上传
+
+用户要求先完成交接，再新建 GitHub 仓库 WNote 并上传代码。目标为 [WenLiCG/WNote](https://github.com/WenLiCG/WNote)，未指定公开范围，按私有库处理。沿用本地 `master` 和全部 11 次既有提交。程序版本仍为 0.4.2，源码基线 `86f4a43`，本次只补齐文档和仓库交付。没有服务器部署目标，未启用在线笔记同步。
+
+- 接手先看 [使用与构建](./README.md)、[验证记录](./验证记录.md) 和 [第三方许可](./THIRD_PARTY.md)。入口是 [src/main.rs](./src/main.rs)，界面和大纲在 `src/app/ui/`，编辑器在 `src/editor.rs`，笔记库在 `src/store.rs`。使用 Windows x64、PowerShell 7.2+、Rust GNU 和 LLVM-MinGW，依赖就绪后运行 `pwsh -File tools/build.ps1 -Offline`。运行验证用 `--library` 指向临时库，保留真实笔记与备份。
+- 上传前核对 Git 对象、历史路径、敏感内容及忽略规则。原工作区仅有本交接修改及已引用的 [EdgeEver 评估](./WNote-EdgeEver-同步接入评估.md)，两者一起纳入版本管理。保留源代码、锁文件、资源、构建工具和随项目提供的第三方源码。排除 `dist/`、`target/`、`notes-data/` 和 SQLite 数据。下文中本地发行包及截图路径仅供原机核对。0.4.2 的 EXE 和 ZIP 已复算 SHA-256，与下方记录一致。
+- 如需恢复原始程序源码，可在独立目录检出 `86f4a43`。应用回退见下方 0.4.2 记录。后续优先完善本地功能，跨显示器 DPI 切换仍待真机验证。
+
+## 当前优先级 · 2026-12-31 · 先完善本地功能
+
+用户决定暂缓在线同步，下一阶段优先完善 WNote 的本地功能。已保留 [EdgeEver 同步接入评估](./WNote-EdgeEver-同步接入评估.md) 和下方的实验记录。EdgeEver 与 Inkstone 均为候选，尚未选定同步后端。本轮仅更新记录，程序仍为 0.4.2。
+
+2026-12-31 用户询问 0.4.2 所在位置。已复核 [直接运行 WNote.exe](./dist/WNote.exe) 和 [便携压缩包](./dist/WNote-0.4.2-win-x64.zip) 的 SHA-256，均与下方发布记录一致，未启动或重编程序。
+
+## 版本进展 · 2026-12-30 · WNote 0.4.2
 
 用户要求把文档大纲按钮移至截图中正文工具栏右上方，列表移至文章右侧。先核对项目交接、本地 master 2c517dd 与旧版运行状态，当时 0.4.1 正在运行，未关闭用户进程或打开真实笔记库。
 
@@ -8,6 +22,24 @@
 2. 更新 Cargo.toml、Cargo.lock、README.md、src/app/tests.rs 和 tests/disk.rs。使用既有离线 Rust 工具链。第一轮 81 项通过，补充左栏搜索、外部文件、标题跳转、重载和会话验证后 fmt、严格 Clippy、tools/build.ps1 -Offline 与 82 项测试通过，1 项专用基准未跑。核对浅色、深色、搜索和窄窗 1.5 倍 CPUI 离屏截图。
 3. 沙箱文件系统初始化异常后经授权使用本机环境。打包时旧进程已经退出，脚本按默认流程更新了 dist/WNote.exe。首次 Win32 测试发现窗口实际为 144 DPI，测试进程坐标受系统缩放影响，在点击前中止。调整测试线程 DPI 感知后，在隔离库实际启动新版，验证右上角开关、第二和第三行标题跳转、拖动宽度 220 到 248 逻辑像素、隐藏后结束测试进程再启动时恢复、右栏关闭和原 Markdown 字节不变。测试进程与临时库均已清理。未测跨显示器拖动。详见 [验证记录](./验证记录.md)，预览 dist/WNote-0.4.2-outline-{light,dark,search,narrow}.png，日志 %LOCALAPPDATA%\Codex\TreeNotes-P0\qa042。
 4. 文档更新后用同一 EXE 重打包。dist/WNote.exe 为 12,694,528 字节，SHA-256 为 CF690DEE5B0F7CCE95D9FA6A74CCD822CE590EBF52FCEB39803FBD3FFFBF6AEE。dist/WNote-0.4.2-win-x64.zip 为 6,680,474 字节，SHA-256 为 BF7448B3654A8ADBEB15041AD6D2D63D1363BD9E1FCF71C34217981C04967A8B。验证 40 个唯一路径的 CRC、逐文件内容及原文档。旧版压缩包和所含程序的 SHA-256 已与 0.4.1 记录核对，回退时先 Ctrl+Q 退出新版，再解压 dist/WNote-0.4.1-win-x64.zip 使用原库。仅本地 master，项目无 Git 远端或部署服务器。
+
+### 2026-12-31 · Markdown 来源与 Antheia 复用范围
+
+用户询问当前 Markdown 来源及采用的 Antheia 内容。核对 master 86f4a43、0.4.2 EXE 哈希、dist/licenses/packages.tsv、Cargo.toml、THIRD_PARTY.md 和实际调用。直接使用 Antheia-MD 0.3.1 的 view、engine、theme、io，间接使用 text、md、typeset、media。md 以 pulldown-cmark 解析，部分语义与排版移植自早期 Winc。大纲提取及跳转由 Antheia 提供，工具栏、面板、偏好和笔记管理由 WNote 实现。仅补记答疑，无程序改动、构建或发布。
+
+### 2026-12-31 · 当时为何未直接采用 Winc Markdown
+
+用户追问历史选型。复核第一阶段方案 §2、§3、§7、原版实测及本机 Winc 74505b3f 源码。winc-preview 可独立解析，完整即时编辑涉及 winc-app 和 winc-editor。Antheia 的 DocEditor 可独立接入 WNote，保留单一文本与排版模型。许可差异是次要因素，原测试入口不同，不能据此给两者的输入性能排名。仅补记答疑，本次未变更技术路线或程序。
+
+### 2026-12-31 · GitHub Actions 上游同步可行性
+
+用户询问以后能否自动跟进 Winc 和 Antheia。复核 86f4a43 的 tools/update-winc.ps1、winc/checks.json、构建与许可脚本、Antheia 8 个本地修改标记文件及 GitHub Actions 文档。建议按上游分别锁定提交和提 PR，Winc 仅导入 42 项主题参数，忽略纯版本变动，Antheia 按清单取组件并重放补丁，Windows 上验证后提供测试包。当前无 Git 远端或工作流，本次只讨论方案，未新建仓库、启用任务、修改程序或发布。
+
+### 2026-12-31 · EdgeEver Windows 同步原理、增量代码和 EXE 评估
+
+用户要求研究 Windows 与网页端同步及接入 WNote 的成本和优化。复核 master 86f4a43、0.4.2 成品和既有 Inkstone 调研。通过 GitHub 核对 EdgeEver v2.84.0（75690e68），读取桌面 Electron/Rust、网页同步队列、服务端接口和数据库迁移。详见 [同步接入评估](./WNote-EdgeEver-同步接入评估.md)。原版工作区增量接口拒绝仅授权特定笔记本的令牌，普通正文使用版本、服务端哈希和编辑会话，标签及原位更新的资源需要单独核对。
+
+内存 SQLite 使用上游 0013 触发器和游标查询，简化表模拟 500 篇 10 KiB ASCII 内容，8 页收到 500 个不同 ID。临时副本同配置离线编译 A/B，12,696,064 → 12,815,872 字节，WinHTTP、JSON 和 SQLite 样本净增 117 KiB，已核对导入，未运行或联网，临时材料清理完成。完整普通双向同步含附件估计增加 3,900–6,500 行生产代码、0.55–1.30 MiB。仅调研及文档，未接入服务、未修改正式源码或 EXE、未访问真实库和账号、未发布。下一步若确认立项，先做隔离实例的 Markdown、附件、并发及断线重试往返。
 
 ## WNote 0.4.1 · 2026-12-30
 
