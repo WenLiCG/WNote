@@ -7,6 +7,7 @@
 - 接手先看 [使用与构建](./README.md)、[验证记录](./验证记录.md) 和 [第三方许可](./THIRD_PARTY.md)。入口是 [src/main.rs](./src/main.rs)，界面和大纲在 `src/app/ui/`，编辑器在 `src/editor.rs`，笔记库在 `src/store.rs`。使用 Windows x64、PowerShell 7.2+、Rust GNU 和 LLVM-MinGW，依赖就绪后运行 `pwsh -File tools/build.ps1 -Offline`。运行验证用 `--library` 指向临时库，保留真实笔记与备份。
 - 上传前核对 Git 对象、历史路径、敏感内容及忽略规则。原工作区仅有本交接修改及已引用的 [EdgeEver 评估](./WNote-EdgeEver-同步接入评估.md)，两者一起纳入版本管理。保留源代码、锁文件、资源、构建工具和随项目提供的第三方源码。排除 `dist/`、`target/`、`notes-data/` 和 SQLite 数据。下文中本地发行包及截图路径仅供原机核对。0.4.2 的 EXE 和 ZIP 已复算 SHA-256，与下方记录一致。
 - 如需恢复原始程序源码，可在独立目录检出 `86f4a43`。应用回退见下方 0.4.2 记录。后续优先完善本地功能，跨显示器 DPI 切换仍待真机验证。
+- 交付结果：先完成并提交交接 `e0b4f53`，再创建私有仓库，确认空库后推送。已将 `origin` 关联到上述 GitHub 仓库，默认分支与本地跟踪分支均为 `master`。从 GitHub 独立克隆时有 12 次提交、657 个文件，`git fsck --full` 通过，提交和目录树与本地一致。使用 Rust 1.101.0 在该副本执行 `cargo test --locked --offline`，82 项通过、0 项失败，按原设置跳过 1 项性能基准。复查副本干净后清理完毕。最后仅补记本条结果，未重新打包或发布二进制文件。
 
 ## 当前优先级 · 2026-12-31 · 先完善本地功能
 
