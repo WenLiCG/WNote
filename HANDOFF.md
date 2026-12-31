@@ -10,6 +10,8 @@
 4. 原生窗口脚本开始时遇到窗口句柄和时序问题。CPUI 跟踪显示合成点击在绘制前收到 CursorLeft。限定为本轮测试进程的 WNote 主窗口，等侧栏确实出现 6 篇笔记，在按下和松开时分别要求绘制。最终发行程序在 150% DPI 下通过[单击](./dist/WNote-0.4.3-qa/native-single.png)、[Ctrl 点选](./dist/WNote-0.4.3-qa/native-ctrl.png)、[Shift 连选](./dist/WNote-0.4.3-qa/native-shift.png)与[普通单击复位](./dist/WNote-0.4.3-qa/native-reset.png)。五篇样本正文未变。已删除本轮临时脚本、退出测试进程、核对隔离库无残留。截图仅保留在本机。未测真实系统输入法、跨屏和断电。混用行尾的库内文档编辑后按检测到的行尾风格统一保存。
 5. 版本来自 Cargo.toml 和 Cargo.lock。已核实旧版 ZIP 可回读，内含 EXE 与原文件一致。打包时旧版不再占用发行目录，本轮交付 [dist/WNote.exe](./dist/WNote.exe) 和 [0.4.3 ZIP](./dist/WNote-0.4.3-win-x64.zip)。补入验证记录后复核 40 个压缩条目与本地成品逐字节相同。EXE 12,815,360 字节，较旧版增加 118 KiB，ZIP 6,727,211 字节，SHA-256 为 `58A5CF4DA7EBAE42D8C1EDDA39182F3D441DDA5D5251FCF61E84B7A6634543FA`。发行物仍由 Git 忽略。程序回退可按 Ctrl+Q 退出后从 [0.4.2 ZIP](./dist/WNote-0.4.2-win-x64.zip) 解压到单独目录，使用升级前的完整库副本核对数据，保留原库和新改动。
 
+6. 源码、测试及文档已提交为 [b7d6e43](https://github.com/WenLiCG/WNote/commit/b7d6e4355ed2be456d45c964ed6d5051261b19b6)，推送后独立回读 GitHub 的 `refs/heads/master`，与本地完整提交号一致，工作树干净。仅补记交付结果的后续提交不改程序和发行包。未发布公开版本，未部署服务器。
+
 ## 2026-12-31 · WNote 0.4.2 全项目评审与多选验证
 
 用户要求全库评审，区分必须修复、值得改善与应保留的设计，重点是轻量增强笔记操作及键盘多选。基于本地 master `9a8590c`，查阅交接、使用说明、验证记录、应用源码和第三方集成。评审与测试资料见本机 [完整报告](./dist/WNote-0.4.2-review/REVIEW.md)、[测试补丁](./dist/WNote-0.4.2-review/regression-tests.patch) 和 [回归输出](./dist/WNote-0.4.2-review/regression-output.txt)，均在忽略的 dist 下。
