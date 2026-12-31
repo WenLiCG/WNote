@@ -1,6 +1,8 @@
 # WNote
 
-Windows x64 本地 Markdown 笔记与可选的私有网页版。当前版本为 0.5.0 试用版。默认离线，未配置同步无需账号。首次启动默认空库时提供一篇可编辑的使用说明。
+Windows x64 本地 Markdown 笔记与可选的私有网页版。当前版本为 0.5.1 试用版。默认离线，未配置同步无需账号。首次启动默认空库时提供一篇可编辑的使用说明。
+
+从 0.5.0 更新时，先在每台设备保留整库副本，网页确认没有未保存内容后关闭所有本站标签页再打开。0.5.1 不更改库格式。若旧版曾在 Markdown 文件缺失时移入回收站或还原，请核对各端状态。已经漏发且没有待发记录的操作无法自动追溯。
 
 ## 一键部署私有网页版与同步服务
 
@@ -152,6 +154,12 @@ pwsh -File tools/update-winc.ps1 -Path D:\Sources\winc -Build
 
 # 跳过上游检查，只用本仓库的固定版本
 pwsh -File tools/build.ps1 -Offline
+
+# 连同 500 篇和长文性能采样一起运行。同步联测另见 cloud/README.md
+pwsh -File tools/build.ps1 -Offline -Benchmark
+
+# 可选，Windows Python 3.11+。真实程序会短暂显示，只使用临时笔记库
+python -B -X utf8 tools/native-smoke.py dist/WNote.exe
 ~~~
 
 - 仓库的 src/winc/ 独立提供配色、控件和标签栏，只收取标题、状态等数据，并向外发送操作。src/editor.rs 连接 Antheia 的文档、输入法与 Markdown 渲染。src/app/ui/ 组合侧栏、正文与菜单。笔记和多层标签的持久化仍由 src/store.rs 负责。

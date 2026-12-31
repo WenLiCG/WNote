@@ -1,6 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
 import { Failure, check, fail, fields, isHash, isId, notFound, validName } from "./protocol";
-import { Store, numberParam, id, randomSecret, type Actor, type Operation, type Registration } from "./store";
+import { Store, ManifestMismatch, numberParam, id, randomSecret, type Actor, type Operation, type Registration } from "./store";
 
 export interface Env {
   LIBRARY: DurableObjectNamespace<Library>;
@@ -24,7 +24,7 @@ export interface Call {
   abandonLease?: string;
   bytes?: number;
 }
-export type Reply = {status:number; data?:unknown};
+export type Reply = {status:number; data?:unknown; recheck?:{key:string;sha256:string;bytes:number}};
 const ok = (data:unknown):Reply => ({status:200,data});
 const empty: Reply = {status:204};
 const minute = 60_000;
@@ -155,16 +155,20 @@ export class Library extends DurableObject<Env> {
     }
     if (verb==="POST" && route==="commit") {
       check(c.batch && c.batch.length);
+      let recheck: Reply["recheck"];
       const results = c.batch.map(item => {
         try {
           const receipt = this.ctx.storage.transactionSync(()=> store.commit(this.authenticate(c),item,writable));
           return {ok:true,receipt};
         } catch (error) {
           if (!(error instanceof Failure) || error.status===401) throw error;
+          if (error instanceof ManifestMismatch && c.batch?.length===1 && !item.recheckedPaths) {
+            recheck={key:meta.dataset+"/"+error.body.sha256,...error.body};
+          }
           return {ok:false,opId:item.opId,problem:error.problem};
         }
       });
-      return ok({results});
+      return {status:200,data:{results},recheck};
     }
     store.checkEpoch(q.epoch);
     if (verb==="GET") {

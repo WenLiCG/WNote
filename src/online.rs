@@ -201,13 +201,8 @@ impl Sync<'_> {
                 op["state"] = parse(&intent.state)?;
             } else {
                 files::validate_id(id)?;
-                let note: Saved = parse(&intent.state)?;
-                if tree_blocked && !note.tag_ids.is_empty() {
-                    let tree = remote_tree(self.db)?;
-                    if note.tag_ids.iter().any(|id| !tree.contains_key(id)) {
-                        return Err("等待标签同步".into());
-                    }
-                }
+                let mut note: Saved = parse(&intent.state)?;
+                project_tags(self.db, &mut note, tree_blocked)?;
                 op["kind"] = json!("note");
                 op["noteId"] = json!(id);
                 op["state"] = self.upload(note)?;
@@ -237,6 +232,10 @@ impl Sync<'_> {
             if reason == "missing_object" && id != TREE {
                 self.upload(parse(&intent.state)?)?;
                 return Err("对象已补传，等待下次同步确认".into());
+            }
+            if reason == "stale_tag" && id != TREE {
+                retry_stale_tag(self.db, intent.generation, &intent.op, &wire)?;
+                return Err("云端标签已变化，等待核对标签树后重试".into());
             }
             if reason == "stale_rev" {
                 self.db

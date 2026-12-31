@@ -207,8 +207,10 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
         return Err(tag_conflict());
     }
     remember(tx, TREE, &encode(&published(tx)?)?)?;
+    // Missing files can carry unrelated local edits in cloud_dirty. They
+    // must not be signed off merely because a remote tree was applied.
     let projected = tx
-        .prepare("SELECT id FROM cloud_dirty WHERE id<>'tags'")
+        .prepare("SELECT id FROM cloud_dirty WHERE reproject=1")
         .sql()?
         .query_map([], |r| r.get::<_, String>(0))
         .sql()?
@@ -228,7 +230,8 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
     .sql()?;
     tx.execute("DELETE FROM cloud_inbox WHERE id='tags'", [])
         .sql()?;
-    tx.execute("DELETE FROM cloud_dirty WHERE id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1)", []).sql()?;
+    tx.execute("DELETE FROM cloud_dirty WHERE id='tags' OR reproject=1", [])
+        .sql()?;
     Ok(!changed.is_empty())
 }
 
@@ -265,7 +268,7 @@ fn apply_note(
 ) -> Result<Option<markdown::OldFile>> {
     crate::files::validate_id(id)?;
     if tx
-        .prepare_cached("SELECT 1 FROM cloud_queue WHERE entity=?1")
+        .prepare_cached("SELECT 1 FROM cloud_queue WHERE entity=?1 UNION ALL SELECT 1 FROM cloud_dirty WHERE id=?1")
         .sql()?
         .exists([id])
         .sql()?

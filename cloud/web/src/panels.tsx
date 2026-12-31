@@ -1,7 +1,7 @@
 import {useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'react'
 import {Check, Copy, Download, Monitor, RefreshCw, RotateCcw, Trash2, X} from 'lucide-react'
 import {diffLines} from 'diff'
-import {download,id,paths,stamp,type Entry,type Mirror,type Pending,type Restore,type Tag,type Version} from './model'
+import {copyTitle,download,id,paths,stamp,type Entry,type Mirror,type Pending,type Restore,type Tag,type Version} from './model'
 import {reason,request,type Client} from './sync'
 
 type Base={client:Client;m:Mirror;close:()=>void;warn:(e:unknown)=>void}
@@ -168,7 +168,7 @@ export function History({client,m,noteId,open,close,warn}:Base&{noteId:string;op
         if(!copy&&(!now||now.rev!==head.rev||fresh.drafts.some(d=>d.noteId===key)||fresh.queue.some(o=>o.entity===key)))throw Error('本地已有变动，请重新核对')
         if((copy||meta)&&fresh.tree.rev!==treeRev)throw Error('标签树已变化，请刷新历史')
         const other=copy||meta?from.state:now!.state
-        const state={...from.state,title:copy?other.title.slice(0,1010)+' · 副本':other.title,tagIds:other.tagIds.filter(t=>names.has(t)),trashed:copy?false:now!.state.trashed}
+        const state={...from.state,title:copy?copyTitle(other.title):other.title,tagIds:other.tagIds.filter(t=>names.has(t)),trashed:copy?false:now!.state.trashed}
         if(!copy&&stamp(state)===stamp(now!.state))throw Error('恢复后内容相同，无需新增版本')
         await db.enqueue(fresh,key,state,from.excerpt,src)
       })
@@ -240,7 +240,7 @@ export function Queue({client,m,problem,sync,busy,open,close,warn}:Base&{problem
         if(p.kind!=='note')continue
         const updated=await db.state()
         const tags=paths(updated.tree.nodes)
-        await db.enqueue(updated,key,{...p.state,title:p.state.title.slice(0,1000)+' · 冲突副本',trashed:false,tagIds:p.state.tagIds.filter(t=>tags.has(t))},p.excerpt)
+        await db.enqueue(updated,key,{...p.state,title:copyTitle(p.state.title,true),trashed:false,tagIds:p.state.tagIds.filter(t=>tags.has(t))},p.excerpt)
       }
     })
     if(copy)open(key)

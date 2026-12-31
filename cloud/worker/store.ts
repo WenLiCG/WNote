@@ -1,5 +1,5 @@
 import {
-  type NoteRead, type Tree, type Problem, type NoteWrite,
+  type NoteRead, type Tree, type Problem, type NoteWrite, type FileRef,
   Failure, check, encoder, fail, fields, file, integer, isId, maxAsset, maxBody, notFound,
   pathFor, size, updateTree, validateRestore, validateWrite,
 } from "./protocol";
@@ -16,7 +16,12 @@ export function id() {
 }
 
 export interface Actor { id: string; label: string; owner: boolean; expires: number }
-export interface Operation { opId: string; hash: string; data: unknown; error?: Problem }
+export interface Operation { opId: string; hash: string; data: unknown; error?: Problem; recheckedPaths?: string[] }
+export class ManifestMismatch extends Failure {
+  constructor(readonly body:FileRef) {
+    super(422,{code:"invalid_manifest",message:"附件清单与正文链接不一致"});
+  }
+}
 export interface Registration {
   lease: string; bytes: number; paths?: string[]; excerpt?: string;
 }
@@ -178,7 +183,7 @@ export class Store {
     this.sql.exec("INSERT OR REPLACE INTO staging VALUES (?,?,?)",hash,actor.id,now+24*3600_000);
     return {sha256:hash,bytes:reg.bytes};
   }
-  verifyObjects(op: NoteWrite, actor: Actor) {
+  verifyObjects(op: NoteWrite, actor: Actor, current?: NoteRead, recheckedPaths?: string[]) {
     const {body,assets} = op.state;
     const missing = new Set<string>();
     const primary = this.object(body.sha256,actor);
@@ -187,7 +192,13 @@ export class Store {
       if (this.object(asset.sha256,actor)?.bytes !== asset.bytes) missing.add(asset.sha256);
     }
     if (missing.size) fail(409,"missing_object","请补传正文或附件",{missing:[...missing]});
-    check(primary!.paths === JSON.stringify(assets.map(a=>a.path)), "invalid_manifest","附件清单与正文链接不一致");
+    const paths = JSON.stringify(assets.map(a=>a.path));
+    // A verified restore keeps its historical manifest. A metadata-only
+    // update may also reuse exactly the paths of the current immutable body.
+    if (primary!.paths !== paths && !op.restoreFrom && JSON.stringify(recheckedPaths) !== paths &&
+        !(current?.state.body.sha256 === body.sha256 && JSON.stringify(current.state.assets.map(a=>a.path)) === paths)) {
+      throw new ManifestMismatch(body);
+    }
     return primary!.excerpt ?? "";
   }
   receipt(opId:string, actor:Actor, hash?: string) {
@@ -241,7 +252,7 @@ export class Store {
         const source = this.version(src.noteId,src.rev) ?? notFound();
         validateRestore(op,current,source,tree);
       }
-      const excerpt = this.verifyObjects(op,actor);
+      const excerpt = this.verifyObjects(op,actor,current,item.recheckedPaths);
       const edited = !current || current.state.body.sha256 !== state.body.sha256 || current.state.title !== state.title;
       const action = src ? (src.mode === "copy" ? "copy" : "restore") : !current ? "create" :
         state.trashed !== current.state.trashed ? (state.trashed ? "trash" : "untrash") : edited ? "save" : "metadata";

@@ -1,0 +1,3 @@
+# Keep the PWA shell and its content-derived cache key identical on Windows and CI.
+* text=auto eol=lf
+*.png binary

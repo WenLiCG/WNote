@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict'
-import {createHash} from 'node:crypto'
+import {createHash,randomBytes} from 'node:crypto'
+import {createRequire} from 'node:module'
 import test from 'node:test'
 import {service} from '../test/service.mjs'
 
 const id = n=>String(n).padStart(26,'0')
 const file = data=>({sha256:createHash('sha256').update(data).digest('hex'),bytes:Buffer.byteLength(data)})
 
-async function browser({origin,key}) {
-  const login = await fetch(origin+'/v2/session',{
+async function browser({origin,key,send=fetch}) {
+  const login = await send(origin+'/v2/session',{
     method:'POST', headers:{Origin:origin,'Content-Type':'application/json'}, body:JSON.stringify({key})
   })
   assert.equal(login.status,200)
@@ -16,7 +17,7 @@ async function browser({origin,key}) {
   const base=origin+'/v2/libraries/'+libraryId+'/'
   async function api(path,method='GET',data,status=200){
     const binary=Buffer.isBuffer(data)
-    const response=await fetch(base+path,{
+    const response=await send(base+path,{
       method,headers:{Origin:origin,Cookie:cookie,'X-WNote-CSRF':csrf,
         'Content-Type':binary?'application/octet-stream':'application/json'},
       body:binary?data:JSON.stringify(data)
@@ -113,4 +114,105 @@ test('History excerpts keep a full Unicode character at the preview boundary',as
   const {version}=await api('notes/'+noteId+'/versions/1'+q)
   assert.deepEqual(await api('objects/'+body.sha256+q),Buffer.from(data))
   assert.equal(version.excerpt,'a📝')
+})
+
+test('Markdown managed attachments agree with desktop metadata and entity rules',async t=>{
+  const local=await service()
+  t.after(local.close)
+  const {epoch,upload,commit}=await browser(local)
+  const asset=await upload('attachment','asset')
+  const path='assets/'+asset.sha256+'.png'
+  const image='![图]('+path+')'
+  // src/files/assets.rs: destinations() uses pulldown-cmark with YAML and
+  // plus metadata enabled. A blank first line is a divider, not metadata.
+  const examples=[
+    ['---\n\n'+image+'\n\n---\n',true],
+    ['+++\n \t\n'+image+'\n\n+++\n',true],
+    ['---\ntitle: '+image+'\n...\n正文',false],
+    ['\n---\ntitle: '+image+'\n---\n正文',false],
+    ['\uFEFF---\ntitle: '+image+'\n---\n正文',true],
+    ['---\rtitle: '+image+'\r---\r正文',true],
+    ['---\ntitle: '+image+'\n---\t\n正文',true],
+    ['# 标题\n\n---\n'+image+'\n---\n',false],
+    ['+++\n'+image+'\n...\n',true],
+    ['+++\n'+image+'\n+++\n',false],
+    ['> ---\n> '+image+'\n> ---\n',true],
+    ['~~~\n---\n'+image+'\n---\n~~~\n',false],
+    [image.replace('assets','&#97;ssets'),true],
+    [image.replace('/','&#x2F;'),true],
+    [image.replace('/','\\&#47;'),false],
+    [image.replace('/','&sol;').replace('.png','&period;png'),true],
+    ['![图][pic]\n\n[pic]: '+path.replace('/','&#47;'),true]
+  ]
+  for(const [i,[text,managed]] of examples.entries()){
+    const body=await upload(text)
+    const result=await commit({
+      epoch,kind:'note',writeSchema:2,noteId:id(100+i),opId:id(i),baseRev:0,
+      state:{title:'Markdown '+i,body,assets:managed?[{...asset,path}]:[],tagIds:[],trashed:false}
+    })
+    assert.equal(result.ok,true,'desktop fixture '+i+': '+result.problem?.code)
+  }
+})
+
+test('A legacy body can be resubmitted without an upload and restored after re-registration',async t=>{
+  const dep=createRequire(createRequire(import.meta.url).resolve('wrangler'))
+  const {build}=dep('esbuild')
+  const {Miniflare,convertV4MiniflareOptions}=dep('miniflare')
+  const key=randomBytes(32).toString('hex')
+  async function options(legacy){
+    // Simulate a previous release recording an empty manifest between dividers.
+    // The real Worker handles subsequent requests against the same DO and R2.
+    const entry=legacy?`
+      import worker, {Library as Base} from './cloud/worker/index.ts'
+      export default worker
+      export class Library extends Base {
+        execute(call) {
+          if(call.registration?.paths)call.registration.paths=[]
+          const reply=JSON.parse(super.execute(call))
+          delete reply.recheck
+          return JSON.stringify(reply)
+        }
+      }`:"export {default,Library} from './cloud/worker/index.ts'"
+    const bundle=await build({
+      stdin:{contents:entry,resolveDir:process.cwd()},format:'esm',bundle:true,external:['cloudflare:*'],write:false
+    })
+    return convertV4MiniflareOptions({cf:false,host:'127.0.0.1',port:0,workers:[{
+      modules:true,script:bundle.outputFiles[0].text,compatibilityDate:'2026-12-31',
+      bindings:{OWNER_KEY:key},r2Buckets:['BUCKET'],durableObjects:{LIBRARY:{className:'Library',useSQLite:true}}
+    }]})
+  }
+  const mf=new Miniflare(await options(true))
+  t.after(()=>mf.dispose())
+  const {api,q,epoch,upload,commit}=await browser({origin:'https://wnote.test',key,send:(...args)=>mf.dispatchFetch(...args)})
+  const asset=await upload('original bytes','asset')
+  const path='assets/'+asset.sha256+'.png'
+  const text='---\n\n![图]('+path+')\n\n---\n'
+  const body=await upload(text)
+  const noteId=id(1)
+  const save=(n,baseRev,assets)=>({
+    epoch,kind:'note',writeSchema:2,noteId,opId:id(n),baseRev,
+    state:{title:'分隔线',body,assets,tagIds:[],trashed:false}
+  })
+  const frozen=save(3,1,[{...asset,path}])
+  assert.equal((await commit(save(2,0,[]))).ok,true)
+  assert.equal((await commit(frozen)).problem.code,'invalid_manifest')
+  await mf.setOptions(await options(false))
+  const wrong=save(4,1,[{...asset,path:path+'.gif'}])
+  assert.equal((await commit(wrong)).problem.code,'invalid_path')
+  wrong.state.assets[0].path=path.replace('.png','.gif')
+  assert.equal((await commit(wrong)).problem.code,'invalid_manifest')
+  const result=await commit(frozen)
+  assert.equal(result.receipt.rev,2)
+  assert.deepEqual(await commit(frozen),result)
+  const rename=save(6,2,frozen.state.assets)
+  rename.state.title='只修改标题'
+  const batch=await api('commit','POST',{ops:[JSON.stringify({...frozen,noteId:id(9),opId:id(10),baseRev:0}),JSON.stringify(rename)]})
+  assert.equal(batch.results[0].problem.code,'invalid_manifest')
+  assert.equal(batch.results[1].receipt.rev,3)
+  await upload(text)
+  const restore={...save(5,3,[]),restoreFrom:{noteId,rev:1,mode:'content'}}
+  restore.state.title=rename.state.title
+  assert.equal((await commit(restore)).receipt.rev,4)
+  const history=await api('history/'+noteId+q)
+  assert.deepEqual(history.events.map(x=>x.state.assets.length),[0,1,1,0])
 })

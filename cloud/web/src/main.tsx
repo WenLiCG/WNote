@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client'
 import {createPortal} from 'react-dom'
 import {liveQuery} from 'dexie'
 import {AlertCircle, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronRight, CircleCheck, CloudOff, CloudUpload, FilePenLine, Files, FolderOpen, Hash, ListChecks, Loader, LogOut, Menu, MonitorSmartphone, MoreHorizontal, PanelLeft, Plus, RefreshCw, Search, Square, SquareCheck, Tag, Trash2, X} from 'lucide-react'
-import {blank,id,paths,stamp,type Draft,type Info,type Mirror,type Note,type Tag as TagNode} from './model'
+import {blank,excerptOf,id,paths,stamp,type Draft,type Info,type Mirror,type Note,type Tag as TagNode} from './model'
 import {ApiError,Client,connect,reason,request} from './sync'
 import {Editor} from './editor'
 import {Devices,Dialog,History,Queue,Tags} from './panels'
@@ -147,7 +147,7 @@ function Workspace({client}:{client:Client}) {
     for(const d of m.drafts){
       const item=map.get(d.noteId)
       if(d.editorId!==editorId&&(item?.draft?.editorId===editorId||(item?.draft?.updated??0)>d.updated))continue
-      map.set(d.noteId,{noteId:d.noteId,time:d.updated,title:d.title,excerpt:d.text.slice(0,200),tags:d.tagIds,trash:item?.trash??false,draft:d})
+      map.set(d.noteId,{noteId:d.noteId,time:d.updated,title:d.title,excerpt:excerptOf(d.text),tags:d.tagIds,trash:item?.trash??false,draft:d})
     }
     return [...map.values()].sort((a,b)=>b.time-a.time)
   },[m])

@@ -11,6 +11,11 @@ export type Version = { version:Entry; atRevision:{id:string;path:string}[]; res
 type PendingBase = { key?:number; opId:string; entity:string; time:number; baseRev:number; parent?:string; wire?:string; issue?:Issue }
 export type Pending = PendingBase & ({kind:'note';state:Note;restoreFrom?:Restore;excerpt:string;base?:Note}|{kind:'tags';state:Change})
 export type Draft = { editorId:string; noteId:string; title:string; text:string; tagIds:string[]; assets:Asset[]; base:string; generation:number; updated:number }
+export function sameDraft(a:Draft|undefined,b:Draft){
+  return a===b || !!a && a.noteId===b.noteId && a.editorId===b.editorId && a.generation===b.generation &&
+    a.base===b.base && a.title===b.title && a.text===b.text &&
+    JSON.stringify(a.tagIds)===JSON.stringify(b.tagIds) && JSON.stringify(a.assets)===JSON.stringify(b.assets)
+}
 type Receipt = {opId:string; rev:number; requestHash:string; entityId:string; seq:number; epoch:string}
 export type Mirror = {tree:Tree; notes:Entry[]; queue:Pending[]; drafts:Draft[]; cursor:number}
 export const blank = (): Mirror => ({tree:{rev:0,nodes:[]},notes:[],queue:[],drafts:[],cursor:-1})
@@ -26,6 +31,15 @@ export const id = () => {
   return value
 }
 export const utf8 = (s:string) => new TextEncoder().encode(s)
+// The protocol counts Unicode code points. Bound the scan for long bodies.
+function firstCharacters(text:string,count:number){
+  return [...text.slice(0,count*2)].slice(0,count).join('')
+}
+export const excerptOf=(text:string)=>firstCharacters(text,200)
+export function copyTitle(title:string,conflict=false){
+  const suffix=conflict?' · 冲突副本':' · 副本'
+  return firstCharacters(title,1024-suffix.length)+suffix
+}
 export const digest = async (data:Blob|string) => {
   const raw=typeof data==='string'?utf8(data):await data.arrayBuffer()
   return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',raw)),b=>b.toString(16).padStart(2,'0')).join('')
@@ -122,7 +136,7 @@ export class Store extends Dexie {
       for(const table of this.tables)await table.clear()
     })
   }
-  async save(d:Draft) {
+  async save(d:Draft,editorId:string) {
     const data=new Blob([utf8(d.text)]), sha256=await digest(data)
     if(data.size>this.info.maxBodyBytes)throw Error('正文超过当前服务支持的大小，草稿仍可导出')
     const assets:Asset[]=[]
@@ -137,14 +151,16 @@ export class Store extends Dexie {
     }
     const state:Note={title:d.title,body:{sha256,bytes:data.size},tagIds:d.tagIds,assets,trashed:false}
     await this.write(async m=>{
+      // Hashing can outlive the draft in another tab. Recheck inside the enqueue transaction.
+      const old=await this.drafts.get([d.editorId,d.noteId])
+      if(d.editorId!==editorId&&!sameDraft(old,d))throw Error('其他窗口已修改或放弃这份草稿，请先查看最新内容')
       const note=m.notes.find(n=>n.noteId===d.noteId)
       if(stamp(note?.state)!==d.base)throw Error('保存版已有变化，草稿仍保留。请先另存副本或查看差异')
       if(d.tagIds.some(t=>!m.tree.nodes.some(n=>n.id===t)))throw Error('所选标签已移除，请重新选择')
       if(stamp(state)!==d.base){
         await this.blobs.put(data,sha256)
-        await this.enqueue(m,d.noteId,state,d.text.slice(0,200))
+        await this.enqueue(m,d.noteId,state,excerptOf(d.text))
       }
-      const old=await this.drafts.get([d.editorId,d.noteId])
       if(old&&old.generation<=d.generation)await this.drafts.delete([d.editorId,d.noteId])
       else if(old&&old.base===d.base)await this.drafts.put({...old,base:stamp(state)})
       await this.meta.put(d.generation,'saved:'+d.editorId+':'+d.noteId)

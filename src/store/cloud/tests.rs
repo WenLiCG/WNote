@@ -202,14 +202,13 @@ fn nonempty_libraries_rebase_distinct_ids_and_keep_same_named_branches() -> Resu
     Ok(())
 }
 
-#[test]
-fn on_disk_reopen_remote_restore_and_external_edit() -> Result<()> {
-    struct Temp(PathBuf);
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+struct Temp(PathBuf);
+impl Drop for Temp {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
+}
+fn on_disk() -> Result<(Temp, Store)> {
     let dir = Temp(std::env::temp_dir().join(format!("wnote-sync-{}", new_id())));
     fs::create_dir(&dir.0).unwrap();
     let db = dir.0.join("library.sqlite");
@@ -219,6 +218,13 @@ fn on_disk_reopen_remote_restore_and_external_edit() -> Result<()> {
         .library
         .execute("UPDATE cloud_binding SET epoch='test'", [])
         .sql()?;
+    Ok((dir, store))
+}
+
+#[test]
+fn on_disk_reopen_remote_restore_and_external_edit() -> Result<()> {
+    let (dir, store) = on_disk()?;
+    let db = dir.0.join("library.sqlite");
     let id = new_id();
     inbox(&store, &id, 1, "A", false)?;
     store.apply_sync(round())?;
@@ -238,6 +244,142 @@ fn on_disk_reopen_remote_restore_and_external_edit() -> Result<()> {
         parse::<Saved>(&queue(&store)?[0].1)?.body,
         "changed on disk"
     );
+    Ok(())
+}
+
+#[test]
+fn incoming_tree_does_not_discard_unsent_trash_while_a_file_is_missing() -> Result<()> {
+    let (_dir, store) = on_disk()?;
+    let id = new_id();
+    inbox(&store, &id, 1, "正文", false)?;
+    store.apply_sync(round())?;
+    fs::remove_file(store.document_path(&id)?).unwrap();
+    store.index_files(false)?;
+    store.trash(&id)?;
+    assert_eq!(store.sync_pending()?, 1);
+    let tag = new_id();
+    let tree = Tree::from([(
+        tag.clone(),
+        Node {
+            id: tag,
+            name: "其他分类".into(),
+            parent_id: None,
+        },
+    )]);
+    store
+        .library
+        .execute(
+            "INSERT INTO cloud_inbox VALUES('tags',1,2,?1,0)",
+            [encode(&tree)?],
+        )
+        .sql()?;
+    store.apply_sync(round())?;
+    store.restore_cached(&id)?;
+    assert_eq!(queue(&store)?.len(), 1);
+    assert!(parse::<Saved>(&queue(&store)?[0].1)?.trashed);
+    Ok(())
+}
+
+#[test]
+fn a_reappearing_file_keeps_its_pending_local_recycle_before_reindex() -> Result<()> {
+    let (_dir, store) = on_disk()?;
+    let id = new_id();
+    inbox(&store, &id, 1, "待恢复", false)?;
+    store.apply_sync(round())?;
+    let file = store.document_path(&id)?;
+    let away = file.with_extension("away");
+    fs::rename(&file, &away).unwrap();
+    store.index_files(false)?;
+    store.trash(&id)?;
+    fs::rename(away, file).unwrap();
+    inbox(&store, &id, 2, "远端编辑", false)?;
+    assert!(store.apply_sync(round()).is_err());
+    store.index_files(false)?;
+    let local = store.load(&id)?;
+    assert!(local.deleted);
+    assert_eq!(local.body, "待恢复");
+    assert_eq!(store.sync_pending()?, 2);
+    Ok(())
+}
+
+#[test]
+fn backup_also_requires_the_assets_of_verified_incoming_versions() -> Result<()> {
+    let (dir, store) = on_disk()?;
+    let id = new_id();
+    let hash = online::digest(b"inbox");
+    inbox(
+        &store,
+        &id,
+        1,
+        &format!("[文件](./assets/{hash}.bin)"),
+        false,
+    )?;
+    let dest = dir.0.join("backup");
+    assert!(crate::backup::backup(&store, &dir.0, &dest).is_err());
+    assert!(!dest.exists());
+    fs::create_dir(dir.0.join("assets")).unwrap();
+    fs::write(dir.0.join(format!("assets/{hash}.bin")), b"inbox").unwrap();
+    crate::backup::backup(&store, &dir.0, &dest)?;
+    let copy = Store::open(&dest.join("library.sqlite"))?;
+    copy.apply_sync(round())?;
+    assert_eq!(copy.sync_pending()?, 0);
+    assert_eq!(
+        fs::read(dest.join(format!("assets/{hash}.bin"))).unwrap(),
+        b"inbox"
+    );
+    Ok(())
+}
+
+#[test]
+fn tag_projection_keeps_local_dependencies_and_never_rewrites_unknown_wire() -> Result<()> {
+    let store = enabled_store()?;
+    let db = &store.library;
+    let id = store.create("本地", "未发送", &["工作".into()])?;
+    let mut state = saved(db, &id)?;
+    let tag = state.tag_ids[0].clone();
+    assert!(project_tags(db, &mut state, true).is_err());
+    assert_eq!(state.tag_ids, [tag.as_str()]);
+    let tree = published(db)?;
+    db.execute(
+        "INSERT INTO cloud_base VALUES('tags',1,1,?1)",
+        [encode(&tree)?],
+    )
+    .sql()?;
+    store.delete_tag(&tag)?;
+    project_tags(db, &mut state, false)?;
+    assert_eq!(state.tag_ids, [tag.as_str()]);
+    db.execute(
+        "UPDATE cloud_queue SET wire='original' WHERE entity=?1",
+        [&id],
+    )
+    .sql()?;
+    let (generation, op): (i64, String) = db
+        .query_row(
+            "SELECT generation, op FROM cloud_queue WHERE entity=?1",
+            [&id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .sql()?;
+    assert!(retry_stale_tag(db, generation, &op, "another").is_err());
+    assert!(retry_stale_tag(db, generation, "another", "original").is_err());
+    db.execute("UPDATE cloud_base SET rev=2,tree='{}' WHERE id='tags'", [])
+        .sql()?;
+    project_tags(db, &mut state, false)?;
+    assert!(state.tag_ids.is_empty());
+    assert!(
+        db.prepare("SELECT 1 FROM cloud_queue WHERE op=?1 AND wire='original'")
+            .sql()?
+            .exists([&op])
+            .sql()?
+    );
+    retry_stale_tag(db, generation, &op, "original")?;
+    assert!(
+        db.prepare("SELECT 1 FROM cloud_queue WHERE generation=?1 AND wire IS NULL AND op<>?2")
+            .sql()?
+            .exists(params![generation, op])
+            .sql()?
+    );
+    assert_eq!(parse::<Saved>(&queue(&store)?[1].1)?.tag_ids, [tag]);
     Ok(())
 }
 

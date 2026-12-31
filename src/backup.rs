@@ -106,6 +106,7 @@ fn snapshot(store: &Store, root: &Path, temp: &Path) -> Result<(), String> {
     let mut references = BTreeSet::new();
     let snapshot = Store::open_reader(&db)?;
     snapshot.visit_bodies(|body| files::links(body, &mut references))?;
+    snapshot.pending_assets(&mut references)?;
     crate::library::ensure_included(root, temp)?;
 
     // Attachments are published before their links. Preserve unlinked files too, but never
@@ -274,6 +275,40 @@ mod tests {
         copy.discard(&id).unwrap();
         assert_eq!(copy.load(&id).unwrap().body, link);
         assert!(live.load(&id).unwrap().deleted);
+    }
+
+    #[test]
+    fn backup_verifies_assets_only_referenced_by_an_offline_intermediate_save() {
+        let dir = Sandbox::new();
+        let root = dir.0.as_path();
+        let store = Store::open(&root.join("library.sqlite")).unwrap();
+        store.enable_sync("00000000000000000000000001").unwrap();
+        let id = store.create("离线", "原文", &[]).unwrap();
+        let mut n = store.load(&id).unwrap();
+        n.body = files::attach_bytes(root, &id, Path::new("附件.txt"), b"required").unwrap();
+        store.save_current(&mut n).unwrap();
+        n.body = "不再引用附件".into();
+        store.save_current(&mut n).unwrap();
+        assert_eq!(store.sync_pending().unwrap(), 3);
+        let asset = fs::read_dir(files::asset_dir(root, &id).unwrap())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(&asset).unwrap();
+        let dest = root.join("快照");
+        assert!(backup(&store, root, &dest).is_err());
+        assert!(!dest.exists());
+        fs::write(&asset, b"required").unwrap();
+        backup(&store, root, &dest).unwrap();
+        assert_eq!(
+            Store::open(&dest.join("library.sqlite"))
+                .unwrap()
+                .sync_pending()
+                .unwrap(),
+            3
+        );
     }
 
     #[test]

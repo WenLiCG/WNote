@@ -7,7 +7,7 @@ import {EditorView} from '@codemirror/view'
 import ReactMarkdown from 'react-markdown'
 import gfm from 'remark-gfm'
 import {ArchiveRestore, ArrowLeft, Check, ChevronDown, Copy, Download, Eye, FilePenLine, History, MoreHorizontal, Paperclip, Save, Search, Tag, Trash2, X} from 'lucide-react'
-import {digest,download,id,paths,stamp,type Asset,type Draft,type Entry,type Mirror} from './model'
+import {copyTitle,digest,download,id,paths,sameDraft,stamp,type Asset,type Draft,type Entry,type Mirror} from './model'
 import {Dialog, Tags} from './panels'
 import {reason,type Client} from './sync'
 
@@ -76,7 +76,8 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   const names=useMemo(()=>paths(m.tree.nodes),[m.tree.nodes])
   const state=current?.state,base=stamp(state)
   const outdated=dirty&&d?.base!==base
-  const canEdit=!readonly&&(!state?.trashed||dirty)
+  const stale=dirty&&d&&d.editorId!==editorId&&!m.drafts.some(other=>sameDraft(other,d))
+  const canEdit=!readonly&&!stale&&(!state?.trashed||dirty)
   const pending=m.queue.filter(o=>o.entity===d?.noteId)
   const noteId=current?.noteId??draft?.noteId
   const [retry,refresh]=useState(0)
@@ -103,6 +104,10 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   function durable(){
     setSafe(true);protect('');writeFailed('')
   }
+  function latestDraft(){
+    latest.current=draft
+    setD(draft);setDirty(!!draft);refresh(v=>v+1)
+  }
   function modify(patch:Partial<Draft>) {
     const old=latest.current
     if(!old||!canEdit)return
@@ -115,10 +120,10 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   }
   async function save(){
     const captured=latest.current
-    if(!captured||busy||!dirty)return
+    if(!captured||busy||!dirty||!canEdit||outdated)return
     setBusy(true)
     try{
-      const next=await db.save(captured)
+      const next=await db.save(captured,editorId)
       if(!latest.current)return
       const same=latest.current.generation===captured.generation
       const newer={...latest.current,base:next}
@@ -128,8 +133,8 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   }
   async function duplicate(){
     if(!d)return
-    const copy={...d,editorId,noteId:id(),title:(d.title||'无标题笔记')+' · 副本',base:'',generation:Date.now(),updated:Date.now(),tagIds:d.tagIds.filter(t=>names.has(t))}
-    await db.save(copy)
+    const copy={...d,editorId,noteId:id(),title:copyTitle(d.title||'无标题笔记'),base:'',generation:Date.now(),updated:Date.now(),tagIds:d.tagIds.filter(t=>names.has(t))}
+    await db.save(copy,editorId)
     open(copy.noteId)
   }
   async function discard(){
@@ -137,7 +142,9 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     await db.transaction('rw',db.drafts,async()=>{
       const key:[string,string]=[d.editorId,d.noteId]
       const old=await db.drafts.get(key)
-      if(old&&old.generation!==d.generation&&(!writeError||old.generation>d.generation))throw Error('另一窗口已更新草稿，请先重新核对')
+      const changed=d.editorId!==editorId ? !sameDraft(old,d) :
+        old&&old.generation!==d.generation&&(!writeError||old.generation>d.generation)
+      if(changed)throw Error('另一窗口已更新草稿，请先重新核对')
       await db.drafts.delete(key)
     })
     show(null);setDirty(false);durable();latest.current=undefined;setD(undefined)
@@ -177,7 +184,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     window.addEventListener('keydown',key)
     return ()=>window.removeEventListener('keydown',key)
   })
-  const stateText=writeError?'草稿写入失败':!safe?'草稿写入中…':dirty?'草稿仅在本机':pending.some(o=>o.issue)?'同步需处理':pending.length?'已保存到本机 · '+pending.length+' 版待发送':'已同步至第 '+current?.rev+' 版'
+  const stateText=stale?'草稿已变化':writeError?'草稿写入失败':!safe?'草稿写入中…':dirty?'草稿仅在本机':pending.some(o=>o.issue)?'同步需处理':pending.length?'已保存到本机 · '+pending.length+' 版待发送':'已同步至第 '+current?.rev+' 版'
   function compare(){
     if(!state)return
     client.text(state.body).then(text=>{setSavedText(text);show('compare')}).catch(warn)
@@ -200,9 +207,12 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
         <button onClick={()=>modify({})}>重试</button>
         <button onClick={()=>download(new Blob([d.text]),(d.title||'笔记')+'.md')}>导出 Markdown</button>
       </div>}
-      {outdated&&<div className="notice">已保存的版本已变化，草稿仍在本机。
+      {stale&&<div className="notice">其他窗口已修改或放弃这份草稿。
+        <button disabled={busy} onClick={latestDraft}>查看最新内容</button>
+        <button onClick={()=>duplicate().catch(warn)}>另存副本</button></div>}
+      {!stale&&outdated&&<div className="notice">已保存的版本已变化，草稿仍在本机。
         {state&&<button onClick={compare}>比较</button>}<button onClick={()=>duplicate().catch(warn)}>另存副本</button></div>}
-      {dirty&&d.editorId!==editorId&&<div className="notice">这是另一个窗口留下的草稿。继续编辑会在本窗口保留独立草稿。</div>}
+      {!stale&&dirty&&d.editorId!==editorId&&<div className="notice">这是另一个窗口留下的草稿。继续编辑会在本窗口保留独立草稿。</div>}
       <div className="sheet">
         <input className="title" aria-label="笔记标题" placeholder="无标题笔记" autoFocus={!current&&!d.title} value={d.title} readOnly={!canEdit} onChange={e=>modify({title:e.target.value})}
           onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.key==='Enter')editor.current?.view?.focus()}}/>
@@ -238,7 +248,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
           <button onClick={()=>duplicate().catch(warn)}><Copy/>另存副本</button>
           <button onClick={()=>download(new Blob([d.text]),(d.title||'笔记')+'.md')}><Download/>导出 Markdown</button>
           {dirty&&current&&<button onClick={compare}><History/>与保存版比较</button>}
-          {dirty?<button className="danger" disabled={busy||(!safe&&!writeError)} onClick={()=>discard().catch(warn)}><Trash2/>放弃草稿</button>:
+          {dirty?<button className="danger" disabled={stale||busy||(!safe&&!writeError)} onClick={()=>discard().catch(warn)}><Trash2/>放弃草稿</button>:
             !state?.trashed&&<button className="danger" disabled={!canEdit} onClick={()=>{show(null);trash()}}><Trash2/>移至回收站</button>}
           {d.assets.map(a=><Attachment key={a.path} asset={a} client={client} warn={warn}/>)}
         </div>

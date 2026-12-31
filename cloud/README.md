@@ -35,11 +35,16 @@ npm run build
 npm test
 node cloud/test/browser.mjs
 node cloud/web/browser.mjs
+node cloud/test/resilience.mjs
 npx wrangler deploy --dry-run
 npm run dev
 ```
 
 浏览器场景使用本机安装的 Chrome 与 Edge。测试使用 Miniflare 的临时 DO 和 R2。Windows 构建流程见[主说明](../README.md)。在 Windows 测试环境运行 `cargo test --locked --offline --no-run`，将输出的测试程序完整路径传给 `node cloud/test/desktop.mjs "<测试程序路径>"`。脚本使用随机本机端口和隔离笔记库，不读取真实设备配置。该集成用例默认不随普通 Rust 测试运行。
+
+在上一条双库联测命令末尾追加 `--browser`，会用 Chrome 授权临时配对，打开桌面笔记并恢复离线中间版本，下载附件后核对两份 Windows 库。先执行 `npm run build`。可指定 `WNOTE_BROWSER=msedge` 切换浏览器。运行 `npm run test:web` 可一次构建并执行三份独立网页脚本，包含模拟存储配额不足、其他窗口有新编辑、离线回拨系统时钟等场景。
+
+草稿写入失败时请保持当前编辑器打开，先导出 Markdown，腾出空间后重试。导出的 Markdown 不含附件文件。若登出过程中其他窗口新增了草稿或待发内容，缓存会保留，请在原浏览器重新登录并处理。另一端删除标签后，Windows 会在收到该操作的明确拒绝、核对标签树后重新发送保存版，保留其余有效标签。必要时再点一次同步。
 
 ## 代码导航
 

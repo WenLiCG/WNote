@@ -91,5 +91,67 @@ fn desktop_worker_roundtrip() -> R<()> {
     sync(&b, &other, &c)?;
     sync(&a, &s, &c)?;
     assert!(!s.load(&id)?.deleted);
+
+    // When another client retires a tag, an offline branch must still
+    // publish all its saved bodies, preserving the remaining active tags.
+    let mut n = s.load(&id)?;
+    n.tags.push("现场".into());
+    // A blank line after the first divider makes this ordinary Markdown.
+    let intermediate = format!("---\n\n离线中间版\n\n{attachment}\n\n---\n");
+    for body in [&*intermediate, "离线最终版"] {
+        n.body = body.to_owned();
+        s.save_current(&mut n)?;
+    }
+    let retired = other
+        .tags()?
+        .into_iter()
+        .find(|t| t.path == "现场/装配")
+        .unwrap();
+    other.delete_tag(&retired.id)?;
+    sync(&b, &other, &c)?;
+    let rejected = online::run(&a.join("library.sqlite"), &c)?;
+    assert!(s.apply_sync(rejected).is_err());
+    assert_eq!(s.sync_pending()?, 2);
+    drop(s);
+    let s = open(&a)?;
+    sync(&a, &s, &c)?;
+    sync(&b, &other, &c)?;
+    let received = other.load(&id)?;
+    assert_eq!(received.tags, ["现场"]);
+    assert_eq!(received.body, "离线最终版");
+    let versions = c.json("GET", &format!("/history/{id}?epoch={epoch}"), None)?;
+    let events = versions["events"].as_array().unwrap();
+    assert_eq!(events.len(), 9);
+    let active = other
+        .tags()?
+        .into_iter()
+        .find(|t| t.path == "现场")
+        .unwrap();
+    for (i, body) in ["离线最终版", &intermediate].iter().enumerate() {
+        let state = &events[i]["state"];
+        assert_eq!(state["body"]["sha256"], online::digest(body.as_bytes()));
+        assert_eq!(state["tagIds"], json!([active.id]));
+        assert_eq!(state["assets"].as_array().unwrap().len(), i);
+    }
+    assert_eq!(events[1]["state"]["assets"][0]["path"], path);
+    assert_eq!(
+        events[1]["state"]["assets"][0]["sha256"],
+        online::digest(b"sample")
+    );
+    if env::var("WNOTE_WEB_TEST").as_deref() == Ok("1") {
+        println!("browser restore requested");
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| e.to_string())?;
+        assert_eq!(answer.trim(), "restored");
+        for (root, store) in [(&a, &s), (&b, &other)] {
+            sync(root, store, &c)?;
+            let restored = store.load(&id)?;
+            assert_eq!(restored.body, intermediate);
+            assert_eq!(restored.tags, ["现场"]);
+            assert_eq!(fs::read(root.join(path)).unwrap(), b"sample");
+        }
+    }
     Ok(())
 }

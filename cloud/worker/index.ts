@@ -37,8 +37,8 @@ function respond(reply: Reply, cookies: string[] = []) {
   }
   return Response.json(reply.data,init);
 }
-function decode(bytes: Uint8Array) {
-  try { return new TextDecoder("utf-8",{fatal:true}).decode(bytes); }
+function decode(bytes: Uint8Array, preserveBOM=false) {
+  try { return new TextDecoder("utf-8",{fatal:true,ignoreBOM:preserveBOM}).decode(bytes); }
   catch { fail(422,"invalid_utf8","正文或 JSON 必须使用 UTF-8"); }
 }
 async function readJson(req: Request, limit = 16384) {
@@ -128,7 +128,7 @@ async function storeUpload(req:Request, env:Env, key:string, lease:string, sha:s
   if (body) {
     const bytes = new Uint8Array(await req.arrayBuffer());
     check(bytes.length===length && await hash(bytes)===sha,"invalid_manifest","正文摘要或长度不符");
-    const text = decode(bytes);
+    const text = decode(bytes,true);
     try { registration.paths=assetPaths(text); }
     catch { fail(422,"invalid_path","正文中含无效的本地附件链接"); }
     check(registration.paths.length<=512,"invalid_manifest","正文引用的附件数过多");
@@ -245,6 +245,21 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
     else c.body=await readJson(req,64*1024);
   }
   const reply=await stub.execute(c);
+  // Old uploads can have paths calculated by a different Markdown parser.
+  // Re-read at most one verified object, then retry the original transaction
+  // once with server-calculated paths. Never change older versions in place.
+  if (reply.recheck && c.batch?.length===1) {
+    const {key,sha256,bytes}=reply.recheck;
+    const object=await env.BUCKET.get(key);
+    checkStored(object,sha256,bytes);
+    const text=decode(new Uint8Array(await object.arrayBuffer()),true);
+    let recheckedPaths:string[];
+    try { recheckedPaths=assetPaths(text); }
+    catch { return respond(reply); }
+    if (recheckedPaths.length<=512) {
+      return respond(await stub.execute({...c,batch:[{...c.batch[0]!,recheckedPaths}]}));
+    }
+  }
   if (path==="/v2/session") {
     if (verb==="GET" && reply.status===200) return respond({status:200,data:{...(reply.data as object),csrf}});
     if (verb==="DELETE" && reply.status===204) return respond(reply,[cookie("wnote","",0)]);

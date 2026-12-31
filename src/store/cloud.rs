@@ -157,6 +157,36 @@ impl Store {
             )
             .sql()
     }
+
+    // A snapshot can contain offline saves and verified downloads whose
+    // attachments are no longer referenced in either current document.
+    pub(crate) fn pending_assets(&self, references: &mut BTreeSet<String>) -> Result<()> {
+        if !enabled(&self.library)? {
+            return Ok(());
+        }
+        let mut stmt = self
+            .library
+            .prepare(
+                "SELECT state FROM cloud_queue WHERE entity<>'tags'
+             UNION ALL SELECT payload FROM cloud_inbox WHERE id<>'tags'",
+            )
+            .sql()?;
+        let mut rows = stmt.query([]).sql()?;
+        while let Some(row) = rows.next().sql()? {
+            let note: Saved = parse(
+                row.get_ref(0)
+                    .sql()?
+                    .as_str()
+                    .map_err(|_| "待同步正文编码无效")?,
+            )?;
+            for url in crate::files::assets::destinations(&note.body) {
+                if crate::files::assets::managed_link(&url) {
+                    references.insert(url.strip_prefix("./").unwrap_or(&url).to_owned());
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn publish_tags(tx: &Connection, ids: &[String]) -> Result<()> {
@@ -260,7 +290,7 @@ pub(super) fn capture(tx: &Connection) -> Result<()> {
         .prepare_cached(
             "SELECT d.id,d.reproject FROM cloud_dirty d
         LEFT JOIN markdown m ON m.note_id=d.id
-        WHERE coalesce(m.unavailable,0)=0
+        WHERE coalesce(m.unavailable,0)=0 OR d.reproject=1
         ORDER BY d.rowid",
         )
         .sql()?
@@ -291,7 +321,56 @@ pub(super) fn capture(tx: &Connection) -> Result<()> {
             enqueue(tx, &id, &value)?;
         }
     }
-    tx.execute("DELETE FROM cloud_dirty WHERE id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1)",[]).sql()?;
+    // A tag retirement changes the local projection only. Finish that bookkeeping
+    // even for missing files, so a later trash/restore gets its own dirty flag.
+    tx.execute("DELETE FROM cloud_dirty WHERE reproject=1 OR id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1)",[]).sql()?;
+    Ok(())
+}
+
+// Only the server's explicit refusal of this exact operation permits a new
+// request. Preserve the saved journal and all generations in their original order.
+pub(crate) fn retry_stale_tag(
+    db: &Connection,
+    generation: i64,
+    op: &str,
+    wire: &str,
+) -> Result<()> {
+    if db
+        .execute(
+            "UPDATE cloud_queue SET wire=NULL, op=?1 WHERE generation=?2 AND op=?3
+        AND wire=?4 AND entity<>'tags' AND rejected IS NULL",
+            params![new_id(), generation, op, wire],
+        )
+        .sql()?
+        != 1
+    {
+        return Err("同步队列已变更，请重试".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn project_tags(db: &Connection, note: &mut Saved, tree_blocked: bool) -> Result<()> {
+    if note.tag_ids.is_empty() {
+        return Ok(());
+    }
+    // A locally removed tag can still be live in an earlier offline save.
+    // Keep it until its retirement has also reached the server. Conversely,
+    // never strip a new tag waiting behind a blocked tree operation.
+    let mut absent = BTreeSet::new();
+    let mut local = db.prepare_cached("SELECT 1 FROM tags WHERE id=?1").sql()?;
+    for id in &note.tag_ids {
+        if !local.exists([id]).sql()? {
+            absent.insert(id.clone());
+        }
+    }
+    if tree_blocked || !absent.is_empty() {
+        let tree = remote_tree(db)?;
+        if tree_blocked && note.tag_ids.iter().any(|id| !tree.contains_key(id)) {
+            return Err("等待标签同步".into());
+        }
+        note.tag_ids
+            .retain(|id| !absent.contains(id) || tree.contains_key(id));
+    }
     Ok(())
 }
 
