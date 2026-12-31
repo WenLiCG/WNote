@@ -451,3 +451,45 @@ fn backup_maps_files_to_saved_tags_independently_of_the_draft() {
     let note = restored.load(&id).unwrap();
     assert!(note.dirty && note.deleted);
 }
+
+#[test]
+fn review_migration_retry() {
+    use crate::store::sync::Scanner;
+    let sandbox = Sandbox::new();
+    let path = sandbox.0.join("library.sqlite");
+    let old = legacy(&path);
+    let id = new_id();
+    old.execute("INSERT INTO notes(id,deleted_at) VALUES(?1,1)", [&id])
+        .unwrap();
+    put_document(&old, &id, false, "original", "old trash", &[]).unwrap();
+    old.execute("INSERT INTO notes(id) VALUES('zz-invalid')", [])
+        .unwrap();
+    put_document(&old, "zz-invalid", false, "B", "second", &[]).unwrap();
+    drop(old);
+    assert!(Store::open(&path).is_err());
+    assert!(sandbox.0.join("original.md").is_file());
+    let db = Connection::open(&path).unwrap();
+    let b = new_id();
+    db.execute_batch("BEGIN; PRAGMA defer_foreign_keys=ON;")
+        .unwrap();
+    db.execute("UPDATE notes SET id=?1 WHERE id='zz-invalid'", [&b])
+        .unwrap();
+    db.execute(
+        "UPDATE documents SET note_id=?1 WHERE note_id='zz-invalid'",
+        [&b],
+    )
+    .unwrap();
+    db.execute_batch("COMMIT;").unwrap();
+    drop(db);
+    let first = sandbox.0.join("original.md");
+    fs::write(&first, "user edit").unwrap();
+    assert!(Store::open(&path).is_err());
+    assert_eq!(fs::read(&first).unwrap(), b"user edit");
+    fs::write(&first, "old trash").unwrap();
+    let db = Store::open(&path).unwrap();
+    Scanner::default().scan(&db, &[], &[], true).unwrap();
+    assert_eq!(db.notes().unwrap().len(), 2);
+    assert!(db.search("old trash").unwrap().is_empty());
+    assert!(db.load(&id).unwrap().deleted);
+    assert!(!sandbox.0.join(format!(".qinote-v2-{id}.pending")).exists());
+}

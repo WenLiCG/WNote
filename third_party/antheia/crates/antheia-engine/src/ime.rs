@@ -1,6 +1,8 @@
+//! Modified by WNote 2026-12-31. Replace a single provisional edit on each
+//! composition update, so undo and redo never expose intermediate syllables.
 //! 输入法组字的状态机（可按 Windows 的消息顺序无头回放测试）。
 //!
-//! 组字串直接写进正文并记为「组字区」；上屏时替换组字区，取消时删掉。
+//! 组字串暂时写进正文，上屏时一次替换原选区，取消时恢复原文和选区。
 //!
 //! Windows 输入法上屏有三种顺序，都要得到「只有上屏文字、没有拼音」：
 //! 1. `WM_IME_COMPOSITION(GCS_RESULTSTR)` → 结束：上屏文字替换组字区。
@@ -14,7 +16,7 @@
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use antheia_text::{Edit, EditKind, Selection, Transaction};
+use antheia_text::{Edit, EditKind, RedoBranch, Selection, Transaction};
 
 use crate::engine::PendingParagraph;
 use crate::{Engine, Typing};
@@ -31,13 +33,24 @@ struct Ended {
     at: Instant,
 }
 
+/// A preview is exactly one isolated edit, even when typing into a blank
+/// paragraph also inserts surrounding newlines.
+#[derive(Debug)]
+struct Preview {
+    selection: Selection,
+    pending: Option<PendingParagraph>,
+    phantom: Option<usize>,
+    range: Option<Range<usize>>,
+    redo: RedoBranch,
+    state: u64,
+}
+
 /// 组字状态。
 #[derive(Debug, Default)]
 pub struct Ime {
     marked: Option<Range<usize>>,
     ended: Option<Ended>,
-    pending_before: Option<PendingParagraph>,
-    pending_state: Option<u64>,
+    preview: Option<Preview>,
 }
 
 impl Ime {
@@ -48,7 +61,9 @@ impl Ime {
 
     /// 用户做了别的事（按键、点击）：记下的组字串作罢。
     pub fn forget(&mut self) {
-        self.ended = None;
+        if self.ended.take().is_some() {
+            self.preview = None;
+        }
     }
 
     fn take_fresh_ended(&mut self, engine: &Engine) -> Option<Range<usize>> {
@@ -61,17 +76,36 @@ impl Ime {
         ok.then_some(e.range)
     }
 
+    /// An intervening edit invalidates our range. Never undo someone else's edit.
+    fn rollback(&mut self, engine: &mut Engine) -> Option<Preview> {
+        let preview = self.preview.take()?;
+        if engine.history().state_id() != preview.state {
+            return None;
+        }
+        engine.undo()?;
+        engine.restore_ime_transient(preview.selection, preview.pending, preview.phantom);
+        Some(preview)
+    }
+
     fn replace(
         engine: &mut Engine,
-        range: Range<usize>,
+        range: Option<Range<usize>>,
         text: &str,
-        kind: EditKind,
-    ) -> Range<usize> {
+    ) -> Option<Range<usize>> {
+        if range.is_none() {
+            if let Some(r) = engine.type_into_phantom(text) {
+                return Some(r);
+            }
+            if let Some(r) = engine.insert_pending_paragraph(text, text.len()) {
+                return Some(r);
+            }
+        }
+        let range = range.unwrap_or_else(|| engine.buffer().selection().range());
         let start = range.start;
         let tx = Transaction::single(Edit::replace(range, text))
             .with_selection(Selection::caret(start + text.len()));
-        engine.apply(tx, kind);
-        start..start + text.len()
+        engine.apply(tx, EditKind::Other)?;
+        Some(start..start + text.len())
     }
 
     /// 组字更新：`range`（字节）为空时替换组字区（没有时替换选区）；`selected` 是组字串内的
@@ -83,56 +117,36 @@ impl Ime {
         text: &str,
         selected: Option<Range<usize>>,
     ) {
-        // 新的组字开始：上一段组字已按原样留在正文里。
-        self.ended = None;
-        // 在幽灵段落上开始组字：先让它变成真的段落，组字就在这个新段落里。
-        if range.is_none() && self.marked.is_none() {
-            self.pending_before = engine.pending_paragraph;
-            self.pending_state = self.pending_before.map(|_| engine.history().state_id());
-        }
-        if text.is_empty() && self.marked.is_some() && self.pending_before.is_some() {
-            let pending = self.pending_before.take();
-            let state = self.pending_state.take();
-            if let Some(state) = state {
-                let _ = engine.undo_to_history_state(state);
+        self.forget();
+        let mut preview = if self.marked.take().is_some() {
+            let Some(previous) = self.rollback(engine) else {
+                return;
+            };
+            previous
+        } else {
+            if text.is_empty() || engine.readonly {
+                return;
             }
-            self.marked = None;
-            if let Some(pending) = pending {
-                engine.restore_ime_transient(Selection::caret(pending.caret), Some(pending));
+            Preview {
+                selection: engine.buffer().selection(),
+                pending: engine.pending_paragraph,
+                phantom: engine.phantom(),
+                range,
+                redo: engine.history().begin_preview(),
+                state: 0,
             }
+        };
+        if text.is_empty() {
+            engine.history().restore_redo(preview.redo);
             return;
         }
-        if range.is_none()
-            && self.marked.is_none()
-            && let Some(new) = engine.type_into_phantom(text)
-        {
-            self.marked = Some(new.clone());
-            if let Some(sel) = selected {
-                engine.set_selection(Selection::new(
-                    new.start + sel.start.min(text.len()),
-                    new.start + sel.end.min(text.len()),
-                ));
-            }
+        let Some(new) = Self::replace(engine, preview.range.clone(), text) else {
+            engine.history().restore_redo(preview.redo);
             return;
-        }
-        if range.is_none()
-            && self.marked.is_none()
-            && let Some(new) = engine.insert_pending_paragraph(text, text.len())
-        {
-            self.marked = Some(new.clone());
-            if let Some(sel) = selected {
-                engine.set_selection(Selection::new(
-                    new.start + sel.start.min(text.len()),
-                    new.start + sel.end.min(text.len()),
-                ));
-            }
-            return;
-        }
-        let range = range
-            .or_else(|| self.marked.clone())
-            .unwrap_or_else(|| engine.buffer().selection().range());
-        let new = Self::replace(engine, range, text, EditKind::Type);
-        self.marked = (!text.is_empty()).then_some(new.clone());
+        };
+        preview.state = engine.history().state_id();
+        self.preview = Some(preview);
+        self.marked = Some(new.clone());
         if let Some(sel) = selected {
             let (a, b) = (
                 new.start + sel.start.min(text.len()),
@@ -157,17 +171,21 @@ impl Ime {
             None
         };
         self.ended = None;
-        match range.or(marked).or(ended) {
-            Some(r) => {
-                Self::replace(engine, r, text, EditKind::Other);
-                self.pending_before = None;
-                self.pending_state = None;
+        if (marked.is_some() || ended.is_some())
+            && let Some(preview) = self.rollback(engine)
+        {
+            if text.is_empty() || Self::replace(engine, preview.range, text).is_none() {
+                engine.history().restore_redo(preview.redo);
+            } else {
+                engine.history().seal();
             }
-            None => {
-                engine.type_text(text, typing);
-                self.pending_before = None;
-                self.pending_state = None;
-            }
+            return;
+        }
+        self.preview = None;
+        if range.is_some() {
+            let _ = Self::replace(engine, range, text);
+        } else {
+            engine.type_text(text, typing);
         }
     }
 

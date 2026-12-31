@@ -290,8 +290,15 @@ impl Notebook {
                     continue;
                 }
             };
-            let reload = self.page().is_some_and(|p| report.changed.contains(&p.id));
-            if !report.changed.is_empty() || manual {
+            // An exclusive writer can prevent opening the active page without
+            // changing its digest. Retry on a fresh scan, including the first F5.
+            let reload = self.page().is_some_and(|p| {
+                report.changed.contains(&p.id)
+                    || (self.missing
+                        && p.path.is_none()
+                        && (manual || self.notes.iter().any(|n| n.id == p.id && !n.unavailable)))
+            });
+            if !report.changed.is_empty() || manual || reload {
                 self.refresh()?;
                 if reload {
                     self.remember();
@@ -299,7 +306,7 @@ impl Notebook {
                         // The editor's base digest predates the external update.
                         self.flush()?;
                     } else {
-                        self.load_current();
+                        self.load_page(false);
                     }
                 }
             }
@@ -308,7 +315,7 @@ impl Notebook {
                     "新增 {} · 缺失 {} · 跳过 {}",
                     report.added, report.missing, report.skipped
                 ));
-            } else if reload {
+            } else if reload && !self.missing {
                 self.notice(if self.dirty() {
                     "磁盘版本已变化，草稿已保留"
                 } else {

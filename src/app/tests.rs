@@ -1098,3 +1098,4 @@ fn unmodified_non_text_files_close_without_importing() -> R {
 }
 
 mod disk;
+mod selection;

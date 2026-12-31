@@ -1,6 +1,71 @@
 use super::*;
 use std::rc::Rc;
 
+/// The editor is the implicit selection until the first modified click.
+/// Keep identities, not row numbers: autosaving a draft can reorder the list.
+#[derive(Default)]
+pub(in crate::app) struct NoteSelection {
+    pub(in crate::app) ids: HashSet<String>,
+    pub(in crate::app) needs_sync: bool,
+    anchor: Option<String>,
+    scope: Scope,
+    query: String,
+}
+
+impl NoteSelection {
+    pub(in crate::app) fn clear(&mut self) {
+        self.ids.clear();
+        self.anchor = None;
+    }
+
+    fn sync(&mut self, scope: &Scope, query: &str, searching: bool, rows: &[&Summary]) {
+        if &self.scope != scope || self.query != query {
+            self.clear();
+            self.scope.clone_from(scope);
+            query.clone_into(&mut self.query);
+        }
+        // Search keeps the previous hits until its worker returns. Reconcile
+        // once on completion or a library refresh, never on ordinary repaints.
+        if searching {
+            self.needs_sync = true;
+        } else if std::mem::take(&mut self.needs_sync)
+            && let Some(anchor) = &self.anchor
+        {
+            let visible: HashSet<_> = rows.iter().map(|n| n.id.as_str()).collect();
+            self.ids.retain(|id| visible.contains(id.as_str()));
+            if !visible.contains(anchor.as_str()) {
+                self.anchor = rows
+                    .iter()
+                    .find(|n| self.ids.contains(&n.id))
+                    .map(|n| n.id.clone());
+            }
+        }
+    }
+
+    fn click(&mut self, rows: &[&Summary], active: Option<&str>, index: usize, shift: bool) {
+        let clicked = &rows[index].id;
+        if self.anchor.is_none()
+            && let Some(id) = active.filter(|id| rows.iter().any(|n| n.id == *id))
+        {
+            self.ids.insert(id.to_owned());
+            self.anchor = Some(id.to_owned());
+        }
+        if shift {
+            let anchor = self.anchor.get_or_insert_with(|| clicked.clone());
+            let start = rows.iter().position(|n| n.id == *anchor).unwrap_or(index);
+            self.ids = rows[start.min(index)..=start.max(index)]
+                .iter()
+                .map(|n| n.id.clone())
+                .collect();
+        } else {
+            if !self.ids.remove(clicked) {
+                self.ids.insert(clicked.clone());
+            }
+            self.anchor = Some(clicked.clone());
+        }
+    }
+}
+
 impl Notebook {
     pub(super) fn toggle_sidebar(&mut self) {
         if self.session.workspace.hidden {
@@ -339,6 +404,8 @@ impl Notebook {
                     }
             })
             .collect();
+        let selection = &mut self.chrome.note_selection;
+        selection.sync(&self.scope, &self.query, self.search.busy, &filtered);
         ui.row()
             .h(SIDEBAR_HEADER)
             .w_fill()
@@ -378,6 +445,11 @@ impl Notebook {
                     .truncate();
                 if self.search.busy {
                     caption(ui, "搜索中…");
+                } else if selection.anchor.is_some() {
+                    caption(
+                        ui,
+                        &format!("已选 {} / {} 篇", selection.ids.len(), filtered.len()),
+                    );
                 } else {
                     caption(ui, &format!("{} 篇", filtered.len()));
                 }
@@ -405,22 +477,63 @@ impl Notebook {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        let active_id = self.note.as_ref().map(|n| n.id.as_str());
+        let mut notice = None;
         ui.list(filtered.len())
             .row_height(BUTTON)
             .fill()
             .row_key(|i| &filtered[i].id)
             .show(|ui, i| {
                 let n = filtered[i];
-                let active = self.note.as_ref().is_some_and(|note| note.id == n.id);
-                let glyph = if n.dirty { I::Edit } else { I::FileText };
-                let hint = if n.unavailable {
-                    "找回"
-                } else if n.conflict {
-                    "有冲突"
+                let active = active_id == Some(n.id.as_str());
+                let selecting = selection.anchor.is_some();
+                let selected = if selecting {
+                    selection.ids.contains(&n.id)
                 } else {
-                    ""
+                    active
                 };
-                let r = item(ui, &n.title, glyph, active, hint);
+                let glyph = if n.dirty { I::Edit } else { I::FileText };
+                let hint = match (active && selecting, n.unavailable, n.conflict) {
+                    (true, true, _) => "当前 · 找回",
+                    (false, true, _) => "找回",
+                    (true, _, true) => "当前 · 有冲突",
+                    (false, _, true) => "有冲突",
+                    (true, _, _) => "当前",
+                    _ => "",
+                };
+                let r = item(ui, &n.title, glyph, selected, hint);
+                if r.clicked() && (ui.input().command || ui.input().shift) {
+                    if self.search.busy {
+                        notice = Some("请在搜索完成后选择笔记");
+                    } else if self.panel.is_none()
+                        && !self.editor.composing()
+                        && ui.input().preedit.is_empty()
+                    {
+                        selection.click(&filtered, active_id, i, ui.input().shift);
+                        // Subsequent Delete / Ctrl+A must not act on the editor behind the list.
+                        ui.clear_focus();
+                    }
+                    ui.request_repaint();
+                    return;
+                }
+                let dragging = !n.unavailable && !n.deleted && ui.drag_source(&r, || n.id.clone());
+                if selecting
+                    && (r.secondary_clicked() || dragging)
+                    && (!selected || selection.ids.len() > 1)
+                {
+                    selection.ids.clear();
+                    selection.ids.insert(n.id.clone());
+                    selection.anchor = Some(n.id.clone());
+                    notice = Some(if dragging {
+                        "仅拖动这一篇笔记"
+                    } else {
+                        "右键菜单仅操作这一篇笔记"
+                    });
+                    ui.request_repaint();
+                }
+                if r.clicked() || r.middle_clicked() {
+                    selection.clear();
+                }
                 if n.unavailable && (r.clicked() || r.secondary_clicked() || r.middle_clicked()) {
                     self.panel = Some(Panel::Recover(n.id.clone()));
                     return;
@@ -432,9 +545,6 @@ impl Notebook {
                 if r.secondary_clicked() {
                     self.panel = Some(Panel::Note(n.id.clone()));
                 }
-                if !n.deleted {
-                    ui.drag_source(&r, || n.id.clone());
-                }
                 if r.hovered() {
                     let minutes = now.saturating_sub(n.updated as u128) / 60000;
                     let when = match minutes {
@@ -443,12 +553,21 @@ impl Notebook {
                         60..1440 => format!("{} 小时前", minutes / 60),
                         _ => format!("{} 天前", minutes / 1440),
                     };
-                    ui.tooltip(&r, format!("{}   ·   {when}", n.title));
+                    let help = if selection.ids.len() > 1 {
+                        "右键和拖动仅操作这一篇"
+                    } else {
+                        "Ctrl + 单击多选，Shift + 单击连选"
+                    };
+                    ui.tooltip(&r, format!("{}   ·   {when}    {help}", n.title));
                 }
             });
         if submit {
+            selection.clear();
             *action = Some(Action::Open(filtered[0].id.clone(), false));
             self.editor.focus();
+        }
+        if let Some(message) = notice {
+            self.notice(message);
         }
     }
 

@@ -79,9 +79,12 @@ fn sha(text: &str) -> [u8; 32] {
 }
 
 fn read(path: &Path) -> Result<String> {
+    read_body(files::open_managed(path)?, path)
+}
+
+fn read_body(mut file: File, path: &Path) -> Result<String> {
     let mut body = String::new();
-    files::open_managed(path)?
-        .read_to_string(&mut body)
+    file.read_to_string(&mut body)
         .map_err(|e| format!("无法读取 UTF-8 笔记 {}（{e}）", path.display()))?;
     if body.contains('\0') {
         return Err("正文包含空字符，请确认 Markdown 使用 UTF-8 编码".into());
@@ -126,10 +129,16 @@ pub(super) fn staged<T>(
 // Name allocation uses a no-replace move, never a check-then-truncate.
 // Also reserve names of unavailable documents, including trashed ones.
 fn publish(db: &Connection, root: &Path, title: &str, body: &str) -> Result<String> {
-    staged(root, body, |tmp| publish_new(db, root, title, tmp))
+    staged(root, body, |tmp| publish_new(db, root, title, tmp, None))
 }
 
-fn publish_new(db: &Connection, root: &Path, title: &str, tmp: &Path) -> Result<String> {
+fn publish_new(
+    db: &Connection,
+    root: &Path,
+    title: &str,
+    tmp: &Path,
+    migration: Option<(&Path, [u8; 32])>,
+) -> Result<String> {
     let stem = stem(title);
     let mut used = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM markdown WHERE name=?1)")
@@ -150,9 +159,20 @@ fn publish_new(db: &Connection, root: &Path, title: &str, tmp: &Path) -> Result<
         if files::present(&path)? {
             continue;
         }
+        if let Some((journal, digest)) = migration {
+            let entry = PendingMigration {
+                name: name.clone(),
+                digest,
+                identity: sync::identity(&files::open_managed(tmp)?),
+            };
+            let text = serde_json::to_string(&entry).map_err(|e| e.to_string())?;
+            staged(root, &text, |record| {
+                files::move_new(record, journal).map_err(|e| format!("无法记录升级进度（{e}）"))
+            })?;
+        }
         match files::move_new(tmp, &path) {
             Ok(()) => return Ok(name),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if migration.is_none() && e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("无法创建笔记 {name}（{e}）")),
         }
     }
@@ -167,6 +187,11 @@ pub(super) fn create(
     body: &str,
 ) -> Result<()> {
     let name = publish(db, root, title, body)?;
+    record(db, id, &name, body)?;
+    sync::remember_published(db, id, &root.join(name))
+}
+
+fn record(db: &Connection, id: &str, name: &str, body: &str) -> Result<()> {
     db.execute(
         "INSERT INTO markdown(note_id,name,digest) VALUES(?1,?2,?3)",
         params![id, name, sha(body).as_slice()],
@@ -251,6 +276,7 @@ pub(super) fn save(
     root: &Path,
     note: &Note,
     previous_title: &str,
+    title: &str,
 ) -> Result<Option<OldFile>> {
     let (name, expected): (String, [u8; 32]) = db
         .query_row(
@@ -263,11 +289,12 @@ pub(super) fn save(
         return Err(CONFLICT.into());
     }
     let path = checked(root, &name)?;
-    let rename = stem(previous_title) != stem(&note.title);
+    let rename = stem(previous_title) != stem(title);
     let original = guard(&path, rename, &expected)?;
+    sync::check_owner(db, &note.id, &original)?;
     let digest = sha(&note.body);
     let next = if rename {
-        publish(db, root, &note.title, &note.body)?
+        publish(db, root, title, &note.body)?
     } else {
         name
     };
@@ -277,6 +304,7 @@ pub(super) fn save(
     )
     .map_err(db_error)?;
     if rename {
+        sync::remember_published(db, &note.id, &root.join(next))?;
         return Ok(Some(OldFile {
             #[cfg(windows)]
             file: original,
@@ -288,9 +316,55 @@ pub(super) fn save(
         staged(root, &note.body, |tmp| {
             files::replace_checked(&path, tmp, &expected)
         })?;
+        sync::remember_published(db, &note.id, &path)?;
     }
     drop(original);
     Ok(None)
+}
+
+// SQLite rollback cannot undo a published Markdown file. Persist its intended
+// owner before the no-replace move, even for a note in the recycle bin.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PendingMigration {
+    name: String,
+    digest: [u8; 32],
+    identity: Option<Vec<u8>>,
+}
+
+fn migrate_document(
+    db: &Connection,
+    root: &Path,
+    id: &str,
+    title: &str,
+    body: &str,
+) -> Result<PathBuf> {
+    let journal = root.join(format!(".qinote-v2-{id}.pending"));
+    if files::present(&journal)? {
+        let pending: PendingMigration = serde_json::from_str(&read(&journal)?)
+            .map_err(|_| format!("升级记录损坏，请核对 {}", journal.display()))?;
+        let path = checked(root, &pending.name)?;
+        if files::present(&path)? {
+            let file = files::open_managed(&path)?;
+            if pending.identity != sync::identity(&file)
+                || pending.digest != sha(body)
+                || read_body(file, &path)? != body
+            {
+                return Err(format!(
+                    "升级中断后 {} 发生变化，文件已保留。请将其移出库目录再重试。",
+                    path.display()
+                ));
+            }
+            record(db, id, &pending.name, body)?;
+            return Ok(journal);
+        }
+        // Interrupted before the move. Only the journal needs replacing.
+        fs::remove_file(&journal).map_err(|e| e.to_string())?;
+    }
+    let name = staged(root, body, |tmp| {
+        publish_new(db, root, title, tmp, Some((&journal, sha(body))))
+    })?;
+    record(db, id, &name, body)?;
+    Ok(journal)
 }
 
 pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
@@ -299,6 +373,7 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
     backup_sqlite(db, &snapshot)?;
     // The v1 snapshot and original flat assets remain together. A failed
     // migration leaves v1 authoritative. Retry never overwrites an orphan.
+    let mut journals = Vec::new();
     write(db, |tx| {
         let version: u32 = tx
             .query_row("PRAGMA user_version", [], |r| r.get(0))
@@ -339,7 +414,7 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
                     )
                     .map_err(db_error)?;
                 } else {
-                    create(tx, &root, &id, &title, &body)?;
+                    journals.push(migrate_document(tx, &root, &id, &title, &body)?);
                 }
             }
         }
@@ -351,7 +426,11 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
             "旧版笔记库升级失败，原库快照位于 {}。{reason}",
             snapshot.display()
         )
-    })
+    })?;
+    for journal in journals {
+        let _ = fs::remove_file(journal);
+    }
+    Ok(())
 }
 
 fn ids(db: &Connection) -> Result<Vec<String>> {
@@ -419,8 +498,15 @@ impl Store {
         })
     }
 
+    fn read_owned(&self, id: &str) -> Result<String> {
+        let path = self.document_path(id)?;
+        let file = files::open_managed(&path)?;
+        sync::check_owner(&self.library, id, &file)?;
+        read_body(file, &path)
+    }
+
     pub(super) fn refresh_saved(&self, id: &str, strict: bool) -> Result<Option<String>> {
-        let body = match read(&self.document_path(id)?) {
+        let body = match self.read_owned(id) {
             Ok(body) => body,
             Err(_) if !strict => {
                 self.library
@@ -476,7 +562,7 @@ impl Store {
 
     pub(super) fn read_saved(&self, note: &mut Note) -> Result<()> {
         if self.local.is_none() {
-            note.body = read(&self.document_path(&note.id)?)?;
+            note.body = self.read_owned(&note.id)?;
         } else {
             note.body = self.refresh_saved(&note.id, true)?.ok_or("笔记不可用")?;
         }
@@ -542,7 +628,9 @@ impl Store {
                     [&id], |r|r.get(0)).map_err(|_|format!("备份期间文件消失（{name}），请重试"))?;
                 files::transfer(cached.as_bytes(), &mut out)
             } else {
-                files::transfer(files::open_managed(&original)?, &mut out)
+                let input = files::open_managed(&original)?;
+                sync::check_owner(&index.library, &id, &input)?;
+                files::transfer(input, &mut out)
             }.map_err(|e| e.to_string())?;
             out.sync_all().map_err(|e| e.to_string())?;
             drop(out);

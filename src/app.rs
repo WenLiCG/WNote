@@ -4,6 +4,7 @@ use crate::{
     platform::{self, Platform},
     store::{Note, Store, Summary, Tag},
 };
+use antheia_io::Eol;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
@@ -210,6 +211,7 @@ struct Notebook {
     notes: Vec<Summary>,
     tags: Vec<Tag>,
     note: Option<Note>,
+    note_eol: Eol,
     editor: Editor,
     readonly: bool,
     missing: bool,
@@ -268,6 +270,7 @@ impl Notebook {
             notes,
             tags,
             note: None,
+            note_eol: Eol::Lf,
             editor: Editor::new("", None),
             readonly: true,
             missing: false,
@@ -298,6 +301,7 @@ impl Notebook {
     }
     fn refresh(&mut self) -> R {
         self.notes = self.store.notes()?;
+        self.chrome.note_selection.needs_sync = true;
         self.tags = self.store.tags()?;
         if self.scope == Scope::Missing && !self.notes.iter().any(|n| n.unavailable && !n.deleted) {
             self.scope = Scope::All;
@@ -312,11 +316,18 @@ impl Notebook {
             && let Some(n) = self.notes.iter().find(|n| n.id == note.id)
         {
             note.tags = n.tags.clone();
+            if !n.dirty || note.title == note.saved_title {
+                note.saved_title.clone_from(&n.title);
+            }
             note.title = n.title.clone();
         }
         Ok(())
     }
     fn load_current(&mut self) {
+        self.chrome.note_selection.clear();
+        self.load_page(true);
+    }
+    fn load_page(&mut self, focus: bool) {
         self.chrome.hex_grid = false;
         self.note = None;
         self.readonly = false;
@@ -336,8 +347,13 @@ impl Notebook {
                 page.title = note.title.clone();
                 self.readonly = note.deleted;
                 let text = std::mem::take(&mut note.body);
+                self.note_eol = Eol::detect(&text);
                 self.note = Some(note);
-                text
+                if text.contains('\r') {
+                    Eol::normalize(&text)
+                } else {
+                    text
+                }
             })
         } else {
             page.external_contents(&self.root).map(|(text, readonly)| {
@@ -363,8 +379,19 @@ impl Notebook {
             v.y,
         );
         editor.mark_saved();
-        editor.focus();
+        if focus {
+            editor.focus();
+        }
         self.editor = editor;
+    }
+    // Markdown drafts, conflict digests and saved files all use disk line endings.
+    // Selection, layout and undo use the editor's LF-only byte offsets.
+    fn note_body(editor: &Editor, eol: Eol) -> String {
+        let text = editor.text();
+        match eol {
+            Eol::Lf => text,
+            Eol::Crlf => eol.apply(&text).into_owned(),
+        }
     }
     fn ready(&self) -> R {
         if self.editor.composing() {
@@ -397,7 +424,7 @@ impl Notebook {
         let changed = self.editor.dirty() && !self.readonly;
         if changed {
             if let Some(n) = &mut self.note {
-                n.body = self.editor.text();
+                n.body = Self::note_body(&self.editor, self.note_eol);
                 self.store.draft(n)?;
                 n.body = String::new();
                 n.dirty = true;
@@ -477,7 +504,7 @@ impl Notebook {
             return Ok(());
         }
         if let Some(n) = &mut self.note {
-            n.body = self.editor.text();
+            n.body = Self::note_body(&self.editor, self.note_eol);
             self.store.save_current(n)?;
             n.body = String::new();
             n.dirty = false;
@@ -603,7 +630,7 @@ impl Notebook {
             let mut n = self.note.clone().ok_or("请选择库内笔记")?;
             n.title = title;
             n.tags = tags;
-            n.body = self.editor.text();
+            n.body = Self::note_body(&self.editor, self.note_eol);
             self.store.draft(&n)?;
             n.body = String::new();
             n.dirty = true;

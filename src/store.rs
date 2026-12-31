@@ -80,12 +80,24 @@ const SESSION_SCHEMA: &str = "
 pub struct Note {
     pub id: String,
     pub title: String,
+    pub saved_title: String,
     pub body: String,
     pub tags: Vec<String>,
     pub dirty: bool,
     pub deleted: bool,
     pub rev: i64,
     pub base: Option<[u8; 32]>,
+}
+
+impl Note {
+    // A directory scan can rename the saved file while the close dialog is open.
+    fn title_for<'a>(&'a self, current: &'a str) -> &'a str {
+        if self.title == self.saved_title {
+            current
+        } else {
+            &self.title
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -274,12 +286,15 @@ impl Store {
         let mut note = tx
             .query_row(
                 "SELECT title, CASE WHEN draft OR ?2 THEN body ELSE '' END, draft,
-                    deleted_at IS NOT NULL, rev FROM effective WHERE id=?1",
+                    deleted_at IS NOT NULL, rev,
+                    (SELECT title FROM documents WHERE note_id=?1 AND draft=0)
+                 FROM effective WHERE id=?1",
                 params![id, self.root.is_none()],
                 |r| {
                     Ok(Note {
                         id: id.to_owned(),
                         title: r.get(0)?,
+                        saved_title: r.get(5)?,
                         body: r.get(1)?,
                         dirty: r.get(2)?,
                         deleted: r.get(3)?,
@@ -322,14 +337,24 @@ impl Store {
     /// Keep the saved body and its links intact until an explicit save.
     pub fn draft(&self, note: &Note) -> Result<()> {
         write(&self.library, |tx| {
-            let current: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM notes WHERE id=?1 AND rev=?2 AND deleted_at IS NULL)",
-                params![note.id, note.rev], |r| r.get(0),
-            ).map_err(db_error)?;
-            if !current {
-                return Err("笔记已被修改或移入回收站，草稿未覆盖".into());
-            }
-            put_document(tx, &note.id, true, &note.title, &note.body, &note.tags)?;
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT d.title FROM notes n JOIN documents d ON d.note_id=n.id AND d.draft=0
+                 WHERE n.id=?1 AND n.rev=?2 AND n.deleted_at IS NULL",
+                    params![note.id, note.rev],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_error)?;
+            let current = current.ok_or("笔记已被修改或移入回收站，草稿未覆盖")?;
+            put_document(
+                tx,
+                &note.id,
+                true,
+                note.title_for(&current),
+                &note.body,
+                &note.tags,
+            )?;
             tx.execute(
                 "UPDATE markdown SET draft_base=coalesce(draft_base,?2,digest) WHERE note_id=?1",
                 params![note.id, note.base.as_ref().map(|b| &b[..])],
@@ -341,15 +366,22 @@ impl Store {
 
     pub fn save_current(&self, note: &mut Note) -> Result<()> {
         use sha2::{Digest, Sha256};
-        note.rev = self.save(note)?;
+        note.title = self.commit_note(note)?;
+        note.saved_title.clone_from(&note.title);
+        note.rev += 1;
         if self.root.is_some() {
             note.base = Some(Sha256::digest(note.body.as_bytes()).into());
         }
         Ok(())
     }
 
-    pub fn save(&self, note: &Note) -> Result<i64> {
-        let old = write(&self.library, |tx| {
+    #[cfg(test)]
+    fn save(&self, note: &Note) -> Result<i64> {
+        self.commit_note(note).map(|_| note.rev + 1)
+    }
+
+    fn commit_note(&self, note: &Note) -> Result<String> {
+        let (old, title) = write(&self.library, |tx| {
             let changed = tx
                 .execute(
                     "UPDATE notes SET rev=rev+1 WHERE id=?1 AND rev=?2 AND deleted_at IS NULL",
@@ -366,17 +398,24 @@ impl Store {
                     |r| r.get(0),
                 )
                 .map_err(db_error)?;
-            put_document(tx, &note.id, false, &note.title, &note.body, &note.tags)?;
-            delete_draft(tx, &note.id)?;
-            match &self.root {
-                Some(root) => markdown::save(tx, root, note, &previous_title),
-                None => Ok(None),
+            let title = note.title_for(&previous_title);
+            if previous_title != note.saved_title && title != previous_title {
+                return Err(
+                    "文件名与笔记标题均有改动，已保留草稿。请重新打开笔记核对标题后保存。".into(),
+                );
             }
+            put_document(tx, &note.id, false, title, &note.body, &note.tags)?;
+            delete_draft(tx, &note.id)?;
+            let old = match &self.root {
+                Some(root) => markdown::save(tx, root, note, &previous_title, title)?,
+                None => None,
+            };
+            Ok((old, title.to_owned()))
         })?;
         if let Some(old) = old {
             old.remove();
         }
-        Ok(note.rev + 1)
+        Ok(title)
     }
 
     pub fn discard(&self, id: &str) -> Result<()> {

@@ -27,6 +27,7 @@ pub(crate) fn fonts() -> Fonts {
 pub(crate) struct Editor {
     doc: DocEditor,
     appearance: Option<bool>,
+    saved_state: u64,
 }
 
 // Expose just the selected editing operations, never DocEditor::save.
@@ -44,6 +45,7 @@ impl Editor {
         // Otherwise Antheia interprets Ctrl+Shift+B as a request to bold the selection.
         doc.passthrough.push(cpui::Shortcut::command('b').shift());
         Self {
+            saved_state: doc.engine.buffer().history_state(),
             doc,
             appearance: None,
         }
@@ -119,7 +121,12 @@ impl Editor {
     }
 
     pub fn dirty(&self) -> bool {
-        self.doc.dirty()
+        self.saved_state != self.doc.engine.buffer().history_state()
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.doc.mark_saved();
+        self.saved_state = self.doc.engine.buffer().history_state();
     }
 
     pub fn text(&self) -> String {
@@ -135,7 +142,7 @@ impl Editor {
     }
 
     commands! {
-        mark_saved(), focus(), select_range(range: Range<usize>), jump_to(at: usize),
+        focus(), select_range(range: Range<usize>), jump_to(at: usize),
         copy(), paste(), cut(), undo(), redo(), select_all(), insert(text: &str),
         format(mark: Mark), toggle_line_prefix(prefix: &str), set_heading(level: u8),
     }
@@ -171,6 +178,143 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ime_cancel_restores_selection_and_redo_commit_becomes_one_step() {
+        let mut editor = Editor::new("a中c", None);
+        editor.restore(4, 1, 0.);
+        editor.insert("old");
+        editor.undo();
+        assert!(!editor.dirty());
+        for cancel in [true, false] {
+            let ed = editor.raw();
+            for pinyin in ["n", "ni", "ni'h", "ni'hao"] {
+                ed.ime.set_marked(&mut ed.engine, None, pinyin, Some(1..1));
+            }
+            if cancel {
+                ed.ime.set_marked(&mut ed.engine, None, "", None);
+                ed.ime.unmark(&ed.engine);
+                assert_eq!(editor.text(), "a中c");
+                assert_eq!(editor.position(), (4, 1, 0.));
+                assert!(!editor.dirty());
+                editor.redo();
+                assert_eq!(editor.text(), "aoldc");
+            } else {
+                ed.ime.commit(&mut ed.engine, None, "你好", ed.typing);
+                assert_eq!(editor.text(), "a你好c");
+                assert!(editor.dirty());
+            }
+            editor.undo();
+            assert_eq!(editor.text(), "a中c");
+            assert_eq!(editor.position(), (4, 1, 0.));
+            assert!(!editor.dirty());
+        }
+        editor.redo();
+        assert_eq!(editor.text(), "a你好c");
+    }
+
+    #[test]
+    fn ime_does_not_merge_with_adjacent_typing() {
+        let mut editor = Editor::new("", None);
+        editor.insert("a");
+        let ed = editor.raw();
+        ed.ime.set_marked(&mut ed.engine, None, "ni", None);
+        ed.ime.commit(&mut ed.engine, None, "你", ed.typing);
+        editor.insert("b");
+        for expected in ["a你", "a", ""] {
+            editor.undo();
+            assert_eq!(editor.text(), expected);
+        }
+        for expected in ["a", "a你", "a你b"] {
+            editor.redo();
+            assert_eq!(editor.text(), expected);
+        }
+    }
+
+    #[test]
+    fn input_and_paste_follow_their_order_within_a_frame() {
+        struct Host(Editor);
+        impl cpui::App for Host {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                self.0.show(ui, false);
+                if self.0.take_paste() {
+                    // Stand in for a host choosing an image over clipboard text.
+                    self.0.insert("IMG");
+                }
+            }
+            fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+                self.0.paint(frame, rect);
+            }
+        }
+        use cpui::{Context, Key, Offscreen, Shortcut};
+        let mut host = Host(Editor::new("a", None));
+        host.0.restore(1, 1, 0.);
+        host.0.focus();
+        let mut ctx = Context::new(crate::winc::theme(false));
+        let mut target = Offscreen::with_fonts(500., 300., 1., &fonts().font_set()).unwrap();
+        for _ in 0..3 {
+            ctx.frame(&mut target, &mut host);
+        }
+        let backspace = Shortcut::new(Key::Backspace);
+        ctx.input.text.push('x');
+        ctx.input.push_shortcut(backspace);
+        ctx.input.text.push('y');
+        ctx.input.push_shortcut(backspace);
+        ctx.input.text.push('z');
+        ctx.frame(&mut target, &mut host);
+        assert_eq!(host.0.text(), "az");
+        ctx.input.text.push('前');
+        ctx.input.push_shortcut(Shortcut::command('v'));
+        ctx.input.push_paste_text("clipboard");
+        ctx.input.push_shortcut(backspace);
+        ctx.input.text.push('后');
+        for _ in 0..2 {
+            ctx.frame(&mut target, &mut host);
+        }
+        assert_eq!(host.0.text(), "az前IM后");
+        ctx.input.push_shortcut(Shortcut::command('v').shift());
+        ctx.input.push_paste_text("纯文本");
+        ctx.frame(&mut target, &mut host);
+        assert_eq!(host.0.text(), "az前IM后纯文本");
+        host.0.restore(2, 1, 0.);
+        host.0.mark_saved();
+        ctx.input.preedit.push('n');
+        ctx.frame(&mut target, &mut host);
+        assert!(host.0.composing());
+        ctx.input.preedit.clear();
+        ctx.input.push_shortcut(backspace);
+        ctx.frame(&mut target, &mut host);
+        assert_eq!(host.0.text(), "az前IM后纯文本");
+        assert_eq!(host.0.position(), (2, 1, 0.));
+        assert!(!host.0.dirty());
+
+        let end = host.0.text().len();
+        host.0.restore(end, end, 0.);
+        for shortcut in [
+            Shortcut::command('v').shift(),
+            Shortcut::new(Key::Insert).shift(),
+        ] {
+            let before = host.0.text();
+            ctx.input.push_shortcut(shortcut);
+            ctx.input.push_paste_text("(");
+            ctx.frame(&mut target, &mut host);
+            assert_eq!(host.0.text(), format!("{before}("));
+        }
+        for clipboard in ["剪贴板", ""] {
+            let before = host.0.text();
+            ctx.input.text.push('前');
+            ctx.input.push_shortcut(Shortcut::command('v'));
+            ctx.input.push_paste_text(clipboard);
+            // A direct IME commit adds no shortcut after the paste.
+            ctx.input.text.push_str("上屏");
+            ctx.frame(&mut target, &mut host);
+            assert_eq!(host.0.text(), format!("{before}前IMG上屏"));
+        }
+        let before = host.0.text();
+        ctx.input.text.push('(');
+        ctx.frame(&mut target, &mut host);
+        assert_eq!(host.0.text(), format!("{before}()"));
+    }
 
     #[test]
     fn appearance_reuses_the_theme_and_preserves_document_state() {

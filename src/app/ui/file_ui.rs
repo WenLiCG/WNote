@@ -130,7 +130,7 @@ impl Notebook {
             self.panel = Some(Panel::Find);
         }
         if !self.readonly && icon(ui, I::Save, "保存到原位置  Ctrl+S") {
-            self.save()?;
+            self.chrome.save_requested = true;
         }
         if self.chrome.hex_grid != grid {
             if grid {

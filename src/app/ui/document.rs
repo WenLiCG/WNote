@@ -298,7 +298,7 @@ impl Notebook {
             self.toggle_source();
         }
         if !self.readonly && icon(ui, I::Save, "保存  Ctrl+S") {
-            self.save_or_resolve()?;
+            self.chrome.save_requested = true;
         }
         Ok(())
     }
@@ -443,11 +443,9 @@ impl Notebook {
                         self.panel = Some(panel);
                     }
                 }
-                let status = if let Some((_, s)) = self
-                    .toast
-                    .as_ref()
-                    .filter(|(t, _)| t.elapsed() < Duration::from_secs(3))
-                {
+                let status = if let Some((_, s)) = self.toast.as_ref().filter(|(t, s)| {
+                    t.elapsed() < Duration::from_secs(3) && !(s == "已保存" && self.dirty())
+                }) {
                     ui.request_repaint_after(Duration::from_secs(1));
                     s.as_str()
                 } else if self.directory.checking {

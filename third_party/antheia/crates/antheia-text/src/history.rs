@@ -1,3 +1,4 @@
+//! Modified by WNote 2026-12-31. Preserve redo across cancelled IME previews.
 //! 撤销历史：按「同类、相邻、小步」合并，内存与改动量成正比，与文档大小无关。
 
 use crate::{Edit, Selection};
@@ -45,7 +46,22 @@ pub struct History {
     next_state: u64,
 }
 
+/// The redo branch an input method temporarily displaces while composing.
+#[derive(Debug)]
+pub struct RedoBranch(Vec<Committed>);
+
 impl History {
+    /// Isolate a preview from the preceding word without cloning the edit log.
+    pub fn begin_preview(&mut self) -> RedoBranch {
+        self.seal();
+        RedoBranch(std::mem::take(&mut self.undone))
+    }
+
+    /// Called after undoing the preview, before typing its replacement.
+    pub fn restore_redo(&mut self, branch: RedoBranch) {
+        self.undone = branch.0;
+    }
+
     /// Stable token for the currently selected undo-history state.
     ///
     /// The token changes for every committed edit, undo, and redo. It lets higher

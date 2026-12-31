@@ -208,28 +208,17 @@ impl Engine {
             .set_selection(Selection::caret(history.pending.caret));
     }
 
-    /// Undo back to a history token without creating a new edit. Used when an
-    /// IME reports that its composition was cancelled.
-    pub(crate) fn undo_to_history_state(&mut self, target: u64) -> bool {
-        for _ in 0..1024 {
-            if self.buffer.history().state_id() == target {
-                return true;
-            }
-            if self.undo().is_none() {
-                return false;
-            }
-        }
-        false
-    }
-
+    // Modified by WNote 2026-12-31. Restore the original selection and
+    // paragraph after undoing the one provisional composition edit.
     pub(crate) fn restore_ime_transient(
         &mut self,
         selection: Selection,
         pending: Option<PendingParagraph>,
+        phantom: Option<usize>,
     ) {
         self.pending_history = None;
         self.pending_paragraph = pending;
-        self.phantom = None;
+        self.phantom = phantom;
         self.armed = None;
         self.buffer_mut().set_selection(selection);
     }

@@ -828,11 +828,22 @@ pub struct Input {
     pub(crate) wheel_control: bool,
     /// The keys added with [`push_key`](Input::push_key), each with the length `text` had then.
     key_text: Vec<(Key, usize)>,
+    // Modified by WNote 2026-12-31. Custom editors consume shortcuts, so hold
+    // those together with their editing keys and text across successive passes.
+    shortcut_offsets: Vec<ShortcutOffset>,
+    held_shortcuts: Vec<(Shortcut, ShortcutOffset)>,
     /// Text and keys held back for a later pass, as in `text` and `key_text`.
     held_text: String,
     held_keys: Vec<(Key, usize)>,
     /// The current keyboard input held while a programmatic focus request is validated.
     held_focus: HeldFocusInput,
+}
+
+#[derive(Debug)]
+struct ShortcutOffset {
+    keys: usize,
+    text: usize,
+    paste_end: Option<usize>,
 }
 
 #[derive(Debug, Default)]
@@ -901,6 +912,11 @@ impl Input {
     /// assert_eq!(ctx.input.keys, [Key::Undo]);
     /// ```
     pub fn push_shortcut(&mut self, shortcut: Shortcut) {
+        self.shortcut_offsets.push(ShortcutOffset {
+            keys: self.key_text.len(),
+            text: self.text.len(),
+            paste_end: None,
+        });
         self.shortcuts.push(shortcut);
         if shortcut.pastes() {
             return;
@@ -910,6 +926,18 @@ impl Input {
             if key == Key::Space {
                 self.text.push(' ');
             }
+        }
+    }
+
+    /// Adds the clipboard text immediately after a paste shortcut. Use an empty
+    /// string for an image-only paste. An IME commit may follow without any key.
+    pub fn push_paste_text(&mut self, text: &str) {
+        self.text.push_str(text);
+        if self.shortcuts.len() == self.shortcut_offsets.len()
+            && self.shortcuts.last().is_some_and(|s| s.pastes())
+            && let Some(offset) = self.shortcut_offsets.last_mut()
+        {
+            offset.paste_end = Some(self.text.len());
         }
     }
 
@@ -925,11 +953,64 @@ impl Input {
             let next = (later.iter().find(|&&(k, _)| k != Key::Space)).map_or(text.len(), |k| k.1);
             next > at || (key == Key::Tab && (!later.is_empty() || at < text.len()))
         });
-        let Some(n) = split else {
+        // A pass delivers text followed by its command. Isolate a paste since
+        // the host may substitute an image for the clipboard text. Shortcuts
+        // pushed directly have no timestamps; leave those on the original pass.
+        let timed = self.shortcut_offsets.len() == self.shortcuts.len();
+        let keys = split.map(|n| {
+            let end = if timed {
+                self.shortcut_offsets.partition_point(|p| p.keys <= n)
+            } else {
+                self.shortcuts.len()
+            };
+            (n + 1, recorded[n].1, end)
+        });
+        let command = self.shortcuts.iter().enumerate().find_map(|(i, &s)| {
+            if !timed {
+                return None;
+            }
+            let offset = &self.shortcut_offsets[i];
+            let (k, at) = (offset.keys, offset.text);
+            if s.pastes() {
+                if i != 0 || at != 0 || k != 0 {
+                    return Some((k, at, i));
+                }
+                if let Some(end) = offset.paste_end
+                    && end < text.len()
+                {
+                    return Some((0, end, 1));
+                }
+                return self
+                    .shortcut_offsets
+                    .get(i + 1)
+                    .map(|p| (p.keys, p.text, i + 1));
+            }
+            if s.types_text() || s.editing() == Some(Key::Space) {
+                return None;
+            }
+            (i + 1 < self.shortcuts.len() || at < text.len()).then_some((
+                k + usize::from(s.editing().is_some()),
+                at,
+                i + 1,
+            ))
+        });
+        let Some((keep, at, end)) = keys.into_iter().chain(command).min() else {
             return;
         };
-        let at = self.key_text[n].1;
-        let later = &self.key_text[n + 1..];
+        if timed {
+            self.held_shortcuts.extend(
+                self.shortcuts
+                    .drain(end..)
+                    .zip(self.shortcut_offsets.drain(end..))
+                    .map(|(s, mut p)| {
+                        p.keys -= keep;
+                        p.text -= at;
+                        p.paste_end = p.paste_end.map(|end| end - at);
+                        (s, p)
+                    }),
+            );
+        }
+        let later = &self.key_text[keep..];
         // The held keys are the last of `keys` that match them; keys pushed directly stay.
         let mut end = self.keys.len();
         for &(key, _) in later.iter().rev() {
@@ -940,7 +1021,7 @@ impl Input {
         }
         self.held_keys
             .extend(later.iter().map(|&(key, from)| (key, from - at)));
-        self.key_text.truncate(n + 1);
+        self.key_text.truncate(keep);
         self.held_text.push_str(&self.text[at..]);
         self.text.truncate(at);
     }
@@ -970,7 +1051,10 @@ impl Input {
     }
 
     pub(crate) fn has_held(&self) -> bool {
-        self.has_held_focus() || !self.held_text.is_empty() || !self.held_keys.is_empty()
+        self.has_held_focus()
+            || !self.held_text.is_empty()
+            || !self.held_keys.is_empty()
+            || !self.held_shortcuts.is_empty()
     }
 
     pub(crate) fn has_held_focus(&self) -> bool {
@@ -1024,8 +1108,13 @@ impl Input {
             self.held_focus.phase = FocusInputPhase::Replaying;
             return true;
         }
-        if self.held_text.is_empty() && self.held_keys.is_empty() {
+        if self.held_text.is_empty() && self.held_keys.is_empty() && self.held_shortcuts.is_empty()
+        {
             return false;
+        }
+        for (s, offset) in self.held_shortcuts.drain(..) {
+            self.shortcuts.push(s);
+            self.shortcut_offsets.push(offset);
         }
         std::mem::swap(&mut self.text, &mut self.held_text);
         std::mem::swap(&mut self.key_text, &mut self.held_keys);
@@ -1060,6 +1149,7 @@ impl Input {
         (self.file_dialog, self.file_dialog_unavailable) = (None, None);
         self.drag_ended = None;
         self.shortcuts.clear();
+        self.shortcut_offsets.clear();
         self.text.clear();
     }
 

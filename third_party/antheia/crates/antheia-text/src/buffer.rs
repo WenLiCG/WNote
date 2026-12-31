@@ -89,6 +89,12 @@ impl Buffer {
         &mut self.history
     }
 
+    /// Modified by WNote 2026-12-31. Unlike generation, this identity is restored
+    /// when an IME preview is cancelled or an edit is undone.
+    pub fn history_state(&self) -> u64 {
+        self.history.state_id()
+    }
+
     /// 应用事务并记入撤销历史；`kind` 决定能否与上一步合并。无效事务不改变正文或历史。
     pub fn apply(&mut self, tx: Transaction, kind: EditKind) -> Option<Applied> {
         self.try_apply(tx, kind).ok().flatten()

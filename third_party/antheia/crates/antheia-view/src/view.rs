@@ -1,4 +1,4 @@
-//! 超过 500 行：DocEditor 的绘制、鼠标交互与视图更新共用完整帧布局数据。
+//! Modified by WNote 2026-12-31. Consume text before the command that follows it.
 //! 超过 500 行：DocEditor 的绘制、鼠标交互与视图更新共用完整帧布局数据。
 //! 在绘制时把可见块画到帧上。光标、选区和输入法候选窗读同一份排版结果。
 
@@ -47,27 +47,35 @@ impl DocEditor {
         if resp.focused() && !self.modal {
             let keys: Vec<cpui::Shortcut> = ui.input().shortcuts.clone();
             let composing = !ui.input().preedit.is_empty();
+            let cancelling =
+                self.ime.marked().is_some() && !composing && ui.input().text.is_empty();
+            // CPUI holds text following a command for the next pass. Ctrl+V
+            // delegates to the host for images; Ctrl+Shift+V keeps plain text.
+            let pasting = keys.iter().any(|s| {
+                (s.mods.ctrl || s.mods.cmd) && !s.mods.shift && s.key == cpui::KeyCode::Char('v')
+            });
+            if !self.engine.readonly && !pasting {
+                self.take_text(ui, &resp);
+            }
             for s in keys {
                 // 组字时的按键归输入法；空格和不带修饰键的字符走文字通道。
                 let plain_char = matches!(
                     s.key,
                     cpui::KeyCode::Char(_) | cpui::KeyCode::Named(cpui::Key::Space)
                 ) && !(s.mods.ctrl || s.mods.cmd || s.mods.alt);
-                if composing || plain_char {
+                // The key dismissing the candidate list must not delete or
+                // collapse the selection that cancellation just restored.
+                let cancel_key = cancelling
+                    && matches!(
+                        s.key,
+                        cpui::KeyCode::Named(cpui::Key::Escape | cpui::Key::Backspace)
+                    );
+                if composing || plain_char || cancel_key {
                     continue;
                 }
                 if self.passes(s) || !self.on_key(s) {
                     rest.push(s);
                 }
-            }
-            // Ctrl+V 时 cpui 把剪贴板文字当键入送来；粘贴由外壳按剪贴板内容另行处理。
-            let pasting = ui
-                .input()
-                .shortcuts
-                .iter()
-                .any(|s| (s.mods.ctrl || s.mods.cmd) && s.key == cpui::KeyCode::Char('v'));
-            if !self.engine.readonly && !pasting {
-                self.take_text(ui, &resp);
             }
         } else {
             rest = ui.input().shortcuts.clone();
@@ -129,11 +137,17 @@ impl DocEditor {
             ime.preedit().to_string(),
             ime.preedit_cursor(),
         );
-        let typing = self.typing;
         let mut changed = false;
         if !text.is_empty() {
-            self.ime
-                .commit(&mut self.engine, None, &text.replace("\r\n", "\n"), typing);
+            let text = text.replace("\r\n", "\n");
+            // Like DocEditor::paste, skip typing assists for literal clipboard
+            // text. Replacing an active composition already uses a literal edit.
+            if ime.pasted() && self.ime.marked().is_none() {
+                self.ime.forget();
+                self.engine.insert_text(&text);
+            } else {
+                self.ime.commit(&mut self.engine, None, &text, self.typing);
+            }
             self.preedit.clear();
             changed = true;
         }

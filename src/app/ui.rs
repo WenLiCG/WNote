@@ -40,6 +40,7 @@ enum Pane {
 
 #[derive(Default)]
 pub(super) struct Workspace {
+    pub(super) note_selection: sidebar::NoteSelection,
     pane: Pane,
     pub(super) hex_grid: bool,
     strip: tabs::Strip,
@@ -47,6 +48,7 @@ pub(super) struct Workspace {
     visits: Vec<String>,
     cursor: usize,
     focus_search: bool,
+    save_requested: bool,
     title_required: bool,
     folded: bool,
 }
@@ -154,6 +156,7 @@ impl Notebook {
             ui.request_repaint_after(Duration::from_millis(16));
         }
         let mut action = None;
+        self.chrome.save_requested = false;
         let panel = self.panel.clone();
         let has_panel = panel.is_some();
         if panel.is_none() {
@@ -188,6 +191,12 @@ impl Notebook {
                 self.find_next();
             }
             for key in ui.input().shortcuts.clone() {
+                // The editor consumes text (including an IME result) later in this frame.
+                // Save before switching tabs, but only after that input is visible.
+                if key.mods.ctrl && !key.mods.alt && matches!(key.key, KeyCode::Char('s' | 'S')) {
+                    self.chrome.save_requested = ui.input().preedit.is_empty();
+                    continue;
+                }
                 if self.editor.composing() {
                     continue;
                 }
@@ -225,7 +234,6 @@ impl Notebook {
                         }
                         'n' => self.compose(),
                         'f' if self.page().is_some() => self.panel = Some(Panel::Find),
-                        's' => self.save_or_resolve()?,
                         'q' => self.quit = true,
                         'w' if self.page().is_some() => {
                             action = Some(Action::Close(self.session.active))
@@ -279,9 +287,15 @@ impl Notebook {
                 self.status(ui);
                 Ok(())
             })?;
+        if self.chrome.save_requested && !self.editor.composing() {
+            self.save_or_resolve()?;
+            ui.request_repaint();
+        }
         if let Some(panel) = panel {
             self.dialog(ui, panel)?;
-        } else if let Some(a) = action {
+        } else if let Some(a) = action
+            && self.panel.is_none()
+        {
             self.perform(a)?;
             ui.request_repaint();
         }

@@ -13,7 +13,8 @@ mod selection;
 
 pub use buffer::{Applied, Buffer};
 pub use edit::{Edit, Transaction, TransactionError};
-pub use history::{EditKind, History};
+// Modified by WNote 2026-12-31. Allow the engine to suspend a redo branch.
+pub use history::{EditKind, History, RedoBranch};
 pub use selection::Selection;
 
 #[cfg(test)]

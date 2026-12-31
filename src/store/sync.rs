@@ -49,7 +49,7 @@ impl From<&fs::Metadata> for Stamp {
 // A file index may be reused. Include volume and creation time, and never
 // infer a rename solely from two documents having the same contents.
 #[cfg(windows)]
-fn identity(file: &File) -> Option<Vec<u8>> {
+pub(super) fn identity(file: &File) -> Option<Vec<u8>> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -77,7 +77,7 @@ fn identity(file: &File) -> Option<Vec<u8>> {
 }
 
 #[cfg(not(windows))]
-fn identity(_: &File) -> Option<Vec<u8>> {
+pub(super) fn identity(_: &File) -> Option<Vec<u8>> {
     None
 }
 
@@ -89,36 +89,240 @@ struct Tracked {
     identity: Option<Vec<u8>>,
 }
 
-fn mappings(db: &Connection) -> Result<HashMap<String, Tracked>> {
-    // Ancillary index, rebuilt on the first background pass of older v2 libraries.
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS file_identity (
-        note_id TEXT PRIMARY KEY NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
-        identity BLOB NOT NULL
-    )",
-    )
-    .map_err(db_error)?;
-    db.prepare(
-        "SELECT m.name,m.note_id,m.digest,m.unavailable,f.identity
-        FROM markdown m LEFT JOIN file_identity f ON f.note_id=m.note_id",
+// Older v2 libraries have no identity index until their first background scan.
+// Reading or merging a library must never initialize the index as a side effect.
+fn has_index(db: &Connection) -> Result<bool> {
+    db.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_identity')",
     )
     .map_err(db_error)?
-    .query_map([], |r| {
-        let name: String = r.get(0)?;
-        Ok((
-            name.to_ascii_lowercase(),
-            Tracked {
-                name,
-                id: r.get(1)?,
-                digest: r.get(2)?,
-                unavailable: r.get(3)?,
-                identity: r.get(4)?,
-            },
-        ))
-    })
-    .map_err(db_error)?
-    .collect::<rusqlite::Result<_>>()
+    .query_row([], |r| r.get(0))
     .map_err(db_error)
+}
+
+const RECHECK: &str = "文件归属已变化，请按 F5 核对笔记库后重试。";
+
+// The first 12 bytes are volume + file index. NTFS can transfer a recently
+// vacated name's creation time to the incoming file. Accept that timestamp
+// only if it is the one previously recorded at this exact destination.
+const FILE_KEY: usize = 12;
+
+// A successful publish may change the file index before the next watcher
+// notification. A transient lock must not turn a completed save into a failure.
+pub(super) fn remember_published(db: &Connection, id: &str, path: &Path) -> Result<()> {
+    if !has_index(db)? {
+        return Ok(());
+    }
+    if let Some(key) = files::open_managed(path)
+        .ok()
+        .and_then(|file| identity(&file))
+    {
+        db.execute(
+            "INSERT INTO file_identity(note_id,identity) VALUES(?1,?2)
+             ON CONFLICT(note_id) DO UPDATE SET identity=excluded.identity",
+            params![id, key],
+        )
+        .map_err(db_error)?;
+    } else {
+        db.execute("DELETE FROM file_identity WHERE note_id=?1", [id])
+            .map_err(db_error)?;
+    }
+    Ok(())
+}
+
+// Opening a page, saving or backing up can race the watcher. Check the same
+// handle that supplies the bytes, before accepting them under the old ID.
+pub(super) fn check_owner(db: &Connection, id: &str, file: &File) -> Result<()> {
+    if let Some(key) = identity(file)
+        && has_index(db)?
+        && db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM file_identity f
+             LEFT JOIN file_identity dst ON dst.note_id=?2
+             WHERE f.note_id<>?2 AND substr(f.identity,1,12)=substr(?1,1,12)
+             AND (f.identity=?1 OR substr(dst.identity,13)=substr(?1,13)))",
+            )
+            .map_err(db_error)?
+            .query_row(params![key, id], |r| r.get::<_, bool>(0))
+            .map_err(db_error)?
+    {
+        return Err(RECHECK.into());
+    }
+    Ok(())
+}
+
+fn mappings(db: &Connection) -> Result<HashMap<String, Tracked>> {
+    let sql = if has_index(db)? {
+        "SELECT m.name,m.note_id,m.digest,m.unavailable,f.identity
+        FROM markdown m LEFT JOIN file_identity f ON f.note_id=m.note_id"
+    } else {
+        "SELECT name,note_id,digest,unavailable,NULL FROM markdown"
+    };
+    db.prepare(sql)
+        .map_err(db_error)?
+        .query_map([], |r| {
+            let name: String = r.get(0)?;
+            Ok((
+                name.to_ascii_lowercase(),
+                Tracked {
+                    name,
+                    id: r.get(1)?,
+                    digest: r.get(2)?,
+                    unavailable: r.get(3)?,
+                    identity: r.get(4)?,
+                },
+            ))
+        })
+        .map_err(db_error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(db_error)
+}
+
+fn identities(records: &HashMap<String, Tracked>) -> HashMap<&[u8], Option<&Tracked>> {
+    let mut index = HashMap::new();
+    for row in records.values() {
+        if let Some(key) = row.identity.as_ref().and_then(|v| v.get(..FILE_KEY)) {
+            index
+                .entry(key)
+                .and_modify(|v| *v = None)
+                .or_insert(Some(row));
+        }
+    }
+    index
+}
+
+fn physical_owner<'a>(
+    index: &HashMap<&[u8], Option<&'a Tracked>>,
+    dest: Option<&Tracked>,
+    physical: Option<&[u8]>,
+) -> Result<Option<&'a Tracked>> {
+    let Some(key) = physical else { return Ok(None) };
+    let Some(owner) = index.get(&key[..FILE_KEY]) else {
+        return Ok(None);
+    };
+    let owner = owner.ok_or(RECHECK)?;
+    let old_time = dest.and_then(|r| r.identity.as_ref()?.get(FILE_KEY..));
+    Ok(
+        (owner.identity.as_deref() == Some(key) || old_time == Some(&key[FILE_KEY..]))
+            .then_some(owner),
+    )
+}
+
+// Replay notifications in order. A -> B -> C followed by D -> B must leave
+// C owned by A and B by D. A file identity is stronger than a stale event.
+fn rename_hints<'a>(
+    records: &'a HashMap<String, Tracked>,
+    events: &[(String, String)],
+) -> HashMap<String, &'a Tracked> {
+    if events.is_empty() {
+        return HashMap::new();
+    }
+    let mut positions: HashMap<_, _> = records.iter().map(|(k, row)| (k.clone(), row)).collect();
+    for (old, new) in events {
+        let target = new.to_ascii_lowercase();
+        if let Some(origin) = positions.remove(&old.to_ascii_lowercase()) {
+            positions.insert(target, origin);
+        } else {
+            positions.remove(&target);
+        }
+    }
+    positions.retain(|key, row| !row.name.eq_ignore_ascii_case(key));
+    positions
+}
+
+struct Rename<'a> {
+    from: &'a Tracked,
+    name: String,
+    // Deny replacement until the mapping transaction commits.
+    _guard: File,
+}
+
+fn resolve_renames<'a>(
+    records: &'a HashMap<String, Tracked>,
+    paths: impl Iterator<Item = PathBuf>,
+    events: &[(String, String)],
+) -> Result<Vec<Rename<'a>>> {
+    let by_id = identities(records);
+    let hints = rename_hints(records, events);
+    let mut moves = Vec::new();
+    let mut claimed = HashSet::new();
+    if by_id.is_empty() && hints.is_empty() {
+        return Ok(moves);
+    }
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let key = name.to_ascii_lowercase();
+        let Ok(file) = files::open_managed(&path) else {
+            // Locked or invalid files are reported by the regular read pass.
+            continue;
+        };
+        let physical = identity(&file);
+        let matched = physical_owner(&by_id, records.get(&key), physical.as_deref())?
+            .or_else(|| hints.get(&key).copied());
+        let Some(from) = matched else { continue };
+        if !claimed.insert(&from.id) {
+            return Err(RECHECK.into());
+        }
+        if from.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        moves.push(Rename {
+            from,
+            name: name.to_owned(),
+            _guard: file,
+        });
+    }
+    Ok(moves)
+}
+
+// Merge reads the saved classification without changing the source database.
+// Unregistered files are safe to import only if they cannot be an unresolved
+// rename of a missing record (which may have been in the trash).
+pub(crate) fn source_owners(store: &Store, paths: &[PathBuf]) -> Result<HashMap<String, String>> {
+    let records = mappings(&store.library)?;
+    let moves = resolve_renames(&records, paths.iter().cloned(), &[])?;
+    let mut owners: HashMap<_, _> = records
+        .iter()
+        .map(|(key, row)| (key.clone(), row.id.clone()))
+        .collect();
+    for mv in &moves {
+        owners.remove(&mv.from.name.to_ascii_lowercase());
+    }
+    for mv in moves {
+        owners.insert(mv.name.to_ascii_lowercase(), mv.from.id.clone());
+    }
+    let mut seen = HashSet::new();
+    let mut unknown = false;
+    for path in paths {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        if let Some(id) = owners.get(&name) {
+            seen.insert(id);
+        } else {
+            unknown = true;
+        }
+    }
+    if unknown && seen.len() != records.len() {
+        return Err(
+            "源库中同时存在未登记和缺失的文件，无法确认归属。请先打开源库按 F5 核对。".into(),
+        );
+    }
+    Ok(owners)
+}
+
+impl Store {
+    // A large merge can outlive the preflight. Verify the open source, not
+    // just its name, before reading any bytes under the saved classification.
+    pub(crate) fn merge_source(&self, id: Option<&str>, path: &Path) -> Result<File> {
+        let file = files::open_managed(path)?;
+        check_owner(&self.library, id.unwrap_or_default(), &file)?;
+        Ok(file)
+    }
 }
 
 struct Snapshot {
@@ -128,7 +332,7 @@ struct Snapshot {
     identity: Option<Vec<u8>>,
 }
 
-fn read_body(path: &Path, known: impl FnOnce(Option<&Vec<u8>>) -> bool) -> io::Result<Snapshot> {
+fn read_body(path: &Path, known: bool) -> io::Result<Snapshot> {
     files::regular(path, false).map_err(io::Error::other)?;
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
@@ -147,8 +351,7 @@ fn read_body(path: &Path, known: impl FnOnce(Option<&Vec<u8>>) -> bool) -> io::R
     let mut file = opts.open(path)?;
     let meta = file.metadata()?;
     let identity = identity(&file);
-    let new = !known(identity.as_ref());
-    if !meta.is_file() || (new && meta.len() > MAX_NEW) {
+    if !meta.is_file() || (!known && meta.len() > MAX_NEW) {
         return Err(io::Error::other(
             "仅支持不超过 32 MiB 的普通 Markdown 新文件",
         ));
@@ -169,6 +372,150 @@ fn read_body(path: &Path, known: impl FnOnce(Option<&Vec<u8>>) -> bool) -> io::R
 fn still_current(tx: &Connection, tracked: &Tracked) -> Result<bool> {
     tx.query_row("SELECT EXISTS(SELECT 1 FROM markdown WHERE note_id=?1 AND name=?2 COLLATE BINARY AND digest=?3 AND unavailable=?4)",
         params![tracked.id,tracked.name,tracked.digest.as_slice(),tracked.unavailable], |r|r.get(0)).map_err(db_error)
+}
+
+fn retitle(tx: &Connection, id: &str, title: &str) -> Result<()> {
+    // A manually edited draft title has priority over the new stem.
+    tx.execute(
+        "UPDATE documents SET title=?2 WHERE note_id=?1 AND draft=1
+         AND title=(SELECT title FROM documents WHERE note_id=?1 AND draft=0)",
+        params![id, title],
+    )
+    .map_err(db_error)?;
+    tx.execute(
+        "UPDATE documents SET title=?2,updated=?3 WHERE note_id=?1 AND draft=0",
+        params![id, title, now()],
+    )
+    .map_err(db_error)?;
+    Ok(())
+}
+
+// Move only the mappings, never files or saved bodies. Free all moving names
+// together so cycles cannot depend on the directory enumeration order.
+fn apply_renames(
+    store: &Store,
+    records: &HashMap<String, Tracked>,
+    moves: &[Rename<'_>],
+    report: &mut Report,
+) -> Result<()> {
+    let moving: HashSet<_> = moves.iter().map(|mv| &mv.from.id).collect();
+    let root = store.root.as_deref().ok_or("没有本地笔记目录")?;
+    write(&store.library, |tx| {
+        for mv in moves {
+            if !still_current(tx, mv.from)? {
+                return Err(RECHECK.into());
+            }
+            tx.execute(
+                "UPDATE markdown SET name=?2 WHERE note_id=?1",
+                params![mv.from.id, new_id()],
+            )
+            .map_err(db_error)?;
+            tx.execute("DELETE FROM displaced_name WHERE note_id=?1", [&mv.from.id])
+                .map_err(db_error)?;
+        }
+        for mv in moves {
+            let name = &mv.name;
+            if let Some(old) = records.get(&name.to_ascii_lowercase())
+                && !moving.contains(&old.id)
+            {
+                // The old name is occupied by another known document. Give
+                // the displaced cache an independent, non-overwriting recovery
+                // path, and remember its first claim on the original name.
+                if !still_current(tx, old)? {
+                    return Err(RECHECK.into());
+                }
+                let stem: String = old.name[..old.name.len() - 3].chars().take(80).collect();
+                let recovery = format!("{stem}（待找回-{}）.md", new_id());
+                if files::present(&markdown::checked(root, &recovery)?)? {
+                    return Err(RECHECK.into());
+                }
+                tx.execute(
+                    "INSERT INTO displaced_name(note_id,name) VALUES(?1,?2)
+                    ON CONFLICT(note_id) DO NOTHING",
+                    params![old.id, old.name],
+                )
+                .map_err(db_error)?;
+                tx.execute(
+                    "UPDATE markdown SET name=?2,unavailable=1 WHERE note_id=?1",
+                    params![old.id, recovery],
+                )
+                .map_err(db_error)?;
+                report.changed.push(old.id.clone());
+                report.missing += 1;
+            }
+            retitle(tx, &mv.from.id, name[..name.len() - 3].trim())?;
+            tx.execute(
+                "UPDATE markdown SET name=?2 WHERE note_id=?1",
+                params![mv.from.id, name],
+            )
+            .map_err(db_error)?;
+            report.changed.push(mv.from.id.clone());
+        }
+        Ok(())
+    })
+}
+
+// When the colliding file leaves, give the missing note its original path
+// back. If both notes are missing, exchange only their vacant reservations.
+fn reclaim_displaced(store: &Store, report: &mut Report) -> Result<()> {
+    let root = store.root.as_deref().ok_or("没有本地笔记目录")?;
+    let db = &store.library;
+    let displaced = db.prepare(
+        "SELECT d.note_id,d.name,m.unavailable FROM displaced_name d JOIN markdown m USING(note_id)"
+    ).map_err(db_error)?.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))
+        .map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+    for (id, name, missing) in displaced {
+        if !missing {
+            // A manual recovery already accepted the alternate filename.
+            db.execute("DELETE FROM displaced_name WHERE note_id=?1", [&id])
+                .map_err(db_error)?;
+            continue;
+        }
+        let original = markdown::checked(root, &name)?;
+        if files::present(&original)? {
+            continue;
+        }
+        write(db, |tx| {
+            let alternate = store.document_path(&id)?;
+            if files::present(&alternate)? || files::present(&original)? {
+                return Ok(());
+            }
+            let other = store.document_id(&original)?;
+            if let Some(other) = &other {
+                let freed = tx
+                    .execute(
+                        "UPDATE markdown SET name=?2 WHERE note_id=?1 AND unavailable=1",
+                        params![other, new_id()],
+                    )
+                    .map_err(db_error)?;
+                if freed == 0 {
+                    return Ok(());
+                }
+            }
+            tx.execute(
+                "UPDATE markdown SET name=?2 WHERE note_id=?1",
+                params![id, name],
+            )
+            .map_err(db_error)?;
+            if let Some(other) = other {
+                let file = alternate
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(RECHECK)?;
+                tx.execute(
+                    "UPDATE markdown SET name=?2 WHERE note_id=?1",
+                    params![other, file],
+                )
+                .map_err(db_error)?;
+                report.changed.push(other);
+            }
+            tx.execute("DELETE FROM displaced_name WHERE note_id=?1", [&id])
+                .map_err(db_error)?;
+            report.changed.push(id);
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn mark_missing(store: &Store, row: &Tracked, report: &mut Report, absent: bool) -> Result<()> {
@@ -227,18 +574,7 @@ fn publish(
         let id = match row {
             Some(old) => {
                 if name != old.name {
-                    // A manually edited draft title has priority over the new stem.
-                    tx.execute(
-                        "UPDATE documents SET title=?2 WHERE note_id=?1 AND draft=1
-                        AND title=(SELECT title FROM documents WHERE note_id=?1 AND draft=0)",
-                        params![old.id, title],
-                    )
-                    .map_err(db_error)?;
-                    tx.execute(
-                        "UPDATE documents SET title=?2,updated=?3 WHERE note_id=?1 AND draft=0",
-                        params![old.id, title, now()],
-                    )
-                    .map_err(db_error)?;
+                    retitle(tx, &old.id, title)?;
                 }
                 if snap.hash != old.digest {
                     tx.execute(
@@ -292,7 +628,21 @@ impl Scanner {
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(report);
         }
-        let records = mappings(&store.library)?;
+        store
+            .library
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS file_identity (
+                note_id TEXT PRIMARY KEY NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                identity BLOB NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS file_identity_key ON file_identity(substr(identity,1,12));
+             CREATE TABLE IF NOT EXISTS displaced_name (
+                note_id TEXT PRIMARY KEY NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+                name TEXT NOT NULL
+             );",
+            )
+            .map_err(db_error)?;
+        let mut records = mappings(&store.library)?;
         let mut listed = HashMap::new();
         for entry in fs::read_dir(root).map_err(|e| format!("无法读取笔记库目录，{e}"))? {
             if self.cancel.load(Ordering::Relaxed) {
@@ -320,45 +670,52 @@ impl Scanner {
         let hints: HashSet<_> = names
             .iter()
             .map(|s| s.to_ascii_lowercase())
-            .chain(renames.iter().map(|(_, s)| s.to_ascii_lowercase()))
+            .chain(
+                renames
+                    .iter()
+                    .flat_map(|(a, b)| [a.to_ascii_lowercase(), b.to_ascii_lowercase()]),
+            )
             .collect();
-        let mut by_identity = HashMap::new();
-        for old in records.values() {
-            if let Some(key) = old.identity.as_ref() {
-                by_identity
-                    .entry(key)
-                    .and_modify(|r| *r = None)
-                    .or_insert(Some(old));
-            }
-        }
-        let mut paired = HashSet::new();
         let mut stamps = HashMap::new();
-        let mut remember = Vec::new();
-        for (key, (name, stamp)) in &listed {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Ok(report);
-            }
-            let direct = records.get(key);
+        listed.retain(|key, (name, stamp)| {
             if !full
-                && direct.is_some_and(|r| !r.unavailable && r.name == *name)
+                && records
+                    .get(key)
+                    .is_some_and(|r| !r.unavailable && r.name == *name)
                 && !hints.contains(key)
                 && let Some(stamp) = stamp
                 && self.previous.get(name) == Some(stamp)
             {
                 stamps.insert(name.clone(), *stamp);
-                continue;
+                return false;
             }
+            true
+        });
+        let moves = resolve_renames(
+            &records,
+            listed
+                .values()
+                .take_while(|_| !self.cancel.load(Ordering::Relaxed))
+                .map(|(name, _)| root.join(name)),
+            renames,
+        )?;
+        if self.cancel.load(Ordering::Relaxed) {
+            return Ok(report);
+        }
+        if !moves.is_empty() {
+            apply_renames(store, &records, &moves, &mut report)?;
+            drop(moves);
+            records = mappings(&store.library)?;
+        }
+        let by_identity = identities(&records);
+        let mut remember = Vec::new();
+        for (key, (name, _)) in &listed {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(report);
+            }
+            let direct = records.get(key);
             let path = root.join(name);
-            let precise = renames
-                .iter()
-                .find(|(_, new)| name.eq_ignore_ascii_case(new))
-                .and_then(|(old, _)| records.get(&old.to_ascii_lowercase()))
-                .filter(|r| !listed.contains_key(&r.name.to_ascii_lowercase()));
-            let snap = match read_body(&path, |identity| {
-                direct.is_some()
-                    || precise.is_some()
-                    || identity.is_some_and(|key| by_identity.get(key).is_some_and(Option::is_some))
-            }) {
+            let snap = match read_body(&path, direct.is_some()) {
                 Ok(snapshot) => snapshot,
                 Err(e) => {
                     report.skipped += 1;
@@ -373,36 +730,33 @@ impl Scanner {
                     continue;
                 }
             };
-            let candidate = precise.or_else(|| {
-                snap.identity
-                    .as_ref()
-                    .and_then(|ident| by_identity.get(ident).copied().flatten())
-            });
-            let old = direct.or_else(|| {
-                candidate.filter(|r| {
-                    !paired.contains(&r.id) && !listed.contains_key(&r.name.to_ascii_lowercase())
-                })
-            });
-            let id = if let Some(row) = old
+            // The file may have moved between preflight and reading. A later
+            // notification can retry, but this pass must not cross two IDs.
+            if let Some(owner) = physical_owner(&by_identity, direct, snap.identity.as_deref())?
+                && direct.is_none_or(|row| owner.id != row.id)
+            {
+                report.skipped += 1;
+                continue;
+            }
+            let id = if let Some(row) = direct
                 && !row.unavailable
                 && row.digest == snap.hash
                 && *name == row.name
             {
                 row.id.clone()
             } else {
-                let Some(id) = publish(store, &path, name, old, &snap)? else {
+                let Some(id) = publish(store, &path, name, direct, &snap)? else {
                     // Another writer just replaced or registered the path; try it
                     // again on the next notification rather than caching this read.
                     continue;
                 };
-                if old.is_none() {
+                if direct.is_none() {
                     report.added += 1;
                 }
                 report.changed.push(id.clone());
                 id
             };
-            paired.insert(id.clone());
-            if old.and_then(|r| r.identity.as_ref()) != snap.identity.as_ref() {
+            if direct.and_then(|r| r.identity.as_ref()) != snap.identity.as_ref() {
                 remember.push((id, name, snap.hash, snap.identity));
             }
             stamps.insert(name.clone(), snap.stamp);
@@ -411,7 +765,7 @@ impl Scanner {
             if self.cancel.load(Ordering::Relaxed) {
                 return Ok(report);
             }
-            if !listed.contains_key(key) && !paired.contains(&row.id) {
+            if !listed.contains_key(key) && !stamps.contains_key(&row.name) {
                 mark_missing(store, row, &mut report, true)?;
             }
         }
@@ -431,13 +785,19 @@ impl Scanner {
                         add.execute(params![id, name, digest.as_slice(), identity])
                             .map_err(db_error)?;
                     } else {
-                        tx.execute("DELETE FROM file_identity WHERE note_id=?1", [id])
+                        tx.execute("DELETE FROM file_identity WHERE note_id=?1
+                            AND EXISTS(SELECT 1 FROM markdown WHERE note_id=?1 AND name=?2 AND digest=?3)",
+                            params![id, name, digest.as_slice()])
                             .map_err(db_error)?;
                     }
                 }
                 Ok(())
             })?;
         }
+        reclaim_displaced(store, &mut report)?;
+        // One scan can both rename and update or mark missing the same ID.
+        let mut seen = HashSet::new();
+        report.changed.retain(|id| seen.insert(id.clone()));
         self.previous = stamps;
         Ok(report)
     }
@@ -510,7 +870,8 @@ impl Store {
                     )
                     .map_err(db_error)?;
                 }
-                files::move_new(tmp, &path).map_err(|e| format!("无法在原位置恢复正文，{e}"))
+                files::move_new(tmp, &path).map_err(|e| format!("无法在原位置恢复正文，{e}"))?;
+                remember_published(tx, id, &path)
             })
         })
     }
@@ -677,6 +1038,112 @@ mod tests {
     }
 
     #[test]
+    fn chained_notifications_work_before_the_first_identity_scan() -> Result<()> {
+        let temp = Sandbox::new();
+        let db = temp.open();
+        let a = db.create("A", "first", &[])?;
+        let d = db.create("D", "second", &[])?;
+        let events = [
+            ("A.md".to_owned(), "B.md".to_owned()),
+            ("B.md".to_owned(), "C.md".to_owned()),
+            ("D.md".to_owned(), "B.md".to_owned()),
+        ];
+        for (from, to) in &events {
+            fs::rename(temp.0.join(from), temp.0.join(to)).unwrap();
+        }
+        let report = Scanner::default().scan(&db, &[], &events, false)?;
+        assert_eq!((report.added, report.missing), (0, 0));
+        assert_eq!(db.document_path(&a)?, temp.0.join("C.md"));
+        assert_eq!(db.document_path(&d)?, temp.0.join("B.md"));
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn swapped_files_cannot_change_owners_before_the_scan() -> Result<()> {
+        let temp = Sandbox::new();
+        let db = temp.open();
+        let a = db.create("A", "first", &["one".into()])?;
+        let b = db.create("B", "second", &["two".into()])?;
+        let mut scanner = Scanner::default();
+        scanner.scan(&db, &[], &[], true)?;
+        let (x, y) = (db.document_path(&a)?, db.document_path(&b)?);
+        let tmp = temp.0.join("swap");
+        fs::rename(&x, &tmp).unwrap();
+        fs::rename(&y, &x).unwrap();
+        fs::rename(&tmp, &y).unwrap();
+        assert!(db.load(&a).is_err());
+        assert!(db.backup(&temp.0.join("bad.sqlite")).is_err());
+        assert_eq!(db.search("first")?, [a.as_str()]);
+        let report = scanner.scan(&db, &[], &[], true)?;
+        assert_eq!((report.added, report.missing), (0, 0));
+        assert_eq!(db.document_path(&a)?, y);
+        assert_eq!(db.document_path(&b)?, x);
+        assert_eq!(db.load(&a)?.tags, ["one"]);
+        assert_eq!(db.load(&b)?.body, "second");
+
+        // A replacement at the same path has no competing known owner.
+        fs::rename(&x, &tmp).unwrap();
+        fs::write(&x, "editor replacement").unwrap();
+        scanner.scan(&db, &[], &[], true)?;
+        assert_eq!(db.load(&b)?.body, "editor replacement");
+        assert_eq!(db.load(&b)?.tags, ["two"]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn replacing_a_note_then_immediately_renaming_it_protects_the_other_cache() -> Result<()> {
+        let temp = Sandbox::new();
+        let db = temp.open();
+        let a = db.create("A", "first", &["one".into()])?;
+        let mut scanner = Scanner::default();
+        scanner.scan(&db, &[], &[], true)?;
+        let b = db.create("B", "second", &["two".into()])?;
+        let mut edited = db.load(&a)?;
+        edited.body = "replaced".into();
+        db.save_current(&mut edited)?;
+
+        // Neither the create nor the replace has been seen by the worker.
+        let occupied = db.document_path(&b)?;
+        fs::rename(&occupied, temp.0.join("away")).unwrap();
+        fs::rename(db.document_path(&a)?, &occupied).unwrap();
+        assert!(db.load(&b).is_err());
+        assert_eq!(db.search("second")?, [b.as_str()]);
+        scanner.scan(&db, &[], &[], true)?;
+        assert_eq!(db.document_path(&a)?, occupied);
+        assert_eq!(db.load(&a)?.body, "replaced");
+        db.restore_cached(&b)?;
+        assert_eq!(db.load(&b)?.body, "second");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn occupied_name_can_recover_both_notes_without_touching_the_incoming_file() -> Result<()> {
+        let temp = Sandbox::new();
+        let db = temp.open();
+        let a = db.create("A", "first", &["one".into()])?;
+        let b = db.create("B", "second", &["two".into()])?;
+        let mut scanner = Scanner::default();
+        scanner.scan(&db, &[], &[], true)?;
+        let occupied = db.document_path(&b)?;
+        fs::rename(&occupied, temp.0.join("away")).unwrap();
+        fs::rename(db.document_path(&a)?, &occupied).unwrap();
+        assert!(db.load(&b).is_err());
+        scanner.scan(&db, &[], &[], true)?;
+        assert_eq!(db.document_path(&a)?, occupied);
+        assert_ne!(db.document_path(&b)?, occupied);
+        db.restore_cached(&b)?;
+        scanner.scan(&db, &[], &[], true)?;
+        assert_eq!(db.load(&a)?.body, "first");
+        assert_eq!(db.load(&b)?.body, "second");
+        assert_eq!(db.load(&b)?.tags, ["two"]);
+        assert_eq!(db.notes()?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn paired_rename_keeps_explicit_draft_title_and_rejects_a_stale_read() -> Result<()> {
         let temp = Sandbox::new();
         let db = temp.open();
@@ -694,7 +1161,7 @@ mod tests {
         let mut current = db.load(&id)?;
         assert_eq!(current.title, "新");
         let rows = mappings(&db.library)?;
-        let snapshot = read_body(&path, |_| true).unwrap();
+        let snapshot = read_body(&path, true).unwrap();
         current.body = "随后写入".into();
         db.save_current(&mut current)?;
         let applied = publish(&db, &path, "新.md", rows.get("新.md"), &snapshot)?;

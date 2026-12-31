@@ -183,6 +183,36 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn linked_markdown_must_be_readable_and_listed_in_the_manifest() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = Sandbox::new();
+        let root = dir.0.as_path();
+        let live = Store::open(&root.join("library.sqlite")).unwrap();
+        let path = root.join("docs/spec.md");
+        fs::create_dir(root.join("docs")).unwrap();
+        fs::write(&path, b"# spec").unwrap();
+        live.create("A", "[spec](docs/spec.md)", &[]).unwrap();
+        let dest = root.join("backup");
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(backup(&live, root, &dest).is_err());
+        assert!(!dest.exists());
+        drop(lock);
+        backup(&live, root, &dest).unwrap();
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(dest.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(
+            manifest["linked_files_sha256"]["docs/spec.md"],
+            checksum(&path).unwrap()
+        );
+        assert_eq!(fs::read(dest.join("docs/spec.md")).unwrap(), b"# spec");
+    }
+
+    #[test]
     fn full_restore_preserves_drafts_trash_and_unreferenced_assets_without_session() {
         let dir = Sandbox::new();
         let root = dir.0.as_path();

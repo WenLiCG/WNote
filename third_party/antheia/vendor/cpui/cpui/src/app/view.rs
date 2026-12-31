@@ -1568,9 +1568,9 @@ impl View {
             };
             input.push_shortcut(shortcut);
             if shortcut.pastes() {
-                if let Some(text) = platform::clipboard_text() {
-                    input.text.push_str(&text);
-                }
+                // Modified by WNote 2026-12-31. Keep a following IME commit
+                // separate even when the clipboard only contained an image.
+                input.push_paste_text(platform::clipboard_text().as_deref().unwrap_or_default());
                 return;
             }
             if shortcut.editing().is_some() {

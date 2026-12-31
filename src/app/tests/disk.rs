@@ -295,3 +295,304 @@ fn reindex_before_a_watch_event_preserves_pending_edits_and_refreshes_clean_page
     assert!(d.open().editor.text().contains("未提交的输入"));
     Ok(())
 }
+
+#[test]
+fn review_ime() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let id = nb.store.create("IME", "abc", &[])?;
+    nb.open_note(id.clone(), false)?;
+    nb.editor.select_range(1..2);
+    let ed = nb.editor.raw();
+    ed.ime.set_marked(&mut ed.engine, None, "n", None);
+    ed.ime.set_marked(&mut ed.engine, None, "ni", None);
+    ed.ime.commit(&mut ed.engine, None, "你", ed.typing);
+    assert_eq!(nb.editor.text(), "a你c");
+    nb.editor.undo();
+    nb.flush()?;
+    let after = nb.store.load(&id)?.body;
+    let mut editor = Editor::new("abc", None);
+    editor.select_range(1..2);
+    let ed = editor.raw();
+    ed.ime.set_marked(&mut ed.engine, None, "ni", None);
+    ed.ime.set_marked(&mut ed.engine, None, "", None);
+    ed.ime.unmark(&ed.engine);
+    assert_eq!((after.as_str(), editor.text().as_str()), ("abc", "abc"));
+    Ok(())
+}
+
+#[test]
+fn review_nested_md() -> R {
+    let d = Sandbox::new();
+    let other = Sandbox::new();
+    let nb = d.open();
+    let id = nb
+        .store
+        .create("A", "[spec](docs/spec.md) [txt](docs/sibling.txt)", &[])?;
+    fs::create_dir(d.0.join("docs")).unwrap();
+    fs::write(d.0.join("docs/spec.md"), "spec data").unwrap();
+    fs::write(d.0.join("docs/sibling.txt"), "txt data").unwrap();
+    let target = other.0.join("backup");
+    backup::backup(&nb.store, &d.0, &target)?;
+    let restored = Store::open_deferred(&target.join(DB))?;
+    assert_eq!(restored.load(&id)?.body, nb.store.load(&id)?.body);
+    assert_eq!(fs::read(target.join("docs/spec.md")).unwrap(), b"spec data");
+    assert_eq!(
+        fs::read(target.join("docs/sibling.txt")).unwrap(),
+        b"txt data"
+    );
+    Ok(())
+}
+
+#[test]
+fn review_name_collision() -> R {
+    let d = Sandbox::new();
+    let nb = d.open();
+    let a = nb.store.create("A", "AAA", &["tagA".into()])?;
+    let b = nb.store.create("B", "BBB", &["tagB".into()])?;
+    let path_a = d.0.join("A.md");
+    let path_b = d.0.join("B.md");
+    let mut scanner = Scanner::default();
+    scanner.scan(&nb.store, &[], &[], true)?;
+    fs::rename(&path_b, d.0.join("B.old")).unwrap();
+    scanner.scan(&nb.store, &[], &[], true)?;
+    assert!(nb.store.notes()?.iter().any(|n| n.id == b && n.unavailable));
+    fs::rename(&path_a, &path_b).unwrap();
+    scanner.scan(&nb.store, &[], &[("A.md".into(), "B.md".into())], true)?;
+    let owner = nb.store.document_id(&path_b)?.unwrap();
+    let note = nb.store.load(&owner)?;
+    assert_eq!(owner, a);
+    assert_eq!(note.body, "AAA");
+    assert_eq!(note.tags, ["tagA"]);
+    fs::rename(&path_b, d.0.join("A.old")).unwrap();
+    scanner.scan(&nb.store, &[], &[], true)?;
+    nb.store.restore_cached(&b)?;
+    let recovered = fs::read_to_string(&path_b).unwrap();
+    assert_eq!(recovered, "BBB");
+    assert_eq!(nb.store.load(&b)?.tags, ["tagB"]);
+    Ok(())
+}
+
+#[test]
+fn review_offline_merge() -> R {
+    let d = Sandbox::new();
+    let other = Sandbox::new();
+    let nb = d.open();
+    let db = Store::open_deferred(&other.0.join(DB))?;
+    let a = db.create("A", "secret-in-trash", &["tagA".into()])?;
+    db.trash(&a)?;
+    Scanner::default().scan(&db, &[], &[], true)?;
+    drop(db);
+    fs::rename(other.0.join("A.md"), other.0.join("C.md")).unwrap();
+    library::merge(&nb.store, &d.0, &other.0)?;
+    assert!(nb.store.search("secret-in-trash")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn review_deferred_rename() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let a = nb.store.create("A", "AAA", &[])?;
+    nb.open_note(a, false)?;
+    nb.editor.insert("edit");
+    nb.flush()?;
+    nb.request_close(nb.session.active)?;
+    assert!(matches!(nb.panel, Some(Panel::Close)));
+    fs::rename(d.0.join("A.md"), d.0.join("B.md")).unwrap();
+    Scanner::default().scan(&nb.store, &[], &[("A.md".into(), "B.md".into())], true)?;
+    nb.save()?;
+    nb.close(false)?;
+    assert!(!d.0.join("A.md").exists());
+    assert_eq!(fs::read_to_string(d.0.join("B.md")).unwrap(), "editAAA");
+    Ok(())
+}
+
+#[test]
+fn external_rename_and_explicit_new_title_require_review() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let id = nb.store.create("A", "original", &[])?;
+    nb.open_note(id.clone(), false)?;
+    nb.title = "My title".to_string();
+    nb.metadata(false)?;
+    fs::rename(d.0.join("A.md"), d.0.join("B.md")).unwrap();
+    Scanner::default().scan(&nb.store, &[], &[("A.md".into(), "B.md".into())], true)?;
+    assert!(nb.save().is_err());
+    assert_eq!(nb.store.load(&id)?.title, "My title");
+    assert_eq!(fs::read(d.0.join("B.md")).unwrap(), b"original");
+    assert!(!d.0.join("My title.md").exists());
+    nb.load_current();
+    nb.save()?;
+    assert_eq!(fs::read(d.0.join("My title.md")).unwrap(), b"original");
+    Ok(())
+}
+
+#[test]
+fn review_focus_reload() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let file = nb.store.document_path(&nb.note.as_ref().unwrap().id)?;
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    nb.directory.enabled = true;
+    ctx.frame(&mut target, &mut nb);
+    settle(&mut nb, &mut ctx, &mut target, |n| {
+        !n.directory.monitor_not_started() && !n.directory.checking
+    });
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-shift-f");
+    ctx.input.text.push_str("ab");
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.query, "ab");
+    fs::write(&file, "external").unwrap();
+    settle(&mut nb, &mut ctx, &mut target, |n| {
+        n.editor.text() == "external"
+    });
+    ctx.input.text.push_str("cd");
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    assert_eq!(nb.query, "abcd");
+    assert_eq!(nb.editor.text(), "external");
+    assert!(!nb.dirty());
+    Ok(())
+}
+
+#[test]
+fn review_last_key_save() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let id = nb.store.create("A", "abc", &[])?;
+    nb.open_note(id.clone(), false)?;
+    let file = nb.store.document_path(&id)?;
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    nb.editor.select_range(3..3);
+    ctx.input.text.push('y');
+    ctx.frame(&mut target, &mut nb);
+    assert_eq!(nb.editor.text(), "abcy");
+    ctx.input.text.push('x');
+    shortcut(&mut ctx, &mut target, &mut nb, "ctrl-s");
+    let disk = fs::read_to_string(&file).unwrap();
+    assert!(!nb.dirty());
+    ctx.input.text.push('z');
+    shortcut(&mut ctx, &mut target, &mut nb, "backspace");
+    assert_eq!(
+        (disk.as_str(), nb.editor.text().as_str()),
+        ("abcyx", "abcyx")
+    );
+    ctx.input.preedit.push_str("ni");
+    ctx.frame(&mut target, &mut nb);
+    ctx.input.preedit.clear();
+    ctx.input.text.push('你');
+    ctx.input.push_shortcut(cpui::Shortcut::command('s'));
+    ctx.input.text.push('好');
+    ctx.frame(&mut target, &mut nb);
+    assert_eq!(fs::read_to_string(file).unwrap(), "abcyx你");
+    assert_eq!(nb.editor.text(), "abcyx你好");
+    assert!(nb.dirty());
+    Ok(())
+}
+
+#[test]
+fn review_crlf() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let file = d.0.join("windows.md");
+    fs::write(&file, b"A\r\nB").unwrap();
+    Scanner::default().scan(&nb.store, &[], &[], true)?;
+    nb.refresh()?;
+    nb.open_note(nb.store.document_id(&file)?.unwrap(), false)?;
+    nb.editor.set_source_mode(true);
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    let offset = nb.editor.text().find('B').unwrap();
+    nb.editor.select_range(offset..offset);
+    shortcut(&mut ctx, &mut target, &mut nb, "backspace");
+    nb.save()?;
+    let disk = fs::read_to_string(&file).unwrap();
+    assert_eq!(disk, "AB");
+    Ok(())
+}
+
+#[test]
+fn crlf_survives_draft_reopen_and_save() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let id = nb.store.create("line breaks", "A\r\nB\r\n", &[])?;
+    nb.open_note(id.clone(), false)?;
+    assert_eq!(nb.editor.text(), "A\nB\n");
+    nb.editor.select_range(2..2);
+    nb.editor.insert("行\n");
+    nb.flush()?;
+    assert_eq!(nb.store.load(&id)?.body, "A\r\n行\r\nB\r\n");
+    drop(nb);
+    let mut nb = d.open();
+    assert_eq!(nb.editor.text(), "A\n行\nB\n");
+    nb.save()?;
+    assert_eq!(
+        fs::read(nb.store.document_path(&id)?).unwrap(),
+        "A\r\n行\r\nB\r\n".as_bytes()
+    );
+    Ok(())
+}
+
+#[test]
+fn review_rename_chain() -> R {
+    let d = Sandbox::new();
+    let nb = d.open();
+    let a = nb.store.create("A", "aaa", &["first".into()])?;
+    let orig_d = nb.store.create("D", "ddd", &["second".into()])?;
+    let mut scanner = Scanner::default();
+    scanner.scan(&nb.store, &[], &[], true)?;
+    let changes: Vec<(String, String)> = vec![
+        ("A.md".into(), "B.md".into()),
+        ("B.md".into(), "C.md".into()),
+        ("D.md".into(), "B.md".into()),
+    ];
+    for (old, new) in &changes {
+        fs::rename(d.0.join(old), d.0.join(new)).unwrap();
+    }
+    let result = scanner.scan(&nb.store, &[], &changes, true)?;
+    let b_ok = nb.store.document_id(&d.0.join("B.md"))? == Some(orig_d);
+    let c_ok = nb.store.document_id(&d.0.join("C.md"))? == Some(a);
+    assert!(b_ok && c_ok && result.missing == 0);
+    Ok(())
+}
+
+#[test]
+fn review_refresh_after_lock() -> R {
+    use std::os::windows::fs::OpenOptionsExt;
+    let d = Sandbox::new();
+    let nb = d.open();
+    let file = nb.store.document_path(&nb.note.as_ref().unwrap().id)?;
+    let original = nb.editor.text();
+    drop(nb);
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    let mut nb = d.open();
+    assert!(nb.missing);
+    drop(lock);
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    shortcut(&mut ctx, &mut target, &mut nb, "f5");
+    settle(&mut nb, &mut ctx, &mut target, |n| {
+        !n.directory.monitor_not_started() && !n.directory.checking
+    });
+    assert!(!nb.missing && nb.editor.text() == original);
+    Ok(())
+}

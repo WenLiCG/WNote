@@ -88,9 +88,12 @@ pub fn inspect(root: &Path, dir: &Path) -> Result<Summary> {
 }
 
 fn text(path: &Path) -> Result<String> {
+    read_text(files::open_managed(path)?)
+}
+
+fn read_text(mut file: File) -> Result<String> {
     let mut body = String::new();
-    files::open_managed(path)?
-        .read_to_string(&mut body)
+    file.read_to_string(&mut body)
         .map_err(|e| format!("无法读取 UTF-8 正文（{e}）"))?;
     if body.contains('\0') {
         return Err("文件含二进制内容".into());
@@ -199,8 +202,8 @@ struct Plan {
 }
 
 impl Plan {
-    fn prepare(root: &Path, path: &Path) -> Result<Self> {
-        let body = text(path)?;
+    fn prepare(root: &Path, file: File) -> Result<Self> {
+        let body = read_text(file)?;
         let mut urls = BTreeMap::new();
         let mut resources = HashMap::new();
         for dest in files::assets::destinations(&body) {
@@ -259,12 +262,12 @@ fn import_one(
     store: &Store,
     root: &Path,
     source: &Path,
-    path: &Path,
+    file: File,
     title: &str,
     tags: &[String],
     ids: &mut Vec<String>,
 ) -> Result<bool> {
-    let plan = Plan::prepare(source, path)?;
+    let plan = Plan::prepare(source, file)?;
     for id in ids.iter() {
         let local = store.document_path(id)?;
         if text(&local).is_ok_and(|s| s == plan.render(id)) {
@@ -288,53 +291,58 @@ fn import_one(
 /// or different draft tags. Unregistered Markdown files are also candidates.
 pub fn merge(store: &Store, root: &Path, source: &Path) -> Result<String> {
     let info = inspect(root, source)?;
+    let mut files = entries(&info.path)?;
+    files.retain(|p| markdown(p));
+    files.sort();
     let mut originals = HashMap::new();
-    if info.existing {
-        let reader = Store::open_reader(&info.path.join(DB))?;
+    let mut owners = HashMap::new();
+    let reader = info
+        .existing
+        .then(|| Store::open_reader(&info.path.join(DB)))
+        .transpose()?;
+    if let Some(reader) = &reader {
+        owners = crate::store::sync::source_owners(reader, &files)?;
         for n in reader.saved_notes()? {
             let p = reader.document_path(&n.id)?;
-            originals.insert(
-                p.file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase(),
-                n,
-            );
+            originals.insert(n.id.clone(), (p, n));
         }
     }
     let mut known: HashMap<String, Vec<String>> = HashMap::new();
     for n in store.saved_notes()?.into_iter().filter(|n| !n.deleted) {
         known.entry(n.title.to_lowercase()).or_default().push(n.id);
     }
-    let mut files = entries(&info.path)?;
-    files.sort();
     let mut imported = 0;
     let mut duplicate = 0;
     let mut errors = Vec::new();
-    for path in files.into_iter().filter(|p| markdown(p)) {
+    for path in files {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let original = originals.remove(&name.to_lowercase());
-        if original.as_ref().is_some_and(|n| n.deleted) {
-            continue;
-        }
+        let owner = owners.get(&name.to_ascii_lowercase());
+        let original = owner.and_then(|id| originals.remove(id));
+        let stem = || {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
         let (title, tags) = match original {
-            Some(n) => (n.title, n.tags),
-            None => (
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_string(),
-                vec![],
-            ),
+            Some((_, n)) if n.deleted => continue,
+            Some((old, n)) if old.file_name() == path.file_name() => (n.title, n.tags),
+            Some((_, n)) => (stem(), n.tags),
+            None => (stem(), vec![]),
         };
         let ids = known.entry(title.to_lowercase()).or_default();
-        match import_one(store, root, &info.path, &path, &title, &tags, ids) {
+        let file = match &reader {
+            Some(reader) => reader.merge_source(owner.map(String::as_str), &path),
+            None => files::open_managed(&path),
+        };
+        match file.and_then(|f| import_one(store, root, &info.path, f, &title, &tags, ids)) {
             Ok(true) => imported += 1,
             Ok(false) => duplicate += 1,
             Err(e) => errors.push(format!("{name}（{e}）")),
         }
     }
-    for (name, _) in originals.into_iter().filter(|(_, n)| !n.deleted) {
+    for (path, _) in originals.into_values().filter(|(_, n)| !n.deleted) {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
         errors.push(format!("{name}（源文件缺失）"));
     }
     let mut report = format!(
@@ -408,7 +416,9 @@ pub(crate) fn copy_linked_files(
         for url in files::assets::destinations(body) {
             if let Ok(Some(rel)) = relative(&url)
                 && !files::assets::managed_link(&url)
-                && !markdown(&rel)
+                // Root Markdown belongs to the document snapshot. Subdirectories
+                // are never scanned, even when a linked resource ends in .md.
+                && !(markdown(&rel) && rel.components().count() == 1)
             {
                 paths.insert(rel);
             }
@@ -578,6 +588,47 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn merge_follows_offline_renames_without_writing_the_source_index() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let src = d.folder("source");
+        let store = Store::open(&root.join(DB))?;
+        let source = Store::open(&src.join(DB))?;
+        let id = source.create("A", "saved text", &["work".into()])?;
+        source.trash(&source.create("B", "deleted text", &[])?)?;
+        crate::store::sync::Scanner::default().scan(&source, &[], &[], true)?;
+        drop(source);
+        fs::rename(src.join("A.md"), src.join("C.md")).unwrap();
+        fs::rename(src.join("B.md"), src.join("D.md")).unwrap();
+        let report = merge(&store, &root, &src)?;
+        assert!(report.contains("已导入 1 篇") && report.contains("未完成 0 篇"));
+        let imported = store.saved_notes()?;
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].title, "C");
+        assert_eq!(imported[0].tags, ["work"]);
+        assert!(store.search("deleted text")?.is_empty());
+        let reader = Store::open_reader(&src.join(DB))?;
+        assert_eq!(reader.document_path(&id)?, src.join("A.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn merge_stops_when_an_unindexed_rename_could_be_trashed() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("current");
+        let src = d.folder("source");
+        let store = Store::open(&root.join(DB))?;
+        let source = Store::open(&src.join(DB))?;
+        source.trash(&source.create("A", "deleted text", &[])?)?;
+        drop(source);
+        fs::rename(src.join("A.md"), src.join("C.md")).unwrap();
+        assert!(merge(&store, &root, &src).unwrap_err().contains("F5"));
+        assert!(store.notes()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn relocate_preserves_session_saved_note_draft_tags_trash_and_attachments() -> Result<()> {
         let d = Sandbox::new();
         let root = d.folder("current");
@@ -585,7 +636,9 @@ mod tests {
         let store = Store::open(&root.join(DB))?;
         fs::create_dir(root.join("media")).unwrap();
         fs::write(root.join("media/x.png"), b"photo").unwrap();
-        let id = store.create("示例", "![x](media/x.png)", &["资料/图片".to_owned()])?;
+        fs::write(root.join("media/详情.md"), b"linked markdown").unwrap();
+        let body = "![x](media/x.png) [资料](media/详情.md)";
+        let id = store.create("示例", body, &["资料/图片".to_owned()])?;
         let mut draft = store.load(&id)?;
         draft.body = files::attach_bytes(&root, &id, Path::new("doc.pdf"), b"contents")?;
         fs::write(root.join("media/draft.png"), b"draft image").unwrap();
@@ -608,7 +661,8 @@ mod tests {
             b"draft image"
         );
         assert_eq!(fs::read(dest.join("media/x.png")).unwrap(), b"photo");
-        assert_eq!(text(&copied.document_path(&id)?)?, "![x](media/x.png)");
+        assert_eq!(text(&copied.document_path(&id)?)?, body);
+        assert_eq!(text(&dest.join("media/详情.md"))?, "linked markdown");
         assert!(!dest.join("manifest.json").exists());
         assert!(store.load(&id)?.deleted);
         assert!(relocate(&store, &root, &dest).is_err());

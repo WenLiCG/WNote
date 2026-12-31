@@ -26,6 +26,13 @@ WNote 从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的�
 - `crates/antheia-view/src/images.rs` 共享延迟启动的图像线程，限制视口附近的预览缓存。
 - `vendor/cpui/cpui/Cargo.toml` 移除未随附的国际化示例声明。
 
+### WNote 的修改 · 2026-12-31
+
+以下路径相对于 `third_party/antheia/`。改动处以 `Modified by WNote` 标识。
+
+- `crates/antheia-engine/src/{engine,ime}.rs` 和 `crates/antheia-text/src/{buffer,history,lib}.rs` 记录输入法组字前的选区、段落和历史位置。取消时还原，提交后可以一次撤销。
+- `crates/antheia-view/src/view.rs` 和 `vendor/cpui/cpui/src/{input,app/view}.rs` 保持同一帧中输入、粘贴和编辑快捷键的顺序。
+
 ## 发行包中的许可材料
 
 - `packages.tsv` 按包名和版本列出 Windows x64 GNU 目标默认功能的 Cargo 普通依赖，保留清单的许可表达式和对应文档位置。此范围包含普通依赖边引入的过程宏，排除仅用于构建、测试或其他平台的依赖。它描述依赖关系，不能证明链接器最终保留了哪些函数。
