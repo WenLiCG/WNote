@@ -92,12 +92,11 @@ struct Tracked {
 // Older v2 libraries have no identity index until their first background scan.
 // Reading or merging a library must never initialize the index as a side effect.
 fn has_index(db: &Connection) -> Result<bool> {
-    db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_identity')",
+    exists(
+        db,
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='file_identity'",
+        [],
     )
-    .map_err(db_error)?
-    .query_row([], |r| r.get(0))
-    .map_err(db_error)
 }
 
 const RECHECK: &str = "文件归属已变化，请按 F5 核对笔记库后重试。";
@@ -122,10 +121,10 @@ pub(super) fn remember_published(db: &Connection, id: &str, path: &Path) -> Resu
              ON CONFLICT(note_id) DO UPDATE SET identity=excluded.identity",
             params![id, key],
         )
-        .map_err(db_error)?;
+        .sql()?;
     } else {
         db.execute("DELETE FROM file_identity WHERE note_id=?1", [id])
-            .map_err(db_error)?;
+            .sql()?;
     }
     Ok(())
 }
@@ -142,9 +141,9 @@ pub(super) fn check_owner(db: &Connection, id: &str, file: &File) -> Result<()> 
              WHERE f.note_id<>?2 AND substr(f.identity,1,12)=substr(?1,1,12)
              AND (f.identity=?1 OR substr(dst.identity,13)=substr(?1,13)))",
             )
-            .map_err(db_error)?
+            .sql()?
             .query_row(params![key, id], |r| r.get::<_, bool>(0))
-            .map_err(db_error)?
+            .sql()?
     {
         return Err(RECHECK.into());
     }
@@ -159,7 +158,7 @@ fn mappings(db: &Connection) -> Result<HashMap<String, Tracked>> {
         "SELECT name,note_id,digest,unavailable,NULL FROM markdown"
     };
     db.prepare(sql)
-        .map_err(db_error)?
+        .sql()?
         .query_map([], |r| {
             let name: String = r.get(0)?;
             Ok((
@@ -173,9 +172,9 @@ fn mappings(db: &Connection) -> Result<HashMap<String, Tracked>> {
                 },
             ))
         })
-        .map_err(db_error)?
+        .sql()?
         .collect::<rusqlite::Result<_>>()
-        .map_err(db_error)
+        .sql()
 }
 
 fn identities(records: &HashMap<String, Tracked>) -> HashMap<&[u8], Option<&Tracked>> {
@@ -358,9 +357,7 @@ fn read_body(path: &Path, known: bool) -> io::Result<Snapshot> {
     }
     let mut body = String::new();
     file.read_to_string(&mut body)?;
-    if body.contains('\0') {
-        return Err(io::Error::other("无法收录二进制内容"));
-    }
+    files::validate_body(&body).map_err(io::Error::other)?;
     Ok(Snapshot {
         hash: Sha256::digest(body.as_bytes()).into(),
         body,
@@ -370,8 +367,7 @@ fn read_body(path: &Path, known: bool) -> io::Result<Snapshot> {
 }
 
 fn still_current(tx: &Connection, tracked: &Tracked) -> Result<bool> {
-    tx.query_row("SELECT EXISTS(SELECT 1 FROM markdown WHERE note_id=?1 AND name=?2 COLLATE BINARY AND digest=?3 AND unavailable=?4)",
-        params![tracked.id,tracked.name,tracked.digest.as_slice(),tracked.unavailable], |r|r.get(0)).map_err(db_error)
+    scalar(tx, "SELECT EXISTS(SELECT 1 FROM markdown WHERE note_id=?1 AND name=?2 COLLATE BINARY AND digest=?3 AND unavailable=?4)", params![tracked.id,tracked.name,tracked.digest.as_slice(),tracked.unavailable]).sql()
 }
 
 fn retitle(tx: &Connection, id: &str, title: &str) -> Result<()> {
@@ -381,12 +377,12 @@ fn retitle(tx: &Connection, id: &str, title: &str) -> Result<()> {
          AND title=(SELECT title FROM documents WHERE note_id=?1 AND draft=0)",
         params![id, title],
     )
-    .map_err(db_error)?;
+    .sql()?;
     tx.execute(
         "UPDATE documents SET title=?2,updated=?3 WHERE note_id=?1 AND draft=0",
         params![id, title, now()],
     )
-    .map_err(db_error)?;
+    .sql()?;
     Ok(())
 }
 
@@ -409,9 +405,9 @@ fn apply_renames(
                 "UPDATE markdown SET name=?2 WHERE note_id=?1",
                 params![mv.from.id, new_id()],
             )
-            .map_err(db_error)?;
+            .sql()?;
             tx.execute("DELETE FROM displaced_name WHERE note_id=?1", [&mv.from.id])
-                .map_err(db_error)?;
+                .sql()?;
         }
         for mv in moves {
             let name = &mv.name;
@@ -434,12 +430,12 @@ fn apply_renames(
                     ON CONFLICT(note_id) DO NOTHING",
                     params![old.id, old.name],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 tx.execute(
                     "UPDATE markdown SET name=?2,unavailable=1 WHERE note_id=?1",
                     params![old.id, recovery],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 report.changed.push(old.id.clone());
                 report.missing += 1;
             }
@@ -448,7 +444,7 @@ fn apply_renames(
                 "UPDATE markdown SET name=?2 WHERE note_id=?1",
                 params![mv.from.id, name],
             )
-            .map_err(db_error)?;
+            .sql()?;
             report.changed.push(mv.from.id.clone());
         }
         Ok(())
@@ -462,13 +458,13 @@ fn reclaim_displaced(store: &Store, report: &mut Report) -> Result<()> {
     let db = &store.library;
     let displaced = db.prepare(
         "SELECT d.note_id,d.name,m.unavailable FROM displaced_name d JOIN markdown m USING(note_id)"
-    ).map_err(db_error)?.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))
-        .map_err(db_error)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_error)?;
+    ).sql()?.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?,r.get::<_,bool>(2)?)))
+        .sql()?.collect::<rusqlite::Result<Vec<_>>>().sql()?;
     for (id, name, missing) in displaced {
         if !missing {
             // A manual recovery already accepted the alternate filename.
             db.execute("DELETE FROM displaced_name WHERE note_id=?1", [&id])
-                .map_err(db_error)?;
+                .sql()?;
             continue;
         }
         let original = markdown::checked(root, &name)?;
@@ -487,7 +483,7 @@ fn reclaim_displaced(store: &Store, report: &mut Report) -> Result<()> {
                         "UPDATE markdown SET name=?2 WHERE note_id=?1 AND unavailable=1",
                         params![other, new_id()],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 if freed == 0 {
                     return Ok(());
                 }
@@ -496,7 +492,7 @@ fn reclaim_displaced(store: &Store, report: &mut Report) -> Result<()> {
                 "UPDATE markdown SET name=?2 WHERE note_id=?1",
                 params![id, name],
             )
-            .map_err(db_error)?;
+            .sql()?;
             if let Some(other) = other {
                 let file = alternate
                     .file_name()
@@ -506,11 +502,11 @@ fn reclaim_displaced(store: &Store, report: &mut Report) -> Result<()> {
                     "UPDATE markdown SET name=?2 WHERE note_id=?1",
                     params![other, file],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 report.changed.push(other);
             }
             tx.execute("DELETE FROM displaced_name WHERE note_id=?1", [&id])
-                .map_err(db_error)?;
+                .sql()?;
             report.changed.push(id);
             Ok(())
         })?;
@@ -530,7 +526,7 @@ fn mark_missing(store: &Store, row: &Tracked, report: &mut Report, absent: bool)
             "UPDATE markdown SET unavailable=1 WHERE note_id=?1",
             [&row.id],
         )
-        .map_err(db_error)?;
+        .sql()?;
         report.changed.push(row.id.clone());
         report.missing += 1;
         Ok(())
@@ -581,25 +577,25 @@ fn publish(
                         "UPDATE documents SET body=?2,updated=?3 WHERE note_id=?1 AND draft=0",
                         params![old.id, snap.body, now()],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 }
                 tx.execute(
                     "UPDATE markdown SET name=?2,digest=?3,unavailable=0 WHERE note_id=?1",
                     params![old.id, name, snap.hash.as_slice()],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 old.id.clone()
             }
             None => {
                 let id = new_id();
                 tx.execute("INSERT INTO notes(id) VALUES (?1)", [&id])
-                    .map_err(db_error)?;
+                    .sql()?;
                 put_document(tx, &id, false, title, &snap.body, &[])?;
                 tx.execute(
                     "INSERT INTO markdown(note_id,name,digest) VALUES(?1,?2,?3)",
                     params![id, name, snap.hash.as_slice()],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 id
             }
         };
@@ -641,7 +637,7 @@ impl Scanner {
                 name TEXT NOT NULL
              );",
             )
-            .map_err(db_error)?;
+            .sql()?;
         let mut records = mappings(&store.library)?;
         let mut listed = HashMap::new();
         for entry in fs::read_dir(root).map_err(|e| format!("无法读取笔记库目录，{e}"))? {
@@ -779,16 +775,16 @@ impl Scanner {
                     SELECT note_id,?4 FROM markdown WHERE note_id=?1 AND name=?2 AND digest=?3
                     ON CONFLICT(note_id) DO UPDATE SET identity=excluded.identity",
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 for (id, name, digest, ident) in remember {
                     if let Some(identity) = ident {
                         add.execute(params![id, name, digest.as_slice(), identity])
-                            .map_err(db_error)?;
+                            .sql()?;
                     } else {
                         tx.execute("DELETE FROM file_identity WHERE note_id=?1
                             AND EXISTS(SELECT 1 FROM markdown WHERE note_id=?1 AND name=?2 AND digest=?3)",
                             params![id, name, digest.as_slice()])
-                            .map_err(db_error)?;
+                            .sql()?;
                     }
                 }
                 Ok(())
@@ -811,9 +807,9 @@ impl Store {
                 "SELECT d.body,m.digest FROM documents d JOIN markdown m USING(note_id)
              WHERE d.note_id=?1 AND d.draft=0",
                 [id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
-            .map_err(db_error)?;
+            .sql()?;
         if <[u8; 32]>::from(Sha256::digest(body.as_bytes())) != hash {
             return Err("已保存的正文缓存和摘要不一致，请选择备份恢复。".into());
         }
@@ -852,9 +848,9 @@ impl Store {
                     .query_row(
                         "SELECT unavailable,digest FROM markdown WHERE note_id=?1",
                         [id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| r.try_into(),
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 if !missing || expected.is_some_and(|hash| hash != saved) {
                     return Err("记录已变化，请刷新后再试。".into());
                 }
@@ -862,13 +858,13 @@ impl Store {
                     "UPDATE markdown SET unavailable=0,digest=?2 WHERE note_id=?1",
                     params![id, digest.as_slice()],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 if digest != saved {
                     tx.execute(
                         "UPDATE documents SET body=?2,updated=?3 WHERE note_id=?1 AND draft=0",
                         params![id, body, now()],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 }
                 files::move_new(tmp, &path).map_err(|e| format!("无法在原位置恢复正文，{e}"))?;
                 remember_published(tx, id, &path)

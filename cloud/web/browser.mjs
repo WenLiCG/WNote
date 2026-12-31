@@ -34,6 +34,7 @@ try {
   }
   const first=await connect()
   await first.locator('.side .create').click()
+  await waitTitle(first,'')
   await first.locator('.title').fill('样例 A')
   await write(first,'原文')
   await waitSaved(first,1)
@@ -44,6 +45,8 @@ try {
   await second.context().setOffline(true)
   await write(second,'离线 1')
   await second.locator('.tools').getByText(/1 版待发送/).waitFor()
+  const longTitle='🔖'.repeat(1023)+'终'
+  await second.locator('.title').fill(longTitle)
   await write(second,'离线 2')
   await second.locator('.tools').getByText(/2 版待发送/).waitFor()
 
@@ -54,9 +57,10 @@ try {
   await second.getByText('对比云端').click()
   await second.locator('dialog .diff').getByText('另一端编辑').waitFor()
   await second.getByRole('button',{name:'保留为副本'}).click()
-  await waitTitle(second,'样例 A · 冲突副本')
+  await waitTitle(second,longTitle)
   await waitSaved(second,2)
   await second.reload()
+  await waitTitle(second,longTitle)
   await second.locator('.cm-content').getByText('离线 2').waitFor()
   await second.locator('.item').filter({hasText:'另一端编辑'}).click()
   await second.locator('.cm-content').getByText('另一端编辑').waitFor()
@@ -102,7 +106,9 @@ try {
   console.log('OK: restore as copy, selection, tags, bulk trash and restore')
 
   await first.locator('.side .create').click()
+  await waitTitle(first,'')
   await first.locator('.title').fill('附件校验')
+  await first.locator('.cm-content').waitFor()
   const payload='附件内容'
   await first.locator('input[type=file]').setInputFiles({name:'记录.txt',mimeType:'text/plain',buffer:Buffer.from(payload)})
   await first.locator('.cm-content').getByText(/记录.txt/).first().waitFor()
@@ -139,7 +145,12 @@ try {
   assert.deepEqual(failures,[])
 } catch (error) {
   for(const p of pages){
-    if(!p.isClosed())console.error(await p.locator('[role=alert]').allInnerTexts())
+    if(!p.isClosed())console.error(await p.evaluate(()=>({
+      alerts:Array.from(document.querySelectorAll('[role=alert]'),n=>n.textContent),
+      title:document.querySelector('.title')?.value.slice(0,12),
+      status:document.querySelector('.tools .muted')?.textContent,
+      editor:document.querySelector('.cm-content')?.textContent.slice(0,50)
+    })))
   }
   throw error
 } finally {

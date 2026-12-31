@@ -1,4 +1,34 @@
 use super::*;
+
+#[test]
+fn stale_or_failed_search_cannot_enable_actions_on_previous_results() {
+    let (input, _requests) = mpsc::channel();
+    let (tx, output) = mpsc::channel();
+    let mut search = Search {
+        input,
+        output,
+        seq: 0,
+        busy: false,
+        hits: None,
+    };
+    search.find("旧");
+    tx.send((1, Ok(HashSet::from(["旧笔记".to_owned()]))))
+        .unwrap();
+    search.poll().unwrap();
+    assert_eq!(search.hits.as_ref().unwrap().len(), 1);
+    search.find("新");
+    tx.send((1, Ok(HashSet::new()))).unwrap();
+    tx.send((2, Err("模拟读取失败".into()))).unwrap();
+    assert!(search.poll().is_err());
+    assert!(!search.busy && search.hits.as_ref().unwrap().is_empty());
+    drop(tx);
+    search.find("其他");
+    assert!(search.poll().is_err());
+    assert!(!search.busy && search.hits.as_ref().unwrap().is_empty());
+    search.find("");
+    assert!(search.hits.is_none());
+}
+
 struct Sandbox(PathBuf);
 impl Sandbox {
     fn new() -> Self {

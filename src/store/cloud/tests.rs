@@ -129,6 +129,7 @@ fn stale_branch_becomes_a_copy_including_intermediate_saves() -> Result<()> {
     inbox(&store, &id, 1, "A", false)?;
     store.apply_sync(round())?;
     let mut note = store.load(&id)?;
+    note.title = "🔖".repeat(1023) + "终";
     for text in ["B", "A"] {
         note.body = text.to_owned();
         store.save_current(&mut note)?;
@@ -143,6 +144,16 @@ fn stale_branch_becomes_a_copy_including_intermediate_saves() -> Result<()> {
             [],
         )
         .sql()?;
+    let db = &store.library;
+    db.execute(
+        "UPDATE cloud_queue SET wire='pending' WHERE generation=2",
+        [],
+    )
+    .sql()?;
+    assert!(store.keep_sync_copies().is_err());
+    assert!(queue(&store)?.iter().all(|(entity, _)| *entity == id));
+    db.execute("UPDATE cloud_queue SET wire=NULL WHERE generation=2", [])
+        .sql()?;
     assert_eq!(store.keep_sync_copies()?, 1);
     let items = queue(&store)?;
     assert_eq!(items.len(), 2);
@@ -150,6 +161,11 @@ fn stale_branch_becomes_a_copy_including_intermediate_saves() -> Result<()> {
     assert_ne!(items[0].0, id);
     assert_eq!(parse::<Saved>(&items[0].1)?.body, "B");
     assert_eq!(parse::<Saved>(&items[1].1)?.body, "A");
+    let title = store.load(&items[0].0)?.title;
+    assert_eq!(title, note.title);
+    for (_, state) in &items {
+        assert_eq!(parse::<Saved>(state)?.title, title);
+    }
     store.apply_sync(round())?;
     assert_eq!(store.load(&id)?.body, "cloud");
     assert_eq!(store.load(&items[0].0)?.body, "A");
@@ -244,6 +260,25 @@ fn on_disk_reopen_remote_restore_and_external_edit() -> Result<()> {
         parse::<Saved>(&queue(&store)?[0].1)?.body,
         "changed on disk"
     );
+    Ok(())
+}
+
+#[test]
+fn invalid_legacy_inbox_body_never_replaces_a_markdown_file() -> Result<()> {
+    let (_dir, store) = on_disk()?;
+    let id = new_id();
+    inbox(&store, &id, 1, "原文", false)?;
+    store.apply_sync(round())?;
+    let path = store.document_path(&id)?;
+    inbox(&store, &id, 2, "旧\0版", false)?;
+    assert!(store.apply_sync(round()).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "原文");
+    assert_eq!(revision(&store.library, &id)?, 1);
+    assert_eq!(store.sync_pending()?, 1);
+    inbox(&store, &id, 3, "已修复", false)?;
+    store.apply_sync(round())?;
+    assert_eq!(fs::read_to_string(path).unwrap(), "已修复");
+    assert_eq!(store.sync_pending()?, 0);
     Ok(())
 }
 
@@ -401,5 +436,47 @@ fn capture_only_distinct_saved_states() -> Result<()> {
     n.body = "aaa".into();
     store.save_current(&mut n)?;
     assert_eq!(store.sync_pending()?, 3);
+    Ok(())
+}
+
+#[test]
+#[ignore = "large in-memory SQLite journal benchmark"]
+fn one_save_in_large_synced_library() -> Result<()> {
+    use std::time::Instant;
+    let store = enabled_store()?;
+    let db = &store.library;
+    db.execute_batch(
+        "BEGIN;
+         WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000)
+         INSERT INTO notes(id) SELECT printf('%026d',i) FROM n;
+         INSERT INTO documents SELECT id,0,id,0,'body' FROM notes;
+         INSERT INTO markdown(note_id,name,digest) SELECT id,id||'.md',zeroblob(32) FROM notes;
+         DELETE FROM cloud_dirty;
+         COMMIT;",
+    )
+    .sql()?;
+    let id = "00000000000000000000050000";
+    let mut samples = Vec::new();
+    for i in 0..55 {
+        let started = Instant::now();
+        write(db, |tx| {
+            tx.execute(
+                "UPDATE documents SET body=?2 WHERE note_id=?1 AND draft=0",
+                params![id, format!("正文 {i}")],
+            )
+            .sql()?;
+            Ok(())
+        })?;
+        if i >= 5 {
+            samples.push(started.elapsed());
+        }
+    }
+    samples.sort_unstable();
+    println!(
+        "100k saved-state transaction p50={:?} p95={:?}",
+        samples[24], samples[47]
+    );
+    assert_eq!(queue(&store)?.len(), 55);
+    assert_eq!(store.sync_pending()?, 55);
     Ok(())
 }

@@ -4,6 +4,17 @@ export const MiB = 1024 * 1024;
 export const maxBody = 32 * MiB, maxAsset = 64 * MiB;
 export const encoder = new TextEncoder();
 
+export function hex(data: ArrayBuffer) {
+  return Array.from(new Uint8Array(data),byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+export function id() {
+  const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
+  let time = Date.now(), value = "";
+  for (let i = 0; i < 10; i++) { value = alphabet[time % 32] + value; time = Math.floor(time / 32); }
+  for (const x of crypto.getRandomValues(new Uint8Array(16))) value += alphabet[x & 31];
+  return value;
+}
+
 export interface FileRef { sha256: string; bytes: number }
 export interface Asset extends FileRef { path: string }
 export interface Note {
@@ -65,7 +76,7 @@ export function fields(value: unknown, required: string[], optional: string[] = 
 }
 export function validName(name: unknown, max: number): name is string {
   return typeof name === "string" && !!name.trim() && name.trim() === name
-    && [...name].length <= max && !/[\p{Cc}\u202A-\u202E\u2066-\u2069]/u.test(name);
+    && [...name].length <= max && !/[\p{Cc}\p{Cs}\u202A-\u202E\u2066-\u2069]/u.test(name);
 }
 
 // JSON.parse validates grammar but silently collapses duplicate properties.
@@ -120,8 +131,8 @@ export function validateWrite(input: unknown): asserts input is Write {
     for (const tag of state.upsert) {
       fields(tag, ["id","parentId","name"]);
       check(isId(tag.id) && !changed.has(tag.id) && (tag.parentId === null || isId(tag.parentId)));
-      check(validName(tag.name, 256) && validName(tag.name.normalize("NFKC"), Infinity)
-        && !tag.name.normalize("NFKC").includes("/"), "invalid_tag", "标签名称无效");
+      const key = typeof tag.name === "string" ? tag.name.normalize("NFKC") : "";
+      check(validName(tag.name, 256) && validName(key, Infinity) && !key.includes("/"), "invalid_tag", "标签名称无效");
       changed.add(tag.id);
     }
     return;
@@ -129,7 +140,7 @@ export function validateWrite(input: unknown): asserts input is Write {
   check(input.kind === "note" && isId(input.noteId));
   fields(state, ["title", "body", "tagIds", "assets", "trashed"]);
   check(typeof state.title === "string" && [...state.title].length <= 1024
-    && !state.title.includes("\0") && typeof state.trashed === "boolean");
+    && !/[\0\p{Cs}]/u.test(state.title) && typeof state.trashed === "boolean");
   file(state.body, maxBody);
   ids(state.tagIds, 256);
   check(Array.isArray(state.assets) && state.assets.length <= 512);
@@ -154,32 +165,46 @@ export function validateWrite(input: unknown): asserts input is Write {
   }
 }
 
-export function pathFor(nodes: Map<string, Tag>, id: string): string {
+export function pathFor(nodes: Map<string, Tag>, id: string, strict=true): string {
   const parts: string[] = [];
   let current: string | null = id;
   while (current !== null) {
     const tag: Tag | undefined = nodes.get(current);
-    check(tag && parts.length < 32, "invalid_tag", "标签父级不存在、层级过深或存在循环");
+    if (!tag || parts.length >= 32) {
+      check(!strict, "invalid_tag", "标签父级不存在、层级过深或存在循环");
+      break;
+    }
     parts.push(tag.name);
     current = tag.parentId;
   }
   return parts.reverse().join("/");
 }
-export function updateTree(old: Tree, change: Change): {tree: Tree; delta: Change} {
-  const nodes = new Map(old.nodes.map(tag => [tag.id, tag]));
+// The web preview may replay a pending patch over a newer remote tree.
+// Only admission of a new edit requires all removed tags to still exist.
+export function applyTagPatch(input: Tag[], change: Change, strict=false) {
+  const nodes = new Map(input.map(tag => [tag.id, tag]));
   for (const tag of change.upsert) nodes.set(tag.id, tag);
+  if (!change.removeIds.length) return nodes;
   const removed = new Set(change.removeIds);
-  for (const id of removed) check(nodes.has(id), "stale_tag", "待删除标签不存在");
+  if (strict) for (const id of removed) check(nodes.has(id), "stale_tag", "待删除标签不存在");
   for (const tag of nodes.values()) {
     if (removed.has(tag.id)) continue;
     let parent = tag.parentId, depth = 0;
     while (parent && removed.has(parent)) {
-      check(++depth <= 32, "invalid_tag", "父级循环");
-      parent = nodes.get(parent)!.parentId;
+      if (++depth > 32) {
+        check(!strict, "invalid_tag", "父级循环");
+        parent = null;
+        break;
+      }
+      parent = nodes.get(parent)?.parentId ?? null;
     }
     if (parent !== tag.parentId) nodes.set(tag.id, {...tag, parentId:parent});
   }
   for (const id of removed) nodes.delete(id);
+  return nodes;
+}
+export function updateTree(old: Tree, change: Change): {tree: Tree; delta: Change} {
+  const nodes = applyTagPatch(old.nodes,change,true);
   size(nodes.size <= 2000);
   const prior = new Map(old.nodes.map(tag => [tag.id, tag]));
   const names = new Set<string>();
@@ -196,7 +221,7 @@ export function updateTree(old: Tree, change: Change): {tree: Tree; delta: Chang
   size(encoder.encode(JSON.stringify(tree)).length <= 256 * 1024);
   return {tree, delta};
 }
-export function validateRestore(op: NoteWrite, current: NoteRead | undefined, source: NoteRead, tree: Tree) {
+export function validateRestore(op: NoteWrite, current: NoteRead | undefined, source: NoteRead, tree: Tree, live: Map<string,Tag>) {
   const src = op.restoreFrom!;
   const target = op.state;
   const saved = source.state;
@@ -214,6 +239,5 @@ export function validateRestore(op: NoteWrite, current: NoteRead | undefined, so
   if (src.mode === "contentAndMetadata" && src.expectedTagRev !== tree.rev)
     fail(409, "stale_tag", "预览后标签树已变化，请重新确认", {currentRev: tree.rev});
   const meta = src.mode === "content" ? current!.state : saved;
-  const live = new Set(tree.nodes.map(t => t.id));
   valid(target.title === meta.title && JSON.stringify(target.tagIds) === JSON.stringify(meta.tagIds.filter(id => live.has(id))));
 }

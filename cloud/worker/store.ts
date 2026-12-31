@@ -1,18 +1,11 @@
 import {
-  type NoteRead, type Tree, type Problem, type NoteWrite, type FileRef,
-  Failure, check, encoder, fail, fields, file, integer, isId, maxAsset, maxBody, notFound,
-  pathFor, size, updateTree, validateRestore, validateWrite,
+  type NoteRead, type Tag, type Tree, type Problem, type NoteWrite, type FileRef,
+  Failure, check, encoder, fail, fields, file, hex, id, integer, maxAsset, maxBody, notFound,
+  pathFor, updateTree, validateRestore, validateWrite,
 } from "./protocol";
 
 export function randomSecret() {
-  return Array.from(crypto.getRandomValues(new Uint8Array(32)), x => x.toString(16).padStart(2,"0")).join("");
-}
-export function id() {
-  const alphabet = "0123456789abcdefghjkmnpqrstvwxyz";
-  let time = Date.now(), value = "";
-  for (let i = 0; i < 10; i++) { value = alphabet[time % 32] + value; time = Math.floor(time / 32); }
-  for (const x of crypto.getRandomValues(new Uint8Array(16))) value += alphabet[x & 31];
-  return value;
+  return hex(crypto.getRandomValues(new Uint8Array(32)).buffer);
 }
 
 export interface Actor { id: string; label: string; owner: boolean; expires: number }
@@ -27,6 +20,7 @@ export interface Registration {
 }
 type Entry = { event: string; seq: number; entity: string };
 type Page = { through: number; last_key: string; expires: number };
+const visible = "(published=1 OR EXISTS (SELECT 1 FROM staging WHERE hash=o.hash AND actor=? AND expires>?))";
 
 export class Store {
   readonly sql: SqlStorage;
@@ -61,17 +55,22 @@ export class Store {
   head() {
     return this.sql.exec<{n:number}>("SELECT coalesce(max(seq),0) n FROM versions").one().n;
   }
-  tree(rev?: number): Tree {
-    if (rev === 0) return {rev:0,nodes:[]};
-    const row = rev === undefined
-      ? this.one<{tree:string}>("SELECT tree FROM trees ORDER BY rev DESC LIMIT 1")
-      : this.one<{tree:string}>("SELECT tree FROM trees WHERE rev=?", rev);
+  private treeRev() {
+    return this.sql.exec<{n:number}>("SELECT coalesce(max(rev),0) n FROM trees").one().n;
+  }
+  // Only cache a revision read from SQLite. A tag transaction can still
+  // roll back after validating its prospective tree. Never cache that tree.
+  private cached?: {tree:Tree; index:Map<string,Tag>};
+  private indexedTree(rev=this.treeRev()) {
+    if (this.cached?.tree.rev === rev) return this.cached;
+    const row = rev && this.one<{tree:string}>("SELECT tree FROM trees WHERE rev=?", rev);
     if (rev && !row) fail(500,"missing_tree","无法还原该版标签树");
-    return row ? JSON.parse(row.tree) : {rev:0,nodes:[]};
+    const tree:Tree = row ? JSON.parse(row.tree) : {rev:0,nodes:[]};
+    return this.cached = {tree,index:new Map(tree.nodes.map(tag => [tag.id,tag]))};
   }
   info(writable: boolean) {
     return {
-      libraryId: this.meta.library, epoch:this.meta.epoch, head:this.head(), treeRev:this.tree().rev,
+      libraryId: this.meta.library, epoch:this.meta.epoch, head:this.head(), treeRev:this.treeRev(),
       protocol:2, minCursor:0, writable, maxBodyBytes:maxBody, maxAttachmentBytes:maxAsset,
       minWriterSchema:2, readSchema:2, historyPolicy:"append_only",
       features:["history","restore","devices","objects","tags","snapshot","changes"],
@@ -88,11 +87,10 @@ export class Store {
   }
   detail(noteId: string, rev: number, writable: boolean) {
     const version = this.version(noteId, rev) ?? notFound();
-    const map = new Map(this.tree(version.tagRev).nodes.map(tag => [tag.id,tag]));
-    const atRevision = version.state.tagIds.map(id => ({id,path:pathFor(map,id)}));
+    const {index} = this.indexedTree(version.tagRev);
+    const atRevision = version.state.tagIds.map(id => ({id,path:pathFor(index,id)}));
     const refs = [version.state.body,...version.state.assets];
-    const restorable = writable && refs.every(({sha256,bytes}) =>
-      this.one("SELECT 1 FROM objects WHERE hash=? AND bytes=? AND published=1",sha256,bytes));
+    const restorable = writable && !this.unavailable(refs).length;
     return {epoch:this.meta.epoch,version,atRevision,restorable};
   }
   // Each page is bound to this DO's dataset and its epoch. A random, immutable
@@ -120,7 +118,7 @@ export class Store {
     } else if (resource === "history") {
       rows = this.sql.exec<Entry>("SELECT seq,entity,event FROM versions WHERE entity=? AND seq<=? ORDER BY seq DESC LIMIT ?",entity!,last ? Number(last)-1 : through,limit+1);
     } else {
-      if (!q.page) tree = this.tree();
+      if (!q.page) tree = this.indexedTree().tree;
       rows = this.sql.exec<Entry>(
         "SELECT v.seq,v.entity,v.event FROM heads h JOIN versions v ON v.seq=" +
         "(SELECT max(seq) FROM versions WHERE entity=h.entity AND seq<=?) " +
@@ -147,19 +145,24 @@ export class Store {
   }
   object(hash: string, actor: Actor) {
     return this.one<{bytes:number; paths:string|null; excerpt:string|null}>(
-      "SELECT bytes,paths,excerpt FROM objects o WHERE hash=? AND (published=1 OR EXISTS " +
-      "(SELECT 1 FROM staging WHERE hash=o.hash AND actor=? AND expires>?))",hash,actor.id,Date.now());
+      "SELECT bytes,paths,excerpt FROM objects o WHERE hash=? AND "+visible,hash,actor.id,Date.now());
+  }
+  // Bind a single array for up to 513 references. Keep the byte check per
+  // entry, even when two paths name the same hash with different lengths.
+  private unavailable(refs:FileRef[], actor?:Actor, body=false) {
+    if (!refs.length) return [];
+    const rows = this.sql.exec<{hash:string;bytes:number}>(
+      "SELECT hash,bytes FROM objects o WHERE hash IN (SELECT value FROM json_each(?)) " +
+      "AND (?=0 OR paths IS NOT NULL) AND "+visible,
+      JSON.stringify(refs.map(r=>r.sha256)),Number(body),actor?.id ?? null,Date.now());
+    const sizes = new Map(rows.toArray().map(r=>[r.hash,r.bytes]));
+    return [...new Set(refs.filter(r=>sizes.get(r.sha256)!==r.bytes).map(r=>r.sha256))];
   }
   missing(input: unknown, actor: Actor, body: boolean) {
     fields(input,["objects"]);
     check(Array.isArray(input.objects) && input.objects.length <= 256);
-    const missing = new Set<string>();
-    for (const item of input.objects) {
-      file(item,body ? maxBody : maxAsset);
-      const row = this.object(item.sha256,actor);
-      if (!row || row.bytes !== item.bytes || (body && row.paths === null)) missing.add(item.sha256);
-    }
-    return {missing:[...missing]};
+    for (const item of input.objects) file(item,body ? maxBody : maxAsset);
+    return {missing:this.unavailable(input.objects,actor,body)};
   }
   beginUpload(hash: string, actor: Actor, bytes: number) {
     const lease = randomSecret(), now = Date.now();
@@ -188,9 +191,7 @@ export class Store {
     const missing = new Set<string>();
     const primary = this.object(body.sha256,actor);
     if (!primary || primary.paths === null || primary.bytes !== body.bytes) missing.add(body.sha256);
-    for (const asset of assets) {
-      if (this.object(asset.sha256,actor)?.bytes !== asset.bytes) missing.add(asset.sha256);
-    }
+    for (const hash of this.unavailable(assets,actor)) missing.add(hash);
     if (missing.size) fail(409,"missing_object","请补传正文或附件",{missing:[...missing]});
     const paths = JSON.stringify(assets.map(a=>a.path));
     // A verified restore keeps its historical manifest. A metadata-only
@@ -221,7 +222,7 @@ export class Store {
     validateWrite(op);
     this.checkEpoch(op.epoch);
     const entityId = op.kind === "tags" ? "tags" : op.noteId;
-    const tree = this.tree();
+    const {tree,index} = this.indexedTree();
     const current = op.kind === "note" ? this.version(entityId) : undefined;
     const currentRev = op.kind === "tags" ? tree.rev : current?.rev ?? 0;
     if (op.baseRev !== currentRev) {
@@ -234,23 +235,22 @@ export class Store {
     const tagRev = op.kind === "tags" ? rev : tree.rev;
     let event: unknown;
     if (op.kind === "tags") {
-      for (const tag of op.state.upsert) {
-        if (this.one("SELECT 1 FROM retired WHERE id=?",tag.id))
-          fail(409,"stale_tag","已退役的标签不能再次使用",{invalidTags:[tag.id]});
-      }
+      const retired = this.one<{id:string}>(
+        "SELECT value id FROM json_each(?) WHERE value IN (SELECT id FROM retired) ORDER BY key LIMIT 1",
+        JSON.stringify(op.state.upsert.map(tag=>tag.id)));
+      if (retired) fail(409,"stale_tag","已退役的标签不能再次使用",{invalidTags:[retired.id]});
       const result = updateTree(tree,op.state);
       this.sql.exec("INSERT INTO trees VALUES (?,?)",rev,JSON.stringify(result.tree));
-      for (const tag of result.delta.removeIds) this.sql.exec("INSERT INTO retired VALUES (?)",tag);
+      this.sql.exec("INSERT INTO retired SELECT value FROM json_each(?)",JSON.stringify(result.delta.removeIds));
       event = {...common,kind:"tags",state:result.delta,action:"tree"};
     } else {
       const state = op.state;
-      const active = new Set(tree.nodes.map(tag=>tag.id));
-      const invalidTags = state.tagIds.filter(tag=>!active.has(tag));
+      const invalidTags = state.tagIds.filter(tag=>!index.has(tag));
       if (invalidTags.length) fail(409,"stale_tag","标签已退役或尚未同步",{invalidTags,currentRev:tree.rev});
       const src = op.restoreFrom;
       if (src) {
         const source = this.version(src.noteId,src.rev) ?? notFound();
-        validateRestore(op,current,source,tree);
+        validateRestore(op,current,source,tree,index);
       }
       const excerpt = this.verifyObjects(op,actor,current,item.recheckedPaths);
       const edited = !current || current.state.body.sha256 !== state.body.sha256 || current.state.title !== state.title;
@@ -263,9 +263,8 @@ export class Store {
       } satisfies NoteRead;
       // The immutable event contains the complete path -> hash map for this
       // version. As long as history is append-only, publication is permanent.
-      for (const file of [state.body,...state.assets]) {
-        this.sql.exec("UPDATE objects SET published=1 WHERE hash=? AND published=0",file.sha256);
-      }
+      this.sql.exec("UPDATE objects SET published=1 WHERE hash IN (SELECT value FROM json_each(?)) AND published=0",
+        JSON.stringify([state.body.sha256,...state.assets.map(a=>a.sha256)]));
     }
     const receipt = {epoch:this.meta.epoch,opId:op.opId,entityId,rev,seq,tagRev,requestHash:item.hash,acceptedAt};
     this.sql.exec("INSERT INTO versions VALUES (?,?,?,?)",seq,entityId,rev,JSON.stringify(event));

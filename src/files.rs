@@ -21,6 +21,13 @@ pub use external::{
     External, open_external, open_hex, open_text_view, save_external, suggest_text,
 };
 
+pub(crate) fn validate_body(body: &str) -> Result<(), String> {
+    if body.contains('\0') {
+        return Err("正文包含空字符，请确认 Markdown 使用 UTF-8 编码".into());
+    }
+    Ok(())
+}
+
 pub(crate) fn extension(path: &Path) -> String {
     path.extension()
         .and_then(|v| v.to_str())

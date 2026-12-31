@@ -117,7 +117,24 @@ impl Cloud {
 
 impl Notebook {
     pub(super) fn cloud_frame(&mut self, ui: &mut Ui<'_>) {
-        if self.busy() || self.editor.composing() {
+        // A form edits the state the user saw when it opened. Do not apply a
+        // newer cloud snapshot behind it, even if the network job has finished.
+        if self.busy()
+            || self.editor.composing()
+            || matches!(
+                self.panel,
+                Some(
+                    Panel::Properties
+                        | Panel::New
+                        | Panel::Rename(_)
+                        | Panel::Remove(_)
+                        | Panel::AddTag
+                        | Panel::Trash(_)
+                        | Panel::Batch(..)
+                        | Panel::Conflict(_)
+                )
+            )
+        {
             return;
         }
         if let Err(err) = self.cloud_step() {

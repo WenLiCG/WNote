@@ -164,16 +164,19 @@ impl Search {
         let (input, rx) = mpsc::channel::<(u64, String)>();
         let (tx, output) = mpsc::channel();
         std::thread::spawn(move || {
-            let db = Store::open_reader(&path);
+            let mut db = Store::open_reader(&path);
             while let Ok(mut req) = rx.recv() {
                 while let Ok(new) = rx.try_recv() {
                     req = new;
                 }
+                if db.is_err() {
+                    db = Store::open_reader(&path);
+                }
                 let hits = db
                     .as_ref()
                     .map_err(Clone::clone)
-                    .and_then(|s| s.search(&req.1))
-                    .map(|v| v.into_iter().collect());
+                    .and_then(|db| db.search(&req.1))
+                    .map(|ids| ids.into_iter().collect());
                 if tx.send((req.0, hits)).is_err() {
                     break;
                 }
@@ -189,18 +192,31 @@ impl Search {
     }
     fn find(&mut self, q: &str) {
         self.seq += 1;
-        self.busy = !q.trim().is_empty();
+        let q = q.trim();
+        self.busy = !q.is_empty();
         if self.busy {
-            self.busy = self.input.send((self.seq, q.trim().to_owned())).is_ok();
+            // poll reports a disconnected worker and clears stale hits.
+            let _ = self.input.send((self.seq, q.to_owned()));
         } else {
             self.hits = None;
         }
     }
     fn poll(&mut self) -> R {
-        while let Ok((n, result)) = self.output.try_recv() {
-            if n == self.seq {
-                self.busy = false;
-                self.hits = Some(result?);
+        while self.busy {
+            let result = match self.output.try_recv() {
+                Ok((n, _)) if n != self.seq => continue,
+                Ok((_, result)) => result,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => Err("搜索线程已停止，请重新打开笔记库".into()),
+            };
+            self.busy = false;
+            // A failed search must not make the preceding list actionable.
+            match result {
+                Ok(hits) => self.hits = Some(hits),
+                Err(error) => {
+                    self.hits = Some(HashSet::new());
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -254,7 +270,7 @@ impl Notebook {
             },
         };
         session.zoom = session.zoom.clamp(12, 28);
-        let notes = store.notes()?;
+        let (notes, tags) = store.catalog()?;
         if stored.is_none()
             && let Some(n) = notes.iter().find(|n| !n.deleted)
         {
@@ -264,7 +280,6 @@ impl Notebook {
             });
         }
         session.active = session.active.min(session.pages.len().saturating_sub(1));
-        let tags = store.tags()?;
         let mut nb = Self {
             cloud: cloud::Cloud::open(&root),
             directory: directory::Directory::default(),
@@ -304,9 +319,8 @@ impl Notebook {
             || self.page().is_some_and(|p| p.draft.is_some())
     }
     fn refresh(&mut self) -> R {
-        self.notes = self.store.notes()?;
+        (self.notes, self.tags) = self.store.catalog()?;
         self.chrome.note_selection.needs_sync = true;
-        self.tags = self.store.tags()?;
         if self.scope == Scope::Missing && !self.notes.iter().any(|n| n.unavailable && !n.deleted) {
             self.scope = Scope::All;
         }

@@ -66,7 +66,58 @@ function App(){
 type View='edit'|'list'|'nav'
 type Panel='queue'|'devices'|'history'|'tag'|'batch'|'tags'|'logout'|null
 type Row={noteId:string;title:string;excerpt:string;time:number;tags:string[];trash:boolean;draft?:Draft}
-const shortDate=(time:number)=>new Date(time).toLocaleDateString('zh-CN',{month:'numeric',day:'numeric'})
+type Selection=Map<string,Note|undefined>
+const shortDate=new Intl.DateTimeFormat('zh-CN',{month:'numeric',day:'numeric'})
+const order=new Intl.Collator('zh')
+function Results({list,names,chosen,multi,click,empty}:{
+  list:Row[];names:Map<string,string>;chosen:Selection;multi:boolean;click:(e:MouseEvent,id:string)=>void;empty:string
+}){
+  const viewport=useRef<HTMLDivElement>(null)
+  const [top,scroll]=useState(0), [height,resize]=useState(innerHeight)
+  // Three non-wrapping lines and a 2px gap. Re-measure if fonts or zoom change.
+  const [stride,measure]=useState(101)
+  const [focus,pin]=useState('')
+  const size=Math.ceil(height/stride)+12
+  const start=Math.max(0,Math.min(Math.floor(top/stride)-6,list.length-size))
+  const end=Math.min(list.length,start+size)
+  const indices=Array.from({length:end-start},(_,i)=>i+start)
+  // Keep keyboard focus and adjacent Tab stops mounted during wheel scrolling.
+  const at=focus?list.findIndex(r=>r.noteId===focus):-1
+  if(at>=0){
+    for(let i=Math.max(0,at-1);i<=Math.min(list.length-1,at+1);i++)if(i<start||i>=end)indices.push(i)
+    indices.sort((a,b)=>a-b)
+  }
+  useEffect(()=>{
+    const el=viewport.current!
+    const row=el.querySelector('.item')
+    const observer=new ResizeObserver(()=>{
+      resize(el.clientHeight)
+      const h=row?.getBoundingClientRect().height
+      if(h)measure(h+2)
+    })
+    observer.observe(el)
+    if(row)observer.observe(row)
+    return ()=>observer.disconnect()
+  },[list,start,at])
+  return <div className="results" ref={viewport} onScroll={e=>scroll(e.currentTarget.scrollTop)}>
+    {!list.length?<div className="empty"><FolderOpen/>{empty}</div>:
+      <div role="list" style={{height:list.length*stride,position:'relative'}}>
+        {indices.map(i=>{
+          const r=list[i], selected=chosen.has(r.noteId)
+          return <div role="listitem" aria-posinset={i+1} aria-setsize={list.length} key={r.noteId} style={{position:'absolute',top:i*stride,width:'100%'}}>
+            <button className={'item '+(selected?'active':'')} aria-pressed={selected}
+              onFocus={()=>pin(r.noteId)} onBlur={e=>{if(!viewport.current?.contains(e.relatedTarget))pin('')}} onClick={e=>click(e,r.noteId)}>
+              {multi&&(selected?<SquareCheck/>:<Square/>)}
+              <div><strong>{r.title||'无标题笔记'}</strong>
+                <span>{r.excerpt.replace(/[#>*_\n]+/g,' ').trim()||'暂无正文'}</span>
+                <small>{r.draft?'草稿 · ':''}{shortDate.format(r.time)}{r.tags.length?'　'+r.tags.map(t=>names.get(t)).join(' · '):''}</small>
+              </div>
+            </button>
+          </div>
+        })}
+      </div>}
+  </div>
+}
 const historyLink=()=>/^#history=([0-9a-z]{26})$/i.exec(location.hash)?.[1]
 function Workspace({client}:{client:Client}) {
   const {db}=client
@@ -75,10 +126,10 @@ function Workspace({client}:{client:Client}) {
   const [panel,setPanel]=useState<Panel>(historyLink()?'history':location.hash==='#devices'?'devices':null)
   const [filter,setFilter]=useState('all')
   const [keyword,search]=useState('')
-  const [match,setMatch]=useState<Set<string>>(new Set())
+  const [match,setMatch]=useState<{term:string;notes:Mirror['notes'];hits:Set<string>}>()
   const [view,show]=useState<View>('list')
   const [multi,setMulti]=useState(false)
-  const [checked,check]=useState<string[]>([])
+  const [checked,check]=useState<Selection>(new Map())
   const [tag,setTag]=useState<TagNode>()
   const [collapsed,collapse]=useState(false)
   const [busy,working]=useState(false)
@@ -141,9 +192,16 @@ function Workspace({client}:{client:Client}) {
   const last=m.queue.at(-1)?.key
   useEffect(()=>{if(last&&navigator.onLine)void sync()},[last,sync])
   const names=useMemo(()=>paths(m.tree.nodes),[m.tree])
+  const tags=useMemo(()=>[...names].sort((a,b)=>order.compare(a[1],b[1])).map(([key,path])=>{
+    const parts=path.split('/')
+    return <div className={'node '+(filter===key?'active':'')} key={key} style={{paddingLeft:Math.min((parts.length-1)*13,78)}}>
+      <button title={path} onClick={()=>navigate(key)}><Hash/><span>{parts.at(-1)}</span></button>
+      <button title={'编辑标签 '+path} className="icon" onClick={()=>{setTag(m.tree.nodes.find(x=>x.id===key));setPanel('tag')}}><MoreHorizontal/></button>
+    </div>
+  }),[names,filter,m.tree])
   const rows=useMemo(()=>{
     const map=new Map<string,Row>()
-    for(const n of m.notes)map.set(n.noteId,{noteId:n.noteId,time:n.updatedAt,title:n.state.title,excerpt:n.excerpt,tags:n.state.tagIds,trash:n.state.trashed})
+    for(const n of m.notes.values())map.set(n.noteId,{noteId:n.noteId,time:n.updatedAt,title:n.state.title,excerpt:n.excerpt,tags:n.state.tagIds,trash:n.state.trashed})
     for(const d of m.drafts){
       const item=map.get(d.noteId)
       if(d.editorId!==editorId&&(item?.draft?.editorId===editorId||(item?.draft?.updated??0)>d.updated))continue
@@ -153,37 +211,44 @@ function Workspace({client}:{client:Client}) {
   },[m])
   const term=keyword.trim().toLowerCase()
   useEffect(()=>{
-    setMatch(new Set())
-    if(!term)return
+    if(!term){setMatch(undefined);return}
     let stopped=false
-    const timer=setTimeout(async()=>{
+    async function scan(){
+      const keys=[...new Set(Array.from(m.notes.values(),n=>n.state.body.sha256))]
       const hits=new Set<string>()
-      for(const n of m.notes){
-        if(stopped)return
-        const b=await db.blobs.get(n.state.body.sha256)
-        if(b&&(await b.text()).toLowerCase().includes(term))hits.add(n.noteId)
+      // Batch the IndexedDB lookups, but decode only one large body at a time.
+      for(let i=0;i<keys.length&&!stopped;i+=128){
+        const batch=await db.blobs.bulkGet(keys.slice(i,i+128))
+        for(const [j,b] of batch.entries()){
+          if(stopped)return
+          if(b&&(await b.text()).toLowerCase().includes(term))hits.add(keys[i+j])
+        }
       }
-      if(!stopped)setMatch(hits)
-    },180)
+      if(!stopped)setMatch({term,notes:m.notes,hits})
+    }
+    const timer=setTimeout(()=>void scan().catch(e=>{if(!stopped)warn(e)}),180)
     return ()=>{stopped=true;clearTimeout(timer)}
-  },[term,m.notes,db])
-  const list=rows.filter(r=>(filter==='draft'?r.draft:filter==='trash'?r.trash:
+  },[term,m.notes,db,warn])
+  const list=useMemo(()=>rows.filter(r=>(filter==='draft'?r.draft:filter==='trash'?r.trash:
     !r.trash&&(filter==='all'||r.tags.some(t=>t===filter||names.get(t)?.startsWith(names.get(filter)+'/'))))&&
-    (!term||[r.title,r.draft?.text??r.excerpt,...r.tags.map(t=>names.get(t))].some(x=>x?.toLowerCase().includes(term))||match.has(r.noteId)))
+    (!term||[r.title,r.draft?.text??r.excerpt,...r.tags.map(t=>names.get(t))].some(x=>x?.toLowerCase().includes(term))||
+      match?.term===term&&match.notes===m.notes&&match.hits.has(m.notes.get(r.noteId)?.state.body.sha256??''))),
+    [rows,filter,names,term,match,m.notes])
   // Keep the editor mounted even if a live query or another tab changes the list.
   const active=writing||selected||list[0]?.noteId||''
   const row=rows.find(r=>r.noteId===active)
-  const current=m.notes.find(n=>n.noteId===active)
-  const chosen=multi?checked:[active]
+  const current=m.notes.get(active)
+  const chosen=multi?checked:new Map([[active,current?.state]])
+  const allChecked=checked.size>0&&checked.size===list.length&&list.every(r=>checked.has(r.noteId))
   const issues=m.queue.filter(op=>op.issue)
   const base={client,m,close,warn}
   const count=rows.filter(r=>!r.trash).length
-  function cancel(){check([]);setMulti(false)}
+  function cancel(){check(new Map());setMulti(false);anchor.current=''}
   function navigate(key:string){
     setFilter(key);select('');search('');show('list');cancel()
   }
   function open(noteId:string){
-    cancel();select(noteId);show('edit')
+    cancel();anchor.current=noteId;select(noteId);show('edit')
   }
   async function create() {
     const noteId=id()
@@ -191,34 +256,39 @@ function Workspace({client}:{client:Client}) {
     if(filter==='trash')navigate('all')
     search('');open(noteId)
   }
+  function selection(items:Row[]){
+    return new Map(items.map(r=>[r.noteId,m.notes.get(r.noteId)?.state]))
+  }
   function click(e:MouseEvent,noteId:string){
-    if(!multi&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey){anchor.current=noteId;open(noteId);return}
-    const prev=multi?checked:active===noteId?[]:[active]
-    let next:string[]
+    if(!multi&&!e.ctrlKey&&!e.metaKey&&!e.shiftKey){open(noteId);return}
+    let next:Selection
     if(e.shiftKey){
-      const start=Math.max(0,list.findIndex(r=>r.noteId===(anchor.current||active)))
       const end=list.findIndex(r=>r.noteId===noteId)
-      next=list.slice(Math.min(start,end),Math.max(start,end)+1).map(r=>r.noteId)
+      const at=list.findIndex(r=>r.noteId===(anchor.current||active))
+      const start=at<0?end:at
+      next=selection(list.slice(Math.min(start,end),Math.max(start,end)+1))
     }else{
-      next=prev.includes(noteId)?prev.filter(n=>n!==noteId):[...prev,noteId]
+      next=new Map(multi||active!==noteId&&list.some(r=>r.noteId===active)?chosen:[])
+      if(!next.delete(noteId))next.set(noteId,m.notes.get(noteId)?.state)
       anchor.current=noteId
     }
     setMulti(true);check(next)
   }
   async function change(transform:(n:Note)=>Note) {
-    await db.write(async state=>{
-      for(const key of chosen){
-        if(state.drafts.some(d=>d.noteId===key))throw Error('选中的笔记有草稿，请先保存或放弃草稿')
-        const n=state.notes.find(n=>n.noteId===key)
-        if(!n||stamp(n.state)!==stamp(m.notes.find(u=>u.noteId===key)?.state))throw Error('笔记已变更，请重新选择')
+    if(multi&&list.filter(r=>chosen.has(r.noteId)).length!==chosen.size)throw Error('列表已变更，请重新选择')
+    await db.write((state,enqueue)=>{
+      if(state.drafts.some(d=>chosen.has(d.noteId)))throw Error('选中的笔记有草稿，请先保存或放弃草稿')
+      for(const [key,expected] of chosen){
+        const n=state.notes.get(key)
+        if(!n||stamp(n.state)!==stamp(expected))throw Error('笔记已变更，请重新选择')
         const next=transform(n.state)
-        if(stamp(next)!==stamp(n.state))await db.enqueue(state,key,next,n.excerpt)
+        if(stamp(next)!==stamp(n.state))enqueue(key,next,n.excerpt)
       }
     })
     cancel();close()
   }
   function trash(restore:boolean){
-    if(!restore&&!confirm('将 '+chosen.length+' 篇笔记移到回收站？'))return
+    if(!restore&&!confirm('将 '+chosen.size+' 篇笔记移到回收站？'))return
     change(n=>({...n,trashed:!restore})).then(()=>{select('');show('list')}).catch(warn)
   }
   useEffect(()=>{
@@ -227,7 +297,7 @@ function Workspace({client}:{client:Client}) {
       if(e.key==='Escape'){cancel();return}
       if(!e.metaKey&&!e.ctrlKey)return
       if(e.key.toLowerCase()==='k'){e.preventDefault();if(writing)return;show('list');requestAnimationFrame(()=>input.current?.focus())}
-      if(e.key.toLowerCase()==='a'&&multi&&e.target!==input.current){e.preventDefault();check(list.map(r=>r.noteId))}
+      if(e.key.toLowerCase()==='a'&&multi&&e.target!==input.current){e.preventDefault();check(selection(list))}
     }
     window.addEventListener('keydown',key)
     return ()=>window.removeEventListener('keydown',key)
@@ -269,11 +339,7 @@ function Workspace({client}:{client:Client}) {
       </nav>
       <div className="tagheading"><span>标签</span><button className="icon" title="新建标签" onClick={()=>{setTag(undefined);setPanel('tag')}}><Plus/></button></div>
       <div className="tree">
-        {[...names].sort((a,b)=>a[1].localeCompare(b[1],'zh')).map(([key,path])=>
-          <div className={'node '+(filter===key?'active':'')} key={key} style={{paddingLeft:Math.min((path.split('/').length-1)*13,78)}}>
-            <button title={path} onClick={()=>navigate(key)}><Hash/><span>{path.split('/').at(-1)}</span></button>
-            <button title={'编辑标签 '+path} className="icon" onClick={()=>{setTag(m.tree.nodes.find(x=>x.id===key));setPanel('tag')}}><MoreHorizontal/></button>
-          </div>)}
+        {tags}
         {!names.size&&<button className="muted" onClick={()=>{setTag(undefined);setPanel('tag')}}><Tag/>创建第一个标签</button>}
       </div>
       <footer>
@@ -296,38 +362,30 @@ function Workspace({client}:{client:Client}) {
       <div className="search"><Search/><input ref={input} type="search" placeholder="搜索笔记" value={keyword} onChange={e=>{search(e.target.value);select('');cancel()}}/>{!keyword&&<kbd>Ctrl K</kbd>}</div>
       {term&&<small className="hint">搜索标题、标签、摘要和已缓存的正文</small>}
       {multi&&<div className="batch row">
-        <button title="全选" onClick={()=>check(checked.length===list.length?[]:list.map(r=>r.noteId))}>{checked.length===list.length?<SquareCheck/>:<Square/>}{checked.length} 篇</button>
-        <button disabled={!checked.length} title="批量修改标签" onClick={()=>setPanel('batch')}><Tag/>标签</button>
-        <button title={filter==='trash'?'恢复':'移至回收站'} disabled={!checked.length} onClick={()=>trash(filter==='trash')}>{filter==='trash'?<ArchiveRestore/>:<Trash2/>}</button>
+        <button title="全选" onClick={()=>check(allChecked?new Map():selection(list))}>{allChecked?<SquareCheck/>:<Square/>}{checked.size} 篇</button>
+        <button disabled={!checked.size} title="批量修改标签" onClick={()=>setPanel('batch')}><Tag/>标签</button>
+        <button title={filter==='trash'?'恢复':'移至回收站'} disabled={!checked.size} onClick={()=>trash(filter==='trash')}>{filter==='trash'?<ArchiveRestore/>:<Trash2/>}</button>
       </div>}
-      <div className="results">
-        {list.map(r=><button className={'item '+((multi?checked.includes(r.noteId):active===r.noteId)?'active':'')} key={r.noteId} onClick={e=>click(e,r.noteId)}>
-          {multi&&(checked.includes(r.noteId)?<SquareCheck/>:<Square/>)}
-          <div><strong>{r.title||'无标题笔记'}</strong>
-            <span>{r.excerpt.replace(/[#>*_\n]+/g,' ').trim()||'暂无正文'}</span>
-            <small>{r.draft?'草稿 · ':''}{shortDate(r.time)}{r.tags.length?'　'+r.tags.map(t=>names.get(t)).join(' · '):''}</small>
-          </div>
-        </button>)}
-        {!list.length&&<div className="empty"><FolderOpen/>{m.cursor<0&&busy?'正在加载…':term?'未找到匹配笔记':'这里还没有笔记'}</div>}
-      </div>
+      <Results list={list} chosen={chosen} names={names} multi={multi} click={click}
+        empty={m.cursor<0&&busy?'正在加载…':term?'未找到匹配笔记':'这里还没有笔记'}/>
       <div className="row foot"><small>{list.length} 篇</small><button onClick={()=>setPanel('queue')}>{status}<ChevronRight/></button></div>
     </section>
     <section className="document">
       {(problem||issues.length>0)&&<div className="notice"><button onClick={()=>setPanel('queue')}><AlertCircle/>{problem||'有 '+issues.length+' 项需要处理'}<ChevronRight/></button></div>}
       {row||writing?<Editor key={active} {...base} current={current} draft={row?.draft} editorId={editorId} open={open}
         protect={noteId=>{if(noteId)select(noteId);protect(old=>noteId||old===active?noteId:old)}}
-        back={()=>{if(!writing)show('list')}} trash={()=>trash(!!row?.trash)} history={()=>setPanel('history')} readonly={multi}/>
+        back={()=>{if(!writing)show('list')}} trash={()=>trash(!!row?.trash)} history={()=>{select(active);setPanel('history')}} readonly={multi}/>
         :<div className="empty">
           <button className="onlyMobile" onClick={()=>show('list')}><ArrowLeft/>返回列表</button>
           <FilePenLine/><h2>{term?'选择一篇笔记':'从一篇笔记开始'}</h2>
           <button className="primary" onClick={()=>create().catch(warn)}><Plus/>新建笔记</button>
         </div>}
     </section>
-    {panel==='history'&&<History {...base} noteId={active} open={open}/>}
+    {panel==='history'&&<History key={active} {...base} noteId={active} open={open}/>}
     {panel==='devices'&&<Devices {...base}/>}
     {panel==='queue'&&<Queue {...base} problem={problem} sync={sync} busy={busy} open={open}/>}
     {panel==='tag'&&<Tags {...base} tag={tag} initial={filter} after={()=>navigate('all')}/>}
-    {panel==='batch'&&<Dialog title={'修改 '+chosen.length+' 篇笔记的标签'} close={close}>
+    {panel==='batch'&&<Dialog title={'修改 '+chosen.size+' 篇笔记的标签'} close={close}>
       <div className="stack">{[...names].map(([key,path])=><div key={key} className="row"><span>{path}</span>
         <button onClick={()=>change(n=>({...n,tagIds:[...new Set([...n.tagIds,key])]})).catch(warn)}><Plus/>添加</button>
         <button onClick={()=>change(n=>({...n,tagIds:n.tagIds.filter(t=>t!==key)})).catch(warn)}><X/>移除</button>
@@ -338,7 +396,7 @@ function Workspace({client}:{client:Client}) {
       <p>{m.queue.length||m.drafts.length?'本机还有草稿或待同步内容，请先保存并完成同步。':'将清除此笔记库在本机的缓存。'}</p>
       <div className="actions"><button onClick={close} disabled={loggingOut}>取消</button><button className="primary" disabled={loggingOut||busy||!!writing||!!m.queue.length||!!m.drafts.length} onClick={()=>logout().catch(warn)}><Check/>确认退出</button></div>
     </Dialog>}
-    {error&&createPortal(<div className="toast" role="alert">{error}<button className="icon" onClick={()=>report('')}><X/></button></div>,document.querySelector('dialog[open]')??document.body)}
+    {error&&createPortal(<div className="toast" role="alert">{error}<button className="icon" aria-label="关闭提示" onClick={()=>report('')}><X/></button></div>,document.querySelector('dialog[open]')??document.body)}
   </main>
 }
 createRoot(document.getElementById('root')!).render(<App/>)

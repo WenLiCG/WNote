@@ -278,18 +278,7 @@ impl Notebook {
             }
             divider(ui);
         }
-        if self.supports_outline()
-            && glyph_button(
-                ui,
-                I::Search,
-                "在文中查找  Ctrl+F",
-                self.chrome.find.open,
-                BUTTON_SMALL,
-            )
-            .clicked()
-        {
-            self.open_find();
-        }
+        self.find_button(ui);
         let source = self.page().is_some_and(|p| p.view.source);
         if glyph_button(
             ui,
@@ -310,6 +299,21 @@ impl Notebook {
             self.chrome.save_requested = true;
         }
         Ok(())
+    }
+
+    pub(super) fn find_button(&mut self, ui: &mut Ui<'_>) {
+        if self.supports_outline()
+            && glyph_button(
+                ui,
+                I::Search,
+                "在文中查找  Ctrl+F",
+                self.chrome.find.open,
+                BUTTON_SMALL,
+            )
+            .clicked()
+        {
+            self.open_find();
+        }
     }
 
     fn editor_area(&mut self, ui: &mut Ui<'_>, width: f32) -> cpui::Rect {

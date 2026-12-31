@@ -38,6 +38,22 @@ async function browser({origin,key,send=fetch}) {
   return {api,upload,commit,epoch,q}
 }
 
+test('Chunked JSON respects byte limits and UTF-8 boundaries without Content-Length',async t=>{
+  const {origin,key,close}=await service()
+  t.after(close)
+  async function login(...parts){
+    const response=await fetch(origin+'/v2/session',{method:'POST',duplex:'half',credentials:'omit',redirect:'manual',
+      headers:{Origin:origin,'Content-Type':'application/json'},
+      body:new ReadableStream({start(c){for(const part of parts)c.enqueue(Buffer.from(part));c.close()}})})
+    return (await response.json()).code??response.status
+  }
+  const start='{"key":"'
+  assert.equal(await login(start,key,'"}'),200)
+  assert.equal(await login(start,[0xe4],[0xb8,0xad],'"}'),'unauthorized')
+  assert.equal(await login(start,[0xe4],'"}'),'invalid_utf8')
+  assert.equal(await login(start,'a'.repeat(16384),'"}'),'too_large')
+})
+
 test('Sequential failed uploads do not reserve concurrent upload slots',async t=>{
   const local=await service()
   t.after(local.close)
@@ -116,6 +132,67 @@ test('History excerpts keep a full Unicode character at the preview boundary',as
   assert.equal(version.excerpt,'a📝')
 })
 
+test('New bodies must be text, binary assets keep all bytes, and manifest checks respect ownership',async t=>{
+  const local=await service()
+  t.after(local.close)
+  const a=await browser(local), b=await browser(local)
+  const {api,q,epoch,upload,commit}=a
+  const binary=Buffer.from('中文\0正文')
+  const asset=await upload(binary,'asset')
+  const missing=async (client,objects,purpose='asset')=>
+    (await client.api('objects/check'+q+'&purpose='+purpose,'POST',{objects})).missing
+  assert.deepEqual(await missing(a,[asset,asset]),[])
+  assert.deepEqual(await missing(b,[asset,asset]),[asset.sha256])
+  assert.deepEqual(await missing(a,[asset],'body'),[asset.sha256])
+  assert.equal((await upload(binary,'body',422)).code,'invalid_text')
+  assert.deepEqual(await missing(a,[asset],'body'),[asset.sha256])
+  const path='assets/'+asset.sha256+'.bin'
+  const body=await upload('[下载]('+path+')')
+  const noteId=id(1)
+  const op={epoch,kind:'note',writeSchema:2,noteId,opId:id(2),baseRev:0,
+    state:{title:'附件',body,assets:[{...asset,path}],tagIds:[],trashed:false}}
+  assert.deepEqual((await b.commit(op)).problem.missing,[body.sha256,asset.sha256])
+  assert.equal((await commit(op)).ok,true)
+  assert.deepEqual(await missing(b,[asset,file('a'),{...asset,bytes:0},file('a')]),[file('a').sha256,asset.sha256])
+  assert.deepEqual(await b.api('objects/'+asset.sha256+q),binary)
+  assert.equal((await api('notes/'+noteId+'/versions/1'+q)).restorable,true)
+  const assets=Array.from({length:512},(_,i)=>({...asset,path:'assets/'+asset.sha256+'.'+String(i).padStart(3,'0')}))
+  const full=await upload(assets.map(a=>'[文件]('+a.path+')').join('\n'))
+  const next={...op,opId:id(3),baseRev:1,state:{...op.state,body:full,assets}}
+  assets[511].bytes++
+  assert.deepEqual((await commit(next)).problem.missing,[asset.sha256])
+  await b.api('objects/'+full.sha256+q,'GET',undefined,404)
+  assets[511].bytes--
+  assert.equal((await commit(next)).receipt.rev,2)
+  assert.equal((await api('notes/'+noteId+'/versions/2'+q)).restorable,true)
+})
+
+test('Tag promotion, rejected edits and historical reads keep revision-specific membership',async t=>{
+  const local=await service()
+  t.after(local.close)
+  const {api,q,epoch,upload,commit}=await browser(local)
+  let seq=0
+  const base=()=>({opId:id(++seq),epoch,writeSchema:2})
+  const tags=(baseRev,upsert,removeIds=[])=>commit({...base(),kind:'tags',baseRev,state:{upsert,removeIds}})
+  const body=await upload('正文'), noteId=id(8)
+  const save=(baseRev,tagIds)=>commit({...base(),kind:'note',noteId,baseRev,
+    state:{title:'标题',body,assets:[],tagIds,trashed:false}})
+  const [a,b,c]=[101,102,103].map(i=>({id:id(i),name:String(i),parentId:i===101?null:id(i-1)}))
+  assert.equal((await tags(0,[a,b,c])).receipt.rev,1)
+  assert.equal((await save(0,[a.id,c.id])).receipt.tagRev,1)
+  assert.equal((await tags(1,[{...a,parentId:c.id}])).problem.code,'invalid_tag')
+  assert.equal((await api('info')).treeRev,1)
+  assert.equal((await tags(1,[{...c,name:'移动'}],[b.id,a.id])).receipt.rev,2)
+  const {tree}=await api('snapshot'+q)
+  assert.deepEqual(tree.nodes,[{...c,name:'移动',parentId:null}])
+  const {atRevision}=await api('notes/'+noteId+'/versions/1'+q)
+  assert.deepEqual(atRevision,[{id:a.id,path:'101'},{id:c.id,path:'101/102/103'}])
+  assert.deepEqual((await save(1,[b.id])).problem.invalidTags,[b.id])
+  assert.deepEqual((await tags(2,[b,a])).problem.invalidTags,[b.id])
+  assert.equal((await save(1,[c.id])).receipt.tagRev,2)
+  assert.deepEqual((await api('changes'+q+'&after=0')).events.map(x=>x.seq),[1,2,3,4])
+})
+
 test('Markdown managed attachments agree with desktop metadata and entity rules',async t=>{
   const local=await service()
   t.after(local.close)
@@ -126,6 +203,7 @@ test('Markdown managed attachments agree with desktop metadata and entity rules'
   // src/files/assets.rs: destinations() uses pulldown-cmark with YAML and
   // plus metadata enabled. A blank first line is a divider, not metadata.
   const examples=[
+    ['plain text & assets/'+asset.sha256,false],
     ['---\n\n'+image+'\n\n---\n',true],
     ['+++\n \t\n'+image+'\n\n+++\n',true],
     ['---\ntitle: '+image+'\n...\n正文',false],
@@ -167,7 +245,7 @@ test('A legacy body can be resubmitted without an upload and restored after re-r
       export default worker
       export class Library extends Base {
         execute(call) {
-          if(call.registration?.paths)call.registration.paths=[]
+          if(call.registration)call.registration.paths=[]
           const reply=JSON.parse(super.execute(call))
           delete reply.recheck
           return JSON.stringify(reply)
@@ -196,7 +274,16 @@ test('A legacy body can be resubmitted without an upload and restored after re-r
   const frozen=save(3,1,[{...asset,path}])
   assert.equal((await commit(save(2,0,[]))).ok,true)
   assert.equal((await commit(frozen)).problem.code,'invalid_manifest')
+  // Simulate an old registration for bytes that no longer qualify as text.
+  const old=await upload('old\0text','asset')
+  const original={...save(20,0,[]),noteId:id(21)}
+  original.state.body=old
+  assert.equal((await commit(original)).ok,true)
   await mf.setOptions(await options(false))
+  assert.deepEqual(await api('objects/'+old.sha256+q),Buffer.from('old\0text'))
+  const repaired=await upload('old text')
+  assert.equal((await commit({...original,baseRev:1,opId:id(22),state:{...original.state,body:repaired}})).receipt.rev,2)
+  assert.deepEqual((await api('history/'+id(21)+q)).events.map(v=>v.state.body),[repaired,old])
   const wrong=save(4,1,[{...asset,path:path+'.gif'}])
   assert.equal((await commit(wrong)).problem.code,'invalid_path')
   wrong.state.assets[0].path=path.replace('.png','.gif')

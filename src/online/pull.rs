@@ -11,15 +11,42 @@ struct Feed {
 }
 
 impl Feed {
-    fn note(&mut self, event: &Value) -> Result<()> {
+    fn note(&mut self, event: &mut Value, snapshot: bool) -> Result<()> {
         let id = event["noteId"].as_str().ok_or("云端缺少笔记编号")?;
         files::validate_id(id)?;
-        if event["kind"] != "note" || number(&event["rev"])? == 0 || number(&event["seq"])? == 0 {
+        let rev = number(&event["rev"])?;
+        if event["kind"] != "note" || rev == 0 || number(&event["seq"])? == 0 {
             return Err("云端笔记版本无效".into());
         }
-        self.notes.insert(id.to_owned(), event.clone());
+        if let Some(prev) = self.notes.get(id)
+            && (snapshot || number(&prev["rev"])? + 1 != rev)
+        {
+            return Err("快照笔记重复或增量版本不连续".into());
+        }
+        self.notes.insert(id.to_owned(), event.take());
         Ok(())
     }
+}
+
+// The append-only feed contains every event in (after, cursor]. Accepting a
+// hole would permanently skip a saved version when we persist the cursor.
+fn check_page(page: &Value, after: u64, through: Option<u64>) -> Result<(u64, u64)> {
+    let high = number(&page["through"])?;
+    let cursor = number(&page["cursor"])?;
+    let events = page["events"].as_array().ok_or("增量缺少事件")?;
+    if cursor > high
+        || through.is_some_and(|bound| bound != high)
+        || page["more"].as_bool() != Some(cursor < high)
+        || (cursor < high && events.is_empty())
+        || cursor.checked_sub(after) != Some(events.len() as u64)
+        || events
+            .iter()
+            .enumerate()
+            .any(|(i, event)| event["seq"].as_u64() != Some(after + i as u64 + 1))
+    {
+        return Err("增量分页水位无效或事件不连续".into());
+    }
+    Ok((cursor, high))
 }
 
 impl Sync<'_> {
@@ -52,14 +79,12 @@ impl Sync<'_> {
         let mut complete = true;
         for (id, event) in feed.notes {
             let rev = number(&event["rev"])?;
-            if rev <= revision(self.db, &id)?
-                || self
-                    .db
-                    .prepare_cached("SELECT 1 FROM cloud_inbox WHERE id=?1 AND rev>=?2")
-                    .sql()?
-                    .exists(params![id, rev])
-                    .sql()?
-            {
+            if exists(
+                self.db,
+                "SELECT 1 FROM cloud_base WHERE id=?1 AND rev>=?2
+                 UNION ALL SELECT 1 FROM cloud_inbox WHERE id=?1 AND rev>=?2",
+                params![id, rev],
+            )? {
                 continue;
             }
             if number(&event["tagRev"])? > feed.rev {
@@ -124,7 +149,7 @@ impl Sync<'_> {
         let mut through = None;
         let mut visited = BTreeSet::new();
         loop {
-            let page = self.page(&path)?;
+            let mut page = self.page(&path)?;
             let high = number(&page["through"])?;
             if let Some(previous) = through {
                 if previous != high {
@@ -146,11 +171,11 @@ impl Sync<'_> {
                     feed.rev = rev;
                 }
             }
-            for event in page["notes"].as_array().ok_or("快照缺少笔记列表")? {
+            for event in page["notes"].as_array_mut().ok_or("快照缺少笔记列表")? {
                 if number(&event["seq"])? > high {
                     return Err("快照笔记超出水位".into());
                 }
-                feed.note(event)?;
+                feed.note(event, true)?;
             }
             if page.get("next") == Some(&Value::Null) {
                 return Ok(high);
@@ -170,20 +195,9 @@ impl Sync<'_> {
             if let Some(bound) = through {
                 path.push_str(&format!("&through={bound}"));
             }
-            let page = self.page(&path)?;
-            let high = number(&page["through"])?;
-            let cursor = number(&page["cursor"])?;
-            if cursor > high || cursor < after || through.is_some_and(|prev| prev != high) {
-                return Err("增量分页水位无效".into());
-            }
-            through = Some(high);
-            let mut last = after;
-            for event in page["events"].as_array().ok_or("增量缺少事件")? {
-                let seq = number(&event["seq"])?;
-                if seq <= last || seq > cursor {
-                    return Err("增量事件次序无效".into());
-                }
-                last = seq;
+            let mut page = self.page(&path)?;
+            let (cursor, high) = check_page(&page, after, through)?;
+            for event in page["events"].as_array_mut().ok_or("增量缺少事件")? {
                 if event["kind"] == "tags" {
                     let rev = number(&event["rev"])?;
                     if rev <= feed.rev {
@@ -194,16 +208,59 @@ impl Sync<'_> {
                     }
                     patch_tree(&mut feed.tree, &event["state"])?;
                     feed.rev = rev;
-                    feed.tree_seq = seq;
+                    feed.tree_seq = number(&event["seq"])?;
                 } else {
-                    feed.note(event)?;
+                    feed.note(event, false)?;
                 }
             }
-            match page["more"].as_bool() {
-                Some(true) if after < cursor => after = cursor,
-                Some(false) if cursor == high => return Ok(high),
-                _ => return Err("未收到完整的增量分页".into()),
+            if cursor == high {
+                return Ok(high);
             }
+            after = cursor;
+            through = Some(high);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshots_are_unique_and_only_consecutive_changes_can_replace_a_note() {
+        let mut feed = Feed {
+            tree: Tree::new(),
+            rev: 0,
+            tree_seq: 0,
+            notes: BTreeMap::new(),
+        };
+        let id = "00000000000000000000000001";
+        let event = |rev| json!({"kind":"note","noteId":id,"seq":rev,"rev":rev});
+        feed.note(&mut event(3), true).unwrap();
+        assert!(feed.note(&mut event(4), true).is_err());
+        assert!(feed.note(&mut event(5), false).is_err());
+        feed.note(&mut event(4), false).unwrap();
+        assert_eq!(feed.notes[id]["rev"], 4);
+    }
+
+    #[test]
+    fn incremental_pages_cannot_skip_events_or_change_the_bound() {
+        let page = json!({"through":15,"cursor":14,"more":true,"events":[{"seq":13},{"seq":14}]});
+        assert_eq!(check_page(&page, 12, None), Ok((14, 15)));
+        assert!(check_page(&page, 12, Some(16)).is_err());
+        assert!(check_page(&page, 11, None).is_err());
+        let mut bad = page.clone();
+        bad["events"][1]["seq"] = json!(13);
+        assert!(check_page(&bad, 12, None).is_err());
+        let mut last = page;
+        last["more"] = json!(false);
+        assert!(check_page(&last, 12, None).is_err());
+        last["cursor"] = json!(15);
+        assert!(check_page(&last, 12, None).is_err());
+        last["events"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"seq":15}));
+        assert_eq!(check_page(&last, 12, Some(15)), Ok((15, 15)));
     }
 }

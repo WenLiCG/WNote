@@ -95,9 +95,7 @@ fn read_text(mut file: File) -> Result<String> {
     let mut body = String::new();
     file.read_to_string(&mut body)
         .map_err(|e| format!("无法读取 UTF-8 正文（{e}）"))?;
-    if body.contains('\0') {
-        return Err("文件含二进制内容".into());
-    }
+    files::validate_body(&body)?;
     Ok(body)
 }
 

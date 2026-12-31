@@ -76,7 +76,16 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   const names=useMemo(()=>paths(m.tree.nodes),[m.tree.nodes])
   const state=current?.state,base=stamp(state)
   const outdated=dirty&&d?.base!==base
-  const stale=dirty&&d&&d.editorId!==editorId&&!m.drafts.some(other=>sameDraft(other,d))
+  // A peer can discard even the draft created by this window. Wait for liveQuery
+  // to observe its first durable write before interpreting absence as removal.
+  const observed=useRef(false)
+  useEffect(()=>{
+    if(!dirty)observed.current=false
+    else if(draft?.editorId===editorId)observed.current=true
+  },[draft,dirty,editorId])
+  const stale=dirty&&d&&(d.editorId===editorId
+    ?safe&&!busy&&observed.current&&draft?.editorId!==editorId
+    :!m.drafts.some(other=>sameDraft(other,d)))
   const canEdit=!readonly&&!stale&&(!state?.trashed||dirty)
   const pending=m.queue.filter(o=>o.entity===d?.noteId)
   const noteId=current?.noteId??draft?.noteId
@@ -139,12 +148,13 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   }
   async function discard(){
     if(!d||!confirm('放弃这份本机草稿？已保存的版本保持不变。'))return
-    await db.transaction('rw',db.drafts,async()=>{
+    await db.transaction('rw',[db.drafts,db.meta],async()=>{
       const key:[string,string]=[d.editorId,d.noteId]
       const old=await db.drafts.get(key)
       const changed=d.editorId!==editorId ? !sameDraft(old,d) :
         old&&old.generation!==d.generation&&(!writeError||old.generation>d.generation)
       if(changed)throw Error('另一窗口已更新草稿，请先重新核对')
+      await db.finishDraft(d)
       await db.drafts.delete(key)
     })
     show(null);setDirty(false);durable();latest.current=undefined;setD(undefined)

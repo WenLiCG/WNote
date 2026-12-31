@@ -352,10 +352,11 @@ impl Notebook {
             return Err("草稿状态已变化，请重新打开。".into());
         }
         let copy = if keep_both {
-            Some(
-                self.store
-                    .create(&format!("{}（草稿副本）", n.title), &n.body, &n.tags)?,
-            )
+            Some(self.store.create(
+                &crate::store::copy_title(&n.title, "（草稿副本）"),
+                &n.body,
+                &n.tags,
+            )?)
         } else {
             None
         };

@@ -133,6 +133,10 @@ impl Editor {
         self.doc.text()
     }
 
+    pub fn slice(&self, bytes: Range<usize>) -> std::borrow::Cow<'_, str> {
+        self.doc.engine.buffer().slice(bytes)
+    }
+
     pub fn short_selection(&self) -> Option<String> {
         let (a, b, _) = self.position();
         if !(1..=1024).contains(&a.abs_diff(b)) {

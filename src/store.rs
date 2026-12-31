@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use memchr::memmem::Finder;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, backup::Backup,
-    params, types::ValueRef,
+    params,
 };
 use ulid::Ulid;
 use unicode_normalization::UnicodeNormalization;
@@ -137,10 +137,21 @@ pub struct Tag {
 
 pub struct Store {
     library: Connection,
+    search_cache: std::cell::RefCell<Option<SearchResult>>,
     root: Option<PathBuf>,
     sync_changed: std::cell::Cell<bool>,
     // External file drafts belong to the device, not to a portable library backup.
     local: Option<Connection>,
+}
+
+type SearchRecord = (String, Vec<u8>, Vec<u8>);
+
+struct SearchResult {
+    version: (i64, u64),
+    query: String,
+    ids: Vec<String>,
+    // Only retain a small library. Large ones are streamed from SQLite.
+    records: Option<Vec<SearchRecord>>,
 }
 
 fn now() -> i64 {
@@ -154,16 +165,66 @@ fn new_id() -> String {
     Ulid::new().to_string().to_ascii_lowercase()
 }
 
-fn db_error(error: rusqlite::Error) -> String {
-    format!("笔记库操作失败（{error}）")
+pub(crate) fn copy_title(title: &str, suffix: &str) -> String {
+    // The copy can become the only surviving record of a local title.
+    if title.chars().count() + suffix.chars().count() <= 1024 {
+        format!("{title}{suffix}")
+    } else {
+        title.to_owned()
+    }
+}
+
+pub(crate) trait Sql<T> {
+    fn sql(self) -> Result<T>;
+}
+
+impl<T> Sql<T> for rusqlite::Result<T> {
+    fn sql(self) -> Result<T> {
+        self.map_err(|error| format!("笔记库操作失败（{error}）"))
+    }
+}
+
+pub(crate) fn transaction<T>(
+    db: &Connection,
+    f: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).sql()?;
+    let result = f(&tx)?;
+    tx.commit().sql()?;
+    Ok(result)
+}
+
+pub(crate) fn exists(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<bool> {
+    db.prepare_cached(sql).sql()?.exists(args).sql()
+}
+
+pub(crate) fn scalar<T: rusqlite::types::FromSql>(
+    db: &Connection,
+    sql: &str,
+    args: impl rusqlite::Params,
+) -> rusqlite::Result<T> {
+    db.prepare_cached(sql)?.query_row(args, |row| row.get(0))
+}
+
+fn strings(db: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<String>> {
+    db.prepare_cached(sql)
+        .sql()?
+        .query_map(args, |r| r.get(0))
+        .sql()?
+        .collect::<rusqlite::Result<_>>()
+        .sql()
+}
+
+fn query_ids(db: &Connection, sql: &str) -> Result<Vec<String>> {
+    strings(db, sql, [])
 }
 
 fn write<T>(db: &Connection, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(db_error)?;
-    let result = action(&tx)?;
-    cloud::capture(&tx)?;
-    tx.commit().map_err(db_error)?;
-    Ok(result)
+    transaction(db, |tx| {
+        let result = action(tx)?;
+        cloud::capture(tx)?;
+        Ok(result)
+    })
 }
 
 fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Connection> {
@@ -173,36 +234,29 @@ fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Con
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
     };
-    let db = Connection::open_with_flags(path, flags).map_err(db_error)?;
-    db.busy_timeout(Duration::from_secs(2)).map_err(db_error)?;
+    let db = Connection::open_with_flags(path, flags).sql()?;
+    db.busy_timeout(Duration::from_secs(2)).sql()?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL;")
-        .map_err(db_error)?;
-    let kind: u32 = db
-        .query_row("PRAGMA application_id", [], |r| r.get(0))
-        .map_err(db_error)?;
-    let version: u32 = db
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .map_err(db_error)?;
+        .sql()?;
+    let kind: u32 = scalar(&db, "PRAGMA application_id", []).sql()?;
+    let version: u32 = scalar(&db, "PRAGMA user_version", []).sql()?;
     if !readonly && kind == 0 && version == 0 {
         write(&db, |tx| {
-            let occupied: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
-                    [],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
+            let occupied: bool = scalar(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%')",
+                [],
+            )
+            .sql()?;
             if occupied {
                 return Err("目标文件已有其他数据，未初始化笔记库".into());
             }
-            tx.execute_batch(schema).map_err(db_error)?;
+            tx.execute_batch(schema).sql()?;
             if app_id == LIBRARY_ID {
-                tx.execute_batch(markdown::SCHEMA).map_err(db_error)?;
+                tx.execute_batch(markdown::SCHEMA).sql()?;
             }
-            tx.pragma_update(None, "application_id", app_id)
-                .map_err(db_error)?;
-            tx.pragma_update(None, "user_version", expected)
-                .map_err(db_error)?;
+            tx.pragma_update(None, "application_id", app_id).sql()?;
+            tx.pragma_update(None, "user_version", expected).sql()?;
             Ok(())
         })?;
     } else if !readonly && app_id == LIBRARY_ID && kind == LIBRARY_ID && version == 1 {
@@ -216,7 +270,7 @@ fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Con
     // The backup path uses SQLite's snapshot API, never a live file copy.
     if !readonly && path != Path::new(":memory:") {
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
-            .map_err(db_error)?;
+            .sql()?;
     }
     Ok(db)
 }
@@ -239,6 +293,7 @@ impl Store {
         let local = connect(Path::new(&session), SESSION_ID, SESSION_SCHEMA, false)?;
         let store = Self {
             library,
+            search_cache: Default::default(),
             sync_changed: Default::default(),
             root: markdown::root(path)?,
             local: Some(local),
@@ -250,6 +305,7 @@ impl Store {
         let library = connect(path, LIBRARY_ID, SCHEMA, true)?;
         Ok(Self {
             library,
+            search_cache: Default::default(),
             sync_changed: Default::default(),
             root: markdown::root(path)?,
             local: None,
@@ -270,7 +326,7 @@ impl Store {
         crate::files::validate_id(id)?;
         write(&self.library, |tx| {
             tx.execute("INSERT INTO notes (id) VALUES (?1)", [id])
-                .map_err(db_error)?;
+                .sql()?;
             put_document(tx, id, false, title, body, paths)?;
             if let Some(root) = &self.root {
                 markdown::create(tx, root, id, title, body)?;
@@ -301,7 +357,7 @@ impl Store {
                 TransactionBehavior::Deferred
             },
         )
-        .map_err(db_error)?;
+        .sql()?;
         let mut note = tx
             .query_row(
                 &format!(
@@ -327,40 +383,30 @@ impl Store {
                 },
             )
             .optional()
-            .map_err(db_error)?
+            .sql()?
             .ok_or("未找到这篇笔记")?;
-        note.tags = tx
-            .prepare(
-                "SELECT p.path FROM links l JOIN paths p ON p.id=l.tag_id
-             WHERE l.note_id=?1 AND l.draft=?2 ORDER BY l.position",
-            )
-            .map_err(db_error)?
-            .query_map(params![id, note.dirty], |r| r.get(0))
-            .map_err(db_error)?
-            .collect::<rusqlite::Result<_>>()
-            .map_err(db_error)?;
+        note.tags = note_paths(&tx, id, note.dirty)?;
         if self.root.is_some() {
             self.load_markdown(&mut note, saved_only)?;
             if self.local.is_some() && !saved_only {
                 cloud::capture(&tx)?;
             }
         }
-        tx.commit().map_err(db_error)?;
+        tx.commit().sql()?;
         Ok(note)
     }
 
     /// Keep the saved body and its links intact until an explicit save.
     pub fn draft(&self, note: &Note) -> Result<()> {
         write(&self.library, |tx| {
-            let current: Option<String> = tx
-                .query_row(
-                    "SELECT d.title FROM notes n JOIN documents d ON d.note_id=n.id AND d.draft=0
+            let current: Option<String> = scalar(
+                tx,
+                "SELECT d.title FROM notes n JOIN documents d ON d.note_id=n.id AND d.draft=0
                  WHERE n.id=?1 AND n.rev=?2 AND n.deleted_at IS NULL",
-                    params![note.id, note.rev],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_error)?;
+                params![note.id, note.rev],
+            )
+            .optional()
+            .sql()?;
             let current = current.ok_or("笔记已被修改或移入回收站，草稿未覆盖")?;
             put_document(
                 tx,
@@ -374,7 +420,7 @@ impl Store {
                 "UPDATE markdown SET draft_base=coalesce(draft_base,?2,digest) WHERE note_id=?1",
                 params![note.id, note.base.as_ref().map(|b| &b[..])],
             )
-            .map_err(db_error)?;
+            .sql()?;
             Ok(())
         })
     }
@@ -402,17 +448,16 @@ impl Store {
                     "UPDATE notes SET rev=rev+1 WHERE id=?1 AND rev=?2 AND deleted_at IS NULL",
                     params![note.id, note.rev],
                 )
-                .map_err(db_error)?;
+                .sql()?;
             if changed != 1 {
                 return Err("笔记已被修改或移入回收站，未覆盖原文".into());
             }
-            let previous_title: String = tx
-                .query_row(
-                    "SELECT title FROM documents WHERE note_id=?1 AND draft=0",
-                    [&note.id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
+            let previous_title: String = scalar(
+                tx,
+                "SELECT title FROM documents WHERE note_id=?1 AND draft=0",
+                [&note.id],
+            )
+            .sql()?;
             let title = note.title_for(&previous_title);
             if previous_title != note.saved_title && title != previous_title {
                 return Err(
@@ -442,9 +487,9 @@ impl Store {
                      SELECT 1 FROM markdown WHERE note_id=?1 AND draft_base<>digest)",
                     [id],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 tx.execute("UPDATE markdown SET draft_base=NULL WHERE note_id=?1", [id])
-                    .map_err(db_error)?;
+                    .sql()?;
             }
             delete_draft(tx, id)
         })
@@ -460,6 +505,15 @@ impl Store {
 
     pub fn notes(&self) -> Result<Vec<Summary>> {
         self.summaries(false)
+    }
+
+    // The scanner can commit between two reads. The visible list and its
+    // tag counts must describe the same snapshot.
+    pub fn catalog(&self) -> Result<(Vec<Summary>, Vec<Tag>)> {
+        let tx = self.library.unchecked_transaction().sql()?;
+        let catalog = (self.notes()?, self.tags()?);
+        tx.commit().sql()?;
+        Ok(catalog)
     }
 
     pub(crate) fn saved_notes(&self) -> Result<Vec<Summary>> {
@@ -479,28 +533,27 @@ impl Store {
              LEFT JOIN paths p ON p.id=l.tag_id
              ORDER BY e.updated DESC, e.id, l.position"
             ))
-            .map_err(db_error)?;
-        let mut rows = stmt.query([]).map_err(db_error)?;
+            .sql()?;
+        let mut rows = stmt.query([]).sql()?;
         let mut notes: Vec<Summary> = Vec::new();
-        while let Some(row) = rows.next().map_err(db_error)? {
-            let id: String = row.get(0).map_err(db_error)?;
+        while let Some(row) = rows.next().sql()? {
+            let id: String = row.get(0).sql()?;
             if notes.last().is_none_or(|n| n.id != id) {
                 notes.push(Summary {
                     id,
-                    rev: row.get(8).map_err(db_error)?,
-                    title: row.get(1).map_err(db_error)?,
-                    dirty: row.get(2).map_err(db_error)?,
-                    deleted: row.get(3).map_err(db_error)?,
-                    updated: row.get(4).map_err(db_error)?,
-                    unavailable: row.get(6).map_err(db_error)?,
-                    conflict: row.get(7).map_err(db_error)?,
+                    rev: row.get(8).sql()?,
+                    title: row.get(1).sql()?,
+                    dirty: row.get(2).sql()?,
+                    deleted: row.get(3).sql()?,
+                    updated: row.get(4).sql()?,
+                    unavailable: row.get(6).sql()?,
+                    conflict: row.get(7).sql()?,
                     tags: Vec::new(),
                 });
             }
-            if let (Some(note), Some(path)) = (
-                notes.last_mut(),
-                row.get::<_, Option<String>>(5).map_err(db_error)?,
-            ) {
+            if let (Some(note), Some(path)) =
+                (notes.last_mut(), row.get::<_, Option<String>>(5).sql()?)
+            {
                 note.tags.push(path);
             }
         }
@@ -508,39 +561,83 @@ impl Store {
     }
 
     pub fn search(&self, query: &str) -> Result<Vec<String>> {
+        // data_version covers other connections, total_changes covers this one.
+        // Do not reuse or publish a result inside a transaction that may roll back.
+        let db = &self.library;
+        let mut cache = self.search_cache.borrow_mut();
+        let version = (
+            scalar(db, "PRAGMA data_version", []).sql()?,
+            db.total_changes(),
+        );
         let finder = Finder::new(query);
+        let hit =
+            |title: &[u8], body: &[u8]| finder.find(title).is_some() || finder.find(body).is_some();
+        let reusable = |count| count <= 50_000 && query.len() <= 4096;
+        if db.is_autocommit()
+            && let Some(last) = cache.as_mut()
+            && version == last.version
+        {
+            if query == last.query {
+                return Ok(last.ids.clone());
+            }
+            if let Some(records) = &last.records {
+                let ids: Vec<_> = records
+                    .iter()
+                    .filter(|(_, title, body)| hit(title, body))
+                    .map(|(id, _, _)| id.clone())
+                    .collect();
+                if reusable(ids.len()) {
+                    query.clone_into(&mut last.query);
+                    last.ids.clone_from(&ids);
+                }
+                return Ok(ids);
+            }
+        }
+        *cache = None;
+        let mut records = Some(Vec::new());
+        let mut bytes = 0;
         let mut matches = Vec::new();
-        let mut stmt = self
-            .library
-            .prepare(
+        let mut stmt = db
+            .prepare_cached(
                 "SELECT id, title, body FROM effective WHERE deleted_at IS NULL
                  AND (draft=1 OR id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1))",
             )
-            .map_err(db_error)?;
-        let mut rows = stmt.query([]).map_err(db_error)?;
-        while let Some(row) = rows.next().map_err(db_error)? {
-            for col in [1, 2] {
-                let ValueRef::Text(bytes) = row.get_ref(col).map_err(db_error)? else {
-                    return Err("笔记文本格式有误，请检查笔记库".into());
-                };
-                if finder.find(bytes).is_some() {
-                    matches.push(row.get(0).map_err(db_error)?);
-                    break;
-                }
+            .sql()?;
+        let mut rows = stmt.query([]).sql()?;
+        while let Some(row) = rows.next().sql()? {
+            let text = |col: usize| match row.get_ref(col).sql()? {
+                rusqlite::types::ValueRef::Text(bytes) => Ok(bytes),
+                _ => Err("笔记文本格式有误，请检查笔记库".to_owned()),
+            };
+            let id = row.get_ref(0).sql()?.as_str().map_err(|_| "笔记编号无效")?;
+            let (title, body) = (text(1)?, text(2)?);
+            if hit(title, body) {
+                matches.push(id.to_owned());
             }
+            bytes += id.len() + title.len() + body.len() + 128;
+            if bytes > 16 << 20 {
+                records = None;
+            } else if let Some(items) = &mut records {
+                items.push((id.to_owned(), title.to_owned(), body.to_owned()));
+            }
+        }
+        if db.is_autocommit() {
+            *cache = reusable(matches.len()).then(|| SearchResult {
+                version,
+                query: query.into(),
+                ids: matches.clone(),
+                records,
+            });
         }
         Ok(matches)
     }
 
     /// Backups need references from the saved version underneath each draft, including trash.
     pub(crate) fn visit_bodies(&self, mut visit: impl FnMut(&str)) -> Result<()> {
-        let mut stmt = self
-            .library
-            .prepare("SELECT body FROM documents")
-            .map_err(db_error)?;
-        let mut rows = stmt.query([]).map_err(db_error)?;
-        while let Some(row) = rows.next().map_err(db_error)? {
-            let body = row.get_ref(0).map_err(db_error)?;
+        let mut stmt = self.library.prepare("SELECT body FROM documents").sql()?;
+        let mut rows = stmt.query([]).sql()?;
+        while let Some(row) = rows.next().sql()? {
+            let body = row.get_ref(0).sql()?;
             visit(body.as_str().map_err(|e| format!("正文编码有误（{e}）"))?);
         }
         Ok(())
@@ -563,7 +660,7 @@ impl Store {
              LEFT JOIN (SELECT tag, count(*) total FROM members GROUP BY tag) c ON c.tag=p.id
              ORDER BY p.sort_key",
             )
-            .map_err(db_error)?;
+            .sql()?;
         stmt.query_map([], |r| {
             Ok(Tag {
                 id: r.get(0)?,
@@ -573,9 +670,9 @@ impl Store {
                 count: r.get(4)?,
             })
         })
-        .map_err(db_error)?
+        .sql()?
         .collect::<rusqlite::Result<_>>()
-        .map_err(db_error)
+        .sql()
     }
 
     // Resolve every requested path in one transaction, including shared parents.
@@ -601,16 +698,15 @@ impl Store {
             };
             let key = segment_key(name)?;
             if let Some(target) = &parent {
-                let cycle: bool = tx
-                    .query_row(
-                        "WITH RECURSIVE ancestors(id, parent) AS (
+                let cycle: bool = scalar(
+                    tx,
+                    "WITH RECURSIVE ancestors(id, parent) AS (
                         SELECT id, parent FROM tags WHERE id=?1
                         UNION SELECT t.id, t.parent FROM tags t JOIN ancestors a ON t.id=a.parent
                      ) SELECT EXISTS(SELECT 1 FROM ancestors WHERE id=?2)",
-                        params![target, id],
-                        |r| r.get(0),
-                    )
-                    .map_err(db_error)?;
+                    params![target, id],
+                )
+                .sql()?;
                 if cycle {
                     return Err("不能将标签移入自身或其子标签".into());
                 }
@@ -623,7 +719,7 @@ impl Store {
                     "UPDATE tags SET parent=?2, name=?3, name_key=?4 WHERE id=?1",
                     params![id, parent, name, key],
                 )
-                .map_err(db_error)?;
+                .sql()?;
             if changed != 1 {
                 return Err("标签不存在".into());
             }
@@ -634,31 +730,28 @@ impl Store {
     /// Remove only the selected node. Children move up, including the case A/A → A.
     pub fn delete_tag(&self, id: &str) -> Result<()> {
         write(&self.library, |tx| {
-            let parent: Option<String> = tx
-                .query_row("SELECT parent FROM tags WHERE id=?1", [id], |r| r.get(0))
+            let parent: Option<String> = scalar(tx, "SELECT parent FROM tags WHERE id=?1", [id])
                 .optional()
-                .map_err(db_error)?
+                .sql()?
                 .ok_or("标签不存在")?;
-            let clash: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM tags child JOIN tags peer
+            let clash: bool = scalar(
+                tx,
+                "SELECT EXISTS(SELECT 1 FROM tags child JOIN tags peer
                  ON peer.parent IS ?2 AND peer.name_key=child.name_key
                  WHERE child.parent=?1 AND peer.id<>?1)",
-                    params![id, parent],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?;
+                params![id, parent],
+            )
+            .sql()?;
             if clash {
                 return Err("子标签上移后会重名，请先重命名或移动子标签".into());
             }
             // The self-referential FK is deferred until the two statements have both succeeded.
-            tx.execute("DELETE FROM tags WHERE id=?1", [id])
-                .map_err(db_error)?;
+            tx.execute("DELETE FROM tags WHERE id=?1", [id]).sql()?;
             tx.execute(
                 "UPDATE tags SET parent=?2 WHERE parent=?1",
                 params![id, parent],
             )
-            .map_err(db_error)?;
+            .sql()?;
             Ok(())
         })
     }
@@ -670,10 +763,9 @@ impl Store {
     }
 
     pub fn session(&self) -> Result<Option<String>> {
-        self.local()?
-            .query_row("SELECT state FROM session WHERE slot=1", [], |r| r.get(0))
+        scalar(self.local()?, "SELECT state FROM session WHERE slot=1", [])
             .optional()
-            .map_err(db_error)
+            .sql()
     }
 
     pub fn set_session(&self, state: &str) -> Result<()> {
@@ -683,7 +775,7 @@ impl Store {
              ON CONFLICT(slot) DO UPDATE SET state=excluded.state WHERE state<>excluded.state",
                 [state],
             )
-            .map_err(db_error)?;
+            .sql()?;
         Ok(())
     }
 
@@ -698,22 +790,18 @@ fn backup_sqlite(library: &Connection, dst: &Path) -> Result<()> {
     // Reserve a new filename first: a mistaken destination must never truncate existing data.
     fs::File::create_new(dst).map_err(|e| format!("无法新建备份文件（{e}）"))?;
     let result = (|| {
-        let mut out = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE)
-            .map_err(db_error)?;
+        let mut out = Connection::open_with_flags(dst, OpenFlags::SQLITE_OPEN_READ_WRITE).sql()?;
         Backup::new(library, &mut out)
-            .map_err(db_error)?
+            .sql()?
             .run_to_completion(128, Duration::from_millis(5), None)
-            .map_err(db_error)?;
-        let integrity: String = out
-            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
-            .map_err(db_error)?;
-        let invalid: bool = out
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(db_error)?;
+            .sql()?;
+        let integrity: String = scalar(&out, "PRAGMA integrity_check", []).sql()?;
+        let invalid: bool = scalar(
+            &out,
+            "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)",
+            [],
+        )
+        .sql()?;
         if integrity != "ok" || invalid {
             return Err("备份未通过数据库完整性检查".into());
         }
@@ -734,6 +822,25 @@ fn document_source(saved_only: bool) -> &'static str {
     }
 }
 
+// Walk only the selected note's direct tags and ancestors. The paths view is
+// appropriate for the full sidebar, but builds the entire tree per single load.
+fn note_paths(db: &Connection, id: &str, draft: bool) -> Result<Vec<String>> {
+    strings(
+        db,
+        "WITH RECURSIVE branch(parent,path,position,seen) AS (
+           SELECT t.parent,t.name,l.position,','||hex(t.id)||','
+           FROM links l LEFT JOIN tags t ON t.id=l.tag_id
+           WHERE l.note_id=?1 AND l.draft=?2
+           UNION ALL
+           SELECT t.parent,CASE WHEN instr(b.seen,','||hex(t.id)||',')=0
+                                THEN t.name||'/'||b.path END,b.position,b.seen||hex(t.id)||','
+           FROM branch b LEFT JOIN tags t ON t.id=b.parent
+           WHERE b.parent IS NOT NULL AND b.path IS NOT NULL
+         ) SELECT path FROM branch WHERE parent IS NULL OR path IS NULL ORDER BY position",
+        params![id, draft],
+    )
+}
+
 fn segment_key(name: &str) -> Result<String> {
     let key = name.nfkc().collect::<String>().to_lowercase();
     if key.is_empty() || key.trim() != key || key.contains('/') || key.chars().any(char::is_control)
@@ -744,13 +851,13 @@ fn segment_key(name: &str) -> Result<String> {
 }
 
 fn sibling(db: &Connection, parent: Option<&str>, key: &str) -> Result<Option<String>> {
-    db.query_row(
+    scalar(
+        db,
         "SELECT id FROM tags WHERE ifnull(parent,'')=ifnull(?1,'') AND name_key=?2",
         params![parent, key],
-        |r| r.get(0),
     )
     .optional()
-    .map_err(db_error)
+    .sql()
 }
 
 fn ensure_paths(db: &Connection, paths: &[String]) -> Result<Vec<String>> {
@@ -758,9 +865,10 @@ fn ensure_paths(db: &Connection, paths: &[String]) -> Result<Vec<String>> {
         return Err("请输入标签路径".into());
     }
     let mut ids = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for path in paths {
         let id = ensure_path(db, path)?;
-        if !ids.contains(&id) {
+        if seen.insert(id.clone()) {
             ids.push(id);
         }
     }
@@ -779,7 +887,7 @@ fn ensure_path(db: &Connection, path: &str) -> Result<String> {
                     "INSERT INTO tags(id,parent,name,name_key) VALUES(?1,?2,?3,?4)",
                     params![id, parent, name, key],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 id
             }
         };
@@ -794,9 +902,9 @@ fn set_deleted(db: &Connection, id: &str, deleted_at: Option<i64>) -> Result<()>
             "UPDATE notes SET deleted_at=?2, rev=rev+1
              WHERE id=?1 AND (deleted_at IS NULL)=?3",
         )
-        .map_err(db_error)?
+        .sql()?
         .execute(params![id, deleted_at, deleted_at.is_some()])
-        .map_err(db_error)?;
+        .sql()?;
     if changed == 1 {
         Ok(())
     } else if deleted_at.is_some() {
@@ -808,7 +916,7 @@ fn set_deleted(db: &Connection, id: &str, deleted_at: Option<i64>) -> Result<()>
 
 fn delete_draft(db: &Connection, id: &str) -> Result<()> {
     db.execute("DELETE FROM documents WHERE note_id=?1 AND draft=1", [id])
-        .map_err(db_error)?;
+        .sql()?;
     Ok(())
 }
 
@@ -820,18 +928,21 @@ fn put_document(
     body: &str,
     paths: &[String],
 ) -> Result<()> {
+    if !draft {
+        crate::files::validate_body(body)?;
+    }
     db.execute(
         "INSERT INTO documents(note_id,draft,title,updated,body) VALUES(?1,?2,?3,?4,?5)
          ON CONFLICT(note_id,draft) DO UPDATE SET title=excluded.title, updated=excluded.updated,
          body=excluded.body",
         params![id, draft, title, now(), body],
     )
-    .map_err(db_error)?;
+    .sql()?;
     db.execute(
         "DELETE FROM links WHERE note_id=?1 AND draft=?2",
         params![id, draft],
     )
-    .map_err(db_error)?;
+    .sql()?;
     for (index, path) in paths.iter().enumerate() {
         let tag = ensure_path(db, path)?;
         db.execute(
@@ -839,7 +950,7 @@ fn put_document(
              ON CONFLICT(note_id,draft,tag_id) DO NOTHING",
             params![id, draft, tag, index],
         )
-        .map_err(db_error)?;
+        .sql()?;
     }
     Ok(())
 }

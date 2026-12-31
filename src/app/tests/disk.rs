@@ -32,6 +32,24 @@ fn settle(
 }
 
 #[test]
+fn keeping_a_long_local_draft_preserves_the_entire_title() -> R {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut draft = nb.note.clone().unwrap();
+    draft.title = "备忘🔖".repeat(400) + "终";
+    draft.body = "仅此一份".into();
+    nb.store.draft(&draft)?;
+    nb.resolve_copy(&draft.id, true)?;
+    let copy = nb.note.as_ref().unwrap();
+    assert_ne!(copy.id, draft.id);
+    assert_eq!(copy.title, draft.title);
+    assert_eq!(nb.store.load(&copy.id)?.body, draft.body);
+    assert_eq!(nb.editor.text(), draft.body);
+    assert!(!nb.store.load(&draft.id)?.dirty);
+    Ok(())
+}
+
+#[test]
 fn native_watch_reconciles_a_live_editor_and_preserves_drafts() -> R {
     let d = Sandbox::new();
     let mut nb = d.open();

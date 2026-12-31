@@ -186,13 +186,21 @@ pub(crate) fn destinations(body: &str) -> impl Iterator<Item = CowStr<'_>> {
     })
 }
 
+pub(crate) fn asset_links(body: &str) -> impl Iterator<Item = String> + '_ {
+    // A relative Markdown destination needs a link/image label. Autolinks
+    // require a scheme or an email and cannot be managed asset paths.
+    (body.contains('[') && (body.contains("assets") || body.contains('&')))
+        .then(|| destinations(body))
+        .into_iter()
+        .flatten()
+        .filter_map(|dest| {
+            let url = dest.strip_prefix("./").unwrap_or(&dest);
+            url.starts_with("assets/").then(|| url.to_owned())
+        })
+}
+
 pub(crate) fn links(body: &str, files: &mut BTreeSet<String>) {
-    for dest in destinations(body) {
-        let url = dest.strip_prefix("./").unwrap_or(&dest);
-        if url.starts_with("assets/") {
-            files.insert(url.to_owned());
-        }
-    }
+    files.extend(asset_links(body));
 }
 
 /// Migrate only literal, previously managed link destinations. The parser

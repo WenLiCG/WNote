@@ -4,6 +4,7 @@ use super::*;
 // Bound both paint work and retained memory for e.g. a single letter in a book.
 // Navigation and counts still cover all occurrences.
 const PAINT_LIMIT: usize = 10_000;
+const STRIDE: usize = 256;
 
 #[derive(Default)]
 pub(in crate::app) struct Find {
@@ -12,6 +13,8 @@ pub(in crate::app) struct Find {
     needle: String,
     generation: Option<u64>,
     hits: Vec<usize>,
+    // After the paint limit keep one UTF-8 boundary per 256 matches.
+    pages: Vec<usize>,
     count: usize,
     current: Option<(usize, usize)>, // ordinal (1-based), byte offset
 }
@@ -29,6 +32,7 @@ impl Find {
     pub(in crate::app) fn reset(&mut self, close: bool) {
         self.generation = None;
         self.hits.clear();
+        self.pages.clear();
         self.count = 0;
         self.current = None;
         if close {
@@ -47,6 +51,8 @@ impl Find {
             for (at, _) in editor.text().match_indices(&self.needle) {
                 if self.hits.len() < PAINT_LIMIT {
                     self.hits.push(at);
+                } else if (self.count - PAINT_LIMIT).is_multiple_of(STRIDE) {
+                    self.pages.push(at);
                 }
                 self.count += 1;
             }
@@ -65,6 +71,11 @@ impl Find {
         );
     }
 
+    fn page<'a>(&self, editor: &'a Editor, page: usize) -> std::borrow::Cow<'a, str> {
+        let end = self.pages.get(page + 1).copied().unwrap_or(usize::MAX);
+        editor.slice(self.pages[page]..end)
+    }
+
     fn jump(&mut self, editor: &mut Editor, from: usize, back: bool) {
         self.index(editor);
         if self.count > 0 {
@@ -77,13 +88,17 @@ impl Find {
                 }
             };
             let mut i = self.hits.partition_point(|&at| before(at));
-            let mut text = None;
-            if i == self.hits.len() && i < self.count {
-                let s = text.insert(editor.text());
-                i = s
-                    .match_indices(&self.needle)
-                    .take_while(|&(at, _)| before(at))
-                    .count();
+            if i == PAINT_LIMIT && !self.pages.is_empty() {
+                let page = self
+                    .pages
+                    .partition_point(|&at| before(at))
+                    .saturating_sub(1);
+                i += page * STRIDE
+                    + self
+                        .page(editor, page)
+                        .match_indices(&self.needle)
+                        .take_while(|&(at, _)| before(self.pages[page] + at))
+                        .count();
             }
             let i = if back {
                 (i + self.count - 1) % self.count
@@ -91,10 +106,11 @@ impl Find {
                 i % self.count
             };
             let at = self.hits.get(i).copied().or_else(|| {
-                text.get_or_insert_with(|| editor.text())
+                let page = (i - PAINT_LIMIT) / STRIDE;
+                self.page(editor, page)
                     .match_indices(&self.needle)
-                    .nth(i)
-                    .map(|(at, _)| at)
+                    .nth((i - PAINT_LIMIT) % STRIDE)
+                    .map(|(at, _)| self.pages[page] + at)
             });
             if let Some(at) = at {
                 self.current = Some((i + 1, at));
@@ -251,5 +267,65 @@ impl Notebook {
         } else if enabled {
             self.reveal_hidden_match();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn dense_find_matches_nonoverlapping_unicode_in_both_directions() {
+        let text = "中中中🔧".repeat(PAINT_LIMIT + 2 * STRIDE + 7);
+        let mut editor = Editor::new(&text, None);
+        let mut find = Find {
+            needle: "中中".into(),
+            ..Default::default()
+        };
+        let hits: Vec<_> = text.match_indices("中中").map(|(i, _)| i).collect();
+        for i in [
+            0,
+            PAINT_LIMIT - 1,
+            PAINT_LIMIT,
+            PAINT_LIMIT + STRIDE,
+            hits.len() - 1,
+        ] {
+            for from in [hits[i], hits[i] + 3, hits[i] + 6, text.len()] {
+                for back in [false, true] {
+                    let expected = if back {
+                        hits.iter()
+                            .rposition(|&at| at + 6 <= from)
+                            .unwrap_or(hits.len() - 1)
+                    } else {
+                        hits.iter().position(|&at| at >= from).unwrap_or(0)
+                    };
+                    find.jump(&mut editor, from, back);
+                    assert_eq!(find.current, Some((expected + 1, hits[expected])));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "measure navigation beyond the highlight limit"]
+    fn benchmark_dense_find() {
+        let mut editor = Editor::new(&"ab ".repeat(350_000), None);
+        let mut find = Find {
+            open: true,
+            needle: "ab".into(),
+            ..Default::default()
+        };
+        find.index(&editor);
+        let mut times = Vec::new();
+        for i in 340_000..340_031 {
+            let now = Instant::now();
+            find.jump(&mut editor, i * 3, false);
+            times.push(now.elapsed());
+            assert_eq!(find.current, Some((i + 1, i * 3)));
+        }
+        times.sort_unstable();
+        println!(
+            "QA dense_find samples=31 median={:?} p95={:?}",
+            times[15], times[29]
+        );
     }
 }

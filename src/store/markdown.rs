@@ -86,9 +86,7 @@ fn read_body(mut file: File, path: &Path) -> Result<String> {
     let mut body = String::new();
     file.read_to_string(&mut body)
         .map_err(|e| format!("无法读取 UTF-8 笔记 {}（{e}）", path.display()))?;
-    if body.contains('\0') {
-        return Err("正文包含空字符，请确认 Markdown 使用 UTF-8 编码".into());
-    }
+    files::validate_body(&body)?;
     Ok(body)
 }
 
@@ -142,17 +140,14 @@ fn publish_new(
     let stem = stem(title);
     let mut used = db
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM markdown WHERE name=?1)")
-        .map_err(db_error)?;
+        .sql()?;
     for i in 1..=10000 {
         let name = if i == 1 {
             format!("{stem}.md")
         } else {
             format!("{stem} ({i}).md")
         };
-        if used
-            .query_row([&name], |r| r.get::<_, bool>(0))
-            .map_err(db_error)?
-        {
+        if used.query_row([&name], |r| r.get::<_, bool>(0)).sql()? {
             continue;
         }
         let path = checked(root, &name)?;
@@ -196,7 +191,7 @@ fn record(db: &Connection, id: &str, name: &str, body: &str) -> Result<()> {
         "INSERT INTO markdown(note_id,name,digest) VALUES(?1,?2,?3)",
         params![id, name, sha(body).as_slice()],
     )
-    .map_err(db_error)?;
+    .sql()?;
     Ok(())
 }
 
@@ -282,9 +277,9 @@ pub(super) fn save(
         .query_row(
             "SELECT name,coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
             [&note.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.try_into(),
         )
-        .map_err(db_error)?;
+        .sql()?;
     if note.base.is_some_and(|base| base != expected) {
         return Err(CONFLICT.into());
     }
@@ -302,7 +297,7 @@ pub(super) fn save(
         "UPDATE markdown SET name=?2, digest=?3, draft_base=NULL, unavailable=0 WHERE note_id=?1",
         params![note.id, next, digest.as_slice()],
     )
-    .map_err(db_error)?;
+    .sql()?;
     if rename {
         sync::remember_published(db, &note.id, &root.join(next))?;
         return Ok(Some(OldFile {
@@ -375,13 +370,11 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
     // migration leaves v1 authoritative. Retry never overwrites an orphan.
     let mut journals = Vec::new();
     write(db, |tx| {
-        let version: u32 = tx
-            .query_row("PRAGMA user_version", [], |r| r.get(0))
-            .map_err(db_error)?;
+        let version: u32 = scalar(tx, "PRAGMA user_version", []).sql()?;
         if version != 1 {
             return Err("库版本在迁移期间发生变化".into());
         }
-        tx.execute_batch(SCHEMA).map_err(db_error)?;
+        tx.execute_batch(SCHEMA).sql()?;
         for id in ids(tx)? {
             files::validate_id(&id)?;
             for draft in [false, true] {
@@ -389,10 +382,10 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
                     .query_row(
                         "SELECT title, body FROM documents WHERE note_id=?1 AND draft=?2",
                         params![id, draft],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| r.try_into(),
                     )
                     .optional()
-                    .map_err(db_error)?;
+                    .sql()?;
                 let Some((title, old)) = content else {
                     if draft {
                         break;
@@ -405,21 +398,20 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
                         "UPDATE documents SET body=?3 WHERE note_id=?1 AND draft=?2",
                         params![id, draft, body],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 }
                 if draft {
                     tx.execute(
                         "UPDATE markdown SET draft_base=digest WHERE note_id=?1",
                         [&id],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 } else {
                     journals.push(migrate_document(tx, &root, &id, &title, &body)?);
                 }
             }
         }
-        tx.pragma_update(None, "user_version", VERSION)
-            .map_err(db_error)
+        tx.pragma_update(None, "user_version", VERSION).sql()
     })
     .map_err(|reason| {
         format!(
@@ -434,25 +426,20 @@ pub(super) fn migrate(db: &Connection, path: &Path) -> Result<()> {
 }
 
 fn ids(db: &Connection) -> Result<Vec<String>> {
-    db.prepare("SELECT id FROM notes ORDER BY id")
-        .map_err(db_error)?
-        .query_map([], |r| r.get(0))
-        .map_err(db_error)?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(db_error)
+    query_ids(db, "SELECT id FROM notes ORDER BY id")
 }
 
 impl Store {
     pub fn document_path(&self, id: &str) -> Result<PathBuf> {
         let root = self.root.as_ref().ok_or("内存库没有磁盘文件")?;
-        let name: String = self
-            .library
-            .query_row("SELECT name FROM markdown WHERE note_id=?1", [id], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(db_error)?
-            .ok_or("未找到笔记文件记录")?;
+        let name: String = scalar(
+            &self.library,
+            "SELECT name FROM markdown WHERE note_id=?1",
+            [id],
+        )
+        .optional()
+        .sql()?
+        .ok_or("未找到笔记文件记录")?;
         checked(root, &name)
     }
 
@@ -469,12 +456,13 @@ impl Store {
         let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
             return Ok(None);
         };
-        self.library
-            .query_row("SELECT note_id FROM markdown WHERE name=?1", [name], |r| {
-                r.get(0)
-            })
-            .optional()
-            .map_err(db_error)
+        scalar(
+            &self.library,
+            "SELECT note_id FROM markdown WHERE name=?1",
+            [name],
+        )
+        .optional()
+        .sql()
     }
 
     /// A missing or invalid note should not prevent other notes from opening.
@@ -489,7 +477,7 @@ impl Store {
                     // A missing file remains missing in a backup. The saved cache
                     // is verified and included in a separate recovery directory.
                     db.execute("UPDATE markdown SET unavailable=1 WHERE note_id=?1", [&id])
-                        .map_err(db_error)?;
+                        .sql()?;
                 } else {
                     self.refresh_saved(&id, strict)?;
                 }
@@ -514,7 +502,7 @@ impl Store {
                         "UPDATE markdown SET unavailable=1 WHERE note_id=?1 AND unavailable=0",
                         [id],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -525,22 +513,22 @@ impl Store {
             .query_row(
                 "SELECT digest<>?2,unavailable FROM markdown WHERE note_id=?1",
                 params![id, digest.as_slice()],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
-            .map_err(db_error)?;
+            .sql()?;
         if changed || unavailable {
             let update = |tx: &Connection| {
                 tx.execute(
                     "UPDATE markdown SET digest=?2, unavailable=0 WHERE note_id=?1",
                     params![id, digest.as_slice()],
                 )
-                .map_err(db_error)?;
+                .sql()?;
                 if changed {
                     tx.execute(
                         "UPDATE documents SET body=?2,updated=?3 WHERE note_id=?1 AND draft=0",
                         params![id, body, now()],
                     )
-                    .map_err(db_error)?;
+                    .sql()?;
                 }
                 Ok(())
             };
@@ -557,30 +545,27 @@ impl Store {
 
     pub fn saved_changed(&self, n: &Note) -> Result<bool> {
         let Some(base) = n.base else { return Ok(false) };
-        self.library
-            .query_row(
-                "SELECT digest<>?2 OR unavailable FROM markdown WHERE note_id=?1",
-                params![n.id, base.as_slice()],
-                |r| r.get(0),
-            )
-            .map_err(db_error)
+        scalar(
+            &self.library,
+            "SELECT digest<>?2 OR unavailable FROM markdown WHERE note_id=?1",
+            params![n.id, base.as_slice()],
+        )
+        .sql()
     }
 
     pub(super) fn load_markdown(&self, note: &mut Note, saved_only: bool) -> Result<()> {
         if saved_only {
             // An export uses one saved revision. A pending watcher event must
             // not silently pair newer bytes with an older title or tag list.
-            let digest: [u8; 32] = self
-                .library
-                .query_row(
-                    "SELECT digest FROM markdown WHERE note_id=?1 AND unavailable=0
+            let digest: [u8; 32] = scalar(
+                &self.library,
+                "SELECT digest FROM markdown WHERE note_id=?1 AND unavailable=0
                      AND (draft_base IS NULL OR draft_base=digest)",
-                    [&note.id],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(db_error)?
-                .ok_or("笔记文件缺失或草稿与磁盘版本冲突，请先处理后再导出。")?;
+                [&note.id],
+            )
+            .optional()
+            .sql()?
+            .ok_or("笔记文件缺失或草稿与磁盘版本冲突，请先处理后再导出。")?;
             note.body = self.read_owned(&note.id)?;
             if sha(&note.body) != digest {
                 return Err("笔记文件已变化，请按 F5 核对后再导出。".into());
@@ -596,13 +581,12 @@ impl Store {
             };
         }
         note.base = Some(
-            self.library
-                .query_row(
-                    "SELECT coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
-                    [&note.id],
-                    |r| r.get(0),
-                )
-                .map_err(db_error)?,
+            scalar(
+                &self.library,
+                "SELECT coalesce(draft_base,digest) FROM markdown WHERE note_id=?1",
+                [&note.id],
+            )
+            .sql()?,
         );
         Ok(())
     }
@@ -621,13 +605,6 @@ impl Store {
         };
         let index = snapshot.as_ref().unwrap_or(self);
         let mut notes = Vec::new();
-        let mut paths = index
-            .library
-            .prepare(
-                "SELECT p.path FROM links l JOIN paths p ON p.id=l.tag_id
-             WHERE l.note_id=?1 AND l.draft=?2 ORDER BY l.position",
-            )
-            .map_err(db_error)?;
         for id in ids(&index.library)? {
             let (name, title, digest, deleted, draft): (
                 String,
@@ -643,9 +620,9 @@ impl Store {
                      JOIN documents s ON s.note_id=n.id AND s.draft=0
                      LEFT JOIN documents d ON d.note_id=n.id AND d.draft=1 WHERE n.id=?1",
                     [&id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| r.try_into(),
                 )
-                .map_err(db_error)?;
+                .sql()?;
             let original = self.document_path(&id)?;
             let missing = !files::present(&original)?;
             let copy = if missing {
@@ -679,13 +656,7 @@ impl Store {
             {
                 return Err(format!("备份期间文件发生变化或校验失败（{name}），请重试"));
             }
-            let mut tags = |draft: bool| -> Result<Vec<String>> {
-                paths
-                    .query_map(params![id, draft], |r| r.get(0))
-                    .map_err(db_error)?
-                    .collect::<rusqlite::Result<_>>()
-                    .map_err(db_error)
-            };
+            let tags = |draft| note_paths(&index.library, &id, draft);
             let saved = tags(false)?;
             let working = match draft {
                 Some(title) => Some(serde_json::json!({"title":title,"tags":tags(true)?})),

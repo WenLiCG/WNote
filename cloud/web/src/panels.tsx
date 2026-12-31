@@ -21,7 +21,7 @@ export function Dialog({title,close,children,wide=false}:{title:string;close:()=
 export function Tags({client,m,close,warn,tag,initial,after}:Base&{tag?:Tag;initial:string;after:(key?:string)=>void}){
   // This form edits the tree the user saw when the dialog opened.
   const [tree]=useState(m.tree)
-  const all=paths(tree.nodes)
+  const all=useMemo(()=>paths(tree.nodes),[tree])
   const [name,setName]=useState(tag?.name??'')
   const [parent,choose]=useState(tag?tag.parentId??'':all.has(initial)?initial:'')
   async function update(remove=false){
@@ -111,8 +111,8 @@ export function History({client,m,noteId,open,close,warn}:Base&{noteId:string;op
   const [meta,withMeta]=useState(false)
   const [treeRev,capture]=useState(-1)
   const [reload,retry]=useState(0)
-  const names=paths(m.tree.nodes)
-  const current=m.notes.find(n=>n.noteId===noteId)
+  const names=useMemo(()=>paths(m.tree.nodes),[m.tree])
+  const current=m.notes.get(noteId)
   const draft=m.drafts.some(d=>d.noteId===noteId),waiting=m.queue.some(o=>o.entity===noteId)
   const head=events[0]
   const db=client.db
@@ -163,14 +163,14 @@ export function History({client,m,noteId,open,close,warn}:Base&{noteId:string;op
         if(latest.events[0]?.rev!==head.rev||disabled)throw Error('当前版本或标签已变化，请刷新历史')
       }
       for(const a of from.state.assets)await client.object(a)
-      await db.write(async fresh=>{
-        const now=fresh.notes.find(n=>n.noteId===noteId)
+      await db.write((fresh,enqueue)=>{
+        const now=fresh.notes.get(noteId)
         if(!copy&&(!now||now.rev!==head.rev||fresh.drafts.some(d=>d.noteId===key)||fresh.queue.some(o=>o.entity===key)))throw Error('本地已有变动，请重新核对')
-        if((copy||meta)&&fresh.tree.rev!==treeRev)throw Error('标签树已变化，请刷新历史')
+        if((copy||meta)&&(fresh.tree.rev!==treeRev||JSON.stringify(fresh.tree)!==JSON.stringify(m.tree)))throw Error('标签树已变化，请刷新历史')
         const other=copy||meta?from.state:now!.state
         const state={...from.state,title:copy?copyTitle(other.title):other.title,tagIds:other.tagIds.filter(t=>names.has(t)),trashed:copy?false:now!.state.trashed}
         if(!copy&&stamp(state)===stamp(now!.state))throw Error('恢复后内容相同，无需新增版本')
-        await db.enqueue(fresh,key,state,from.excerpt,src)
+        enqueue(key,state,from.excerpt,src)
       })
       open(key);close()
     }finally{setBusy(false)}
@@ -232,16 +232,14 @@ export function Queue({client,m,problem,sync,busy,open,close,warn}:Base&{problem
     if(dependent&&!confirm('部分待发送笔记可能使用了本机的新标签。放弃标签调整后，正文会保留，标签失效的笔记需要重新确认。'))return
     if(!confirm(copy?'将本机未发送的版本依次保存到新副本，原笔记保留云端版本。继续？':'放弃此项及其后续 '+(chain.length-1)+' 个未发送版本，保留云端状态？'))return
     const key=id()
-    await db.write(async fresh=>{
+    await db.write(async (fresh,enqueue)=>{
       if(JSON.stringify(chain)!==JSON.stringify(fresh.queue.filter(x=>x.entity===op.entity)))throw Error('队列已变化，请重试')
       if(!chain[0]?.issue||fresh.drafts.some(d=>d.noteId===op.entity))throw Error('请先处理该笔记的草稿')
       await db.queue.bulkDelete(chain.map(o=>o.key!))
-      if(copy)for(const p of chain){
-        if(p.kind!=='note')continue
-        const updated=await db.state()
-        const tags=paths(updated.tree.nodes)
-        await db.enqueue(updated,key,{...p.state,title:copyTitle(p.state.title,true),trashed:false,tagIds:p.state.tagIds.filter(t=>tags.has(t))},p.excerpt)
-      }
+      if(!copy)return
+      const tags=new Set(fresh.tree.nodes.map(t=>t.id))
+      for(const p of chain)if(p.kind==='note')
+        enqueue(key,{...p.state,title:copyTitle(p.state.title,true),trashed:false,tagIds:p.state.tagIds.filter(t=>tags.has(t))},p.excerpt)
     })
     if(copy)open(key)
     close();void sync()

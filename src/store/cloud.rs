@@ -54,15 +54,6 @@ const SETUP: &str = "
       INSERT INTO cloud_dirty(id) SELECT 'tags' WHERE NOT EXISTS(SELECT 1 FROM cloud_dirty WHERE id='tags');
     END;";
 
-pub(crate) trait Sql<T> {
-    fn sql(self) -> Result<T>;
-}
-impl<T> Sql<T> for rusqlite::Result<T> {
-    fn sql(self) -> Result<T> {
-        self.map_err(db_error)
-    }
-}
-
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Node {
@@ -89,34 +80,23 @@ pub(crate) fn encode(value: &impl Serialize) -> Result<String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
 }
 
-pub(crate) fn transaction<T>(
-    db: &Connection,
-    f: impl FnOnce(&Connection) -> Result<T>,
-) -> Result<T> {
-    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).sql()?;
-    let result = f(&tx)?;
-    tx.commit().sql()?;
-    Ok(result)
-}
-
 fn enabled(db: &Connection) -> Result<bool> {
-    db.prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cloud_binding'")
-        .sql()?
-        .exists([])
-        .sql()
+    exists(
+        db,
+        "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='cloud_binding'",
+        [],
+    )
 }
 
 impl Store {
     pub fn enable_sync(&self, library: &str) -> Result<()> {
         crate::files::validate_id(library)?;
         if enabled(&self.library)? {
-            let same = self
-                .library
-                .query_row("SELECT library=?1 FROM cloud_binding", [library], |r| {
-                    r.get::<_, bool>(0)
-                })
-                .sql()?;
-            return if same {
+            return if exists(
+                &self.library,
+                "SELECT 1 FROM cloud_binding WHERE library=?1",
+                [library],
+            )? {
                 Ok(())
             } else {
                 Err("该本地库已绑定另一云端笔记库，未上传任何内容".into())
@@ -149,12 +129,7 @@ impl Store {
         if !enabled(&self.library)? {
             return Ok(0);
         }
-        self.library
-            .query_row(
-                "SELECT (SELECT count(*) FROM cloud_queue)+(SELECT count(*) FROM cloud_inbox)+(SELECT count(*) FROM cloud_dirty)",
-                [],
-                |r| r.get(0),
-            )
+        scalar(&self.library, "SELECT (SELECT count(*) FROM cloud_queue)+(SELECT count(*) FROM cloud_inbox)+(SELECT count(*) FROM cloud_dirty)", [])
             .sql()
     }
 
@@ -179,11 +154,10 @@ impl Store {
                     .as_str()
                     .map_err(|_| "待同步正文编码无效")?,
             )?;
-            for url in crate::files::assets::destinations(&note.body) {
-                if crate::files::assets::managed_link(&url) {
-                    references.insert(url.strip_prefix("./").unwrap_or(&url).to_owned());
-                }
-            }
+            references.extend(
+                crate::files::assets::asset_links(&note.body)
+                    .filter(|url| crate::files::assets::managed_link(url)),
+            );
         }
         Ok(())
     }
@@ -202,15 +176,17 @@ pub(super) fn publish_tags(tx: &Connection, ids: &[String]) -> Result<()> {
 }
 
 fn saved(tx: &Connection, id: &str) -> Result<Saved> {
-    let mut state=tx.query_row("SELECT d.title,d.body,n.deleted_at IS NOT NULL FROM documents d JOIN notes n ON n.id=d.note_id
-       WHERE d.note_id=?1 AND d.draft=0",[id],|r| Ok(Saved{title:r.get(0)?,body:r.get(1)?,trashed:r.get(2)?,tag_ids:Vec::new()})).sql()?;
-    state.tag_ids = tx
-        .prepare_cached("SELECT tag_id FROM links WHERE note_id=?1 AND draft=0 ORDER BY position")
-        .sql()?
-        .query_map([id], |r| r.get(0))
-        .sql()?
-        .collect::<rusqlite::Result<_>>()
-        .sql()?;
+    let mut state = tx.prepare_cached(
+        "SELECT d.title,d.body,n.deleted_at IS NOT NULL FROM documents d JOIN notes n ON n.id=d.note_id
+         WHERE d.note_id=?1 AND d.draft=0",
+    ).sql()?.query_row([id], |r| Ok(Saved {
+        title: r.get(0)?, body: r.get(1)?, trashed: r.get(2)?, tag_ids: Vec::new()
+    })).sql()?;
+    state.tag_ids = strings(
+        tx,
+        "SELECT tag_id FROM links WHERE note_id=?1 AND draft=0 ORDER BY position",
+        [id],
+    )?;
     Ok(state)
 }
 
@@ -236,29 +212,27 @@ fn published(tx: &Connection) -> Result<Tree> {
 }
 
 fn remember(tx: &Connection, id: &str, sig: &str) -> Result<bool> {
-    Ok(tx.execute("INSERT INTO cloud_local VALUES(?1,?2)
-            ON CONFLICT(id) DO UPDATE SET signature=excluded.signature WHERE signature<>excluded.signature",params![id,sig]).sql()?!=0)
+    let mut stmt = tx.prepare_cached(
+        "INSERT INTO cloud_local VALUES(?1,?2)
+         ON CONFLICT(id) DO UPDATE SET signature=excluded.signature WHERE signature<>excluded.signature",
+    ).sql()?;
+    Ok(stmt.execute([id, sig]).sql()? != 0)
 }
 
 fn enqueue(tx: &Connection, id: &str, state: &str) -> Result<()> {
-    tx.execute(
-        "INSERT INTO cloud_queue(entity,saved,state,op) VALUES(?1,?2,?3,?4)",
-        params![id, now(), state, new_id()],
-    )
-    .sql()?;
+    tx.prepare_cached("INSERT INTO cloud_queue(entity,saved,state,op) VALUES(?1,?2,?3,?4)")
+        .sql()?
+        .execute(params![id, now(), state, new_id()])
+        .sql()?;
     Ok(())
 }
 
 fn record_tree(tx: &Connection) -> Result<()> {
     let prev: Tree = parse(
-        &tx.query_row(
-            "SELECT signature FROM cloud_local WHERE id='tags'",
-            [],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-        .sql()?
-        .unwrap_or_else(|| "{}".to_owned()),
+        &scalar::<String>(tx, "SELECT signature FROM cloud_local WHERE id='tags'", [])
+            .optional()
+            .sql()?
+            .unwrap_or_else(|| "{}".to_owned()),
     )?;
     let next = published(tx)?;
     if prev == next {
@@ -301,18 +275,23 @@ pub(super) fn capture(tx: &Connection) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    let mut publish = tx.prepare_cached(
+        "INSERT OR IGNORE INTO cloud_publish SELECT tag_id FROM links WHERE note_id=?1 AND draft=0",
+    ).sql()?;
     let mut tree = false;
     for (id, _) in &rows {
-        if id == TREE {
-            tree = true;
-            continue;
-        }
-        tree |= tx.execute("INSERT OR IGNORE INTO cloud_publish SELECT tag_id FROM links WHERE note_id=?1 AND draft=0",[id]).sql()? != 0;
+        tree |= id == TREE || publish.execute([id]).sql()? != 0;
     }
     if tree {
         record_tree(tx)?;
     }
+    // Only consume the rows selected above. This leaves unavailable files
+    // pending without rescanning every Markdown entry on each save.
+    let mut clear = tx
+        .prepare_cached("DELETE FROM cloud_dirty WHERE id=?1")
+        .sql()?;
     for (id, reproject) in rows {
+        clear.execute([&id]).sql()?;
         if id == TREE {
             continue;
         }
@@ -321,9 +300,6 @@ pub(super) fn capture(tx: &Connection) -> Result<()> {
             enqueue(tx, &id, &value)?;
         }
     }
-    // A tag retirement changes the local projection only. Finish that bookkeeping
-    // even for missing files, so a later trash/restore gets its own dirty flag.
-    tx.execute("DELETE FROM cloud_dirty WHERE reproject=1 OR id NOT IN (SELECT note_id FROM markdown WHERE unavailable=1)",[]).sql()?;
     Ok(())
 }
 
@@ -386,18 +362,14 @@ pub(crate) fn open_worker(path: &Path) -> Result<Connection> {
 }
 
 pub(crate) fn revision(db: &Connection, id: &str) -> Result<u64> {
-    Ok(db
-        .query_row("SELECT rev FROM cloud_base WHERE id=?1", [id], |r| r.get(0))
+    Ok(scalar(db, "SELECT rev FROM cloud_base WHERE id=?1", [id])
         .optional()
         .sql()?
         .unwrap_or(0))
 }
 
 pub(crate) fn remote_tree(db: &Connection) -> Result<Tree> {
-    let nodes: Option<String> = db
-        .query_row("SELECT tree FROM cloud_base WHERE id='tags'", [], |r| {
-            r.get(0)
-        })
+    let nodes: Option<String> = scalar(db, "SELECT tree FROM cloud_base WHERE id='tags'", [])
         .optional()
         .sql()?;
     nodes.map(|s| parse(&s)).unwrap_or(Ok(Tree::new()))

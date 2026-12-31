@@ -1,6 +1,10 @@
 //! Background half of synchronization. The network thread touches only the
 //! outbox, receipts, staged inbound states and immutable content-addressed files.
-use crate::{files, remote::Client, store::cloud::*};
+use crate::{
+    files,
+    remote::Client,
+    store::{Sql, cloud::*, exists, scalar, transaction},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -80,7 +84,7 @@ pub fn run(db_path: &Path, client: &Client) -> Result<Round> {
             .query_row(
                 "SELECT cursor,coalesce((SELECT max(seq) FROM cloud_base),0) FROM cloud_binding",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.try_into(),
             )
             .sql()?;
         if high.max(cursor) > head || cursor < number(&info["minCursor"])? {
@@ -119,46 +123,44 @@ struct Intent {
     wire: Option<String>,
 }
 
+fn next_intent(db: &Connection, after: i64, through: i64) -> Result<Option<Intent>> {
+    db.prepare_cached(
+        "SELECT generation,entity,op,state,wire FROM cloud_queue
+         WHERE generation>?1 AND generation<=?2 ORDER BY generation LIMIT 1",
+    )
+    .sql()?
+    .query_row([after, through], |r| {
+        Ok(Intent {
+            generation: r.get(0)?,
+            entity: r.get(1)?,
+            op: r.get(2)?,
+            state: r.get(3)?,
+            wire: r.get(4)?,
+        })
+    })
+    .optional()
+    .sql()
+}
+
 impl Sync<'_> {
     fn push(&self, result: &mut Round) -> Result<()> {
         // Freeze the upper bound, never hold a SQLite statement over HTTP.
-        let jobs = self
-            .db
-            .prepare("SELECT generation,entity FROM cloud_queue ORDER BY generation")
-            .sql()?
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .sql()?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .sql()?;
+        let through = scalar(
+            self.db,
+            "SELECT coalesce(max(generation),0) FROM cloud_queue",
+            [],
+        )
+        .sql()?;
         let mut blocked = BTreeSet::new();
         let mut referenced = BTreeSet::<String>::new();
-        for (generation, entity) in jobs {
-            if entity == TREE && blocked.contains(TREE) {
-                continue;
-            }
-            let Some(intent) = self
-                .db
-                .query_row(
-                    "SELECT op,state,wire FROM cloud_queue WHERE generation=?1",
-                    [generation],
-                    |r| {
-                        Ok(Intent {
-                            generation,
-                            entity: entity.clone(),
-                            op: r.get(0)?,
-                            state: r.get(1)?,
-                            wire: r.get(2)?,
-                        })
-                    },
-                )
-                .optional()
-                .sql()?
-            else {
-                continue;
-            };
+        let mut after = 0;
+        while let Some(intent) = next_intent(self.db, after, through)? {
+            after = intent.generation;
+            let entity = &intent.entity;
             if entity == TREE {
+                if blocked.contains(TREE) {
+                    continue;
+                }
                 let delta: Value = parse(&intent.state)?;
                 if delta["removeIds"]
                     .as_array()
@@ -166,24 +168,25 @@ impl Sync<'_> {
                     .iter()
                     .any(|id| id.as_str().is_some_and(|id| referenced.contains(id)))
                 {
-                    blocked.insert(entity);
+                    blocked.insert(intent.entity);
                     continue;
                 }
-            } else if blocked.contains(&entity) {
-                referenced.extend(parse::<Saved>(&intent.state)?.tag_ids);
-                continue;
             }
-            let response = self.send(&intent, blocked.contains(TREE));
-            match response {
-                Ok(()) => result.sent += 1,
-                Err(reason) => {
-                    if entity != TREE {
-                        referenced.extend(parse::<Saved>(&intent.state)?.tag_ids);
+            if !blocked.contains(entity) {
+                match self.send(&intent, blocked.contains(TREE)) {
+                    Ok(()) => {
+                        result.sent += 1;
+                        continue;
                     }
-                    blocked.insert(entity);
-                    result.warning.get_or_insert(reason);
+                    Err(reason) => {
+                        result.warning.get_or_insert(reason);
+                    }
                 }
             }
+            if entity != TREE {
+                referenced.extend(parse::<Saved>(&intent.state)?.tag_ids);
+            }
+            blocked.insert(intent.entity);
         }
         Ok(())
     }
@@ -373,21 +376,11 @@ mod tests {
         store.enable_sync("00000000000000000000000001")?;
         let id = store.create("note", "A", &[])?;
         let db = open_worker(&path)?;
+        let intent = next_intent(&db, 0, 1)?.unwrap();
         let mut n = store.load(&id)?;
         n.body = "B".into();
         store.save_current(&mut n)?;
-        let op: String = db
-            .query_row("SELECT op FROM cloud_queue WHERE generation=1", [], |r| {
-                r.get(0)
-            })
-            .sql()?;
-        let intent = Intent {
-            generation: 1,
-            entity: id.clone(),
-            op,
-            state: String::new(),
-            wire: None,
-        };
+        assert!(next_intent(&db, intent.generation, 1)?.is_none());
         acknowledge(&db, &intent, &json!({"rev":1,"seq":50}))?;
         assert_eq!(revision(&db, &id)?, 1);
         assert_eq!(
@@ -397,10 +390,9 @@ mod tests {
             0
         );
         assert_eq!(store.sync_pending()?, 1);
-        let data: String = db
-            .query_row("SELECT state FROM cloud_queue", [], |r| r.get(0))
-            .sql()?;
-        assert_eq!(parse::<Saved>(&data)?.body, "B");
+        let later = next_intent(&db, 0, 2)?.unwrap();
+        assert_eq!(later.generation, 2);
+        assert_eq!(parse::<Saved>(&later.state)?.body, "B");
         Ok(())
     }
 }

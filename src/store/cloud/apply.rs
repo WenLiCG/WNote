@@ -6,58 +6,82 @@ fn tag_conflict() -> String {
     "标签树有冲突或标签仍被草稿引用，请核对两端标签。未覆盖本地修改".into()
 }
 
-// Two libraries can have unrelated tags with the same path. Never identify
-// them by display text. Preserve both IDs and the local branch's children,
-// adjusting only unpublished names after a confirmed base-revision rejection.
-fn reserve_names(tx: &Connection, previous: &Tree, incoming: &Tree) -> Result<()> {
-    let names = incoming
-        .values()
-        .map(|node| {
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Delta {
+    upsert: Vec<Node>,
+    remove_ids: Vec<String>,
+}
+
+// Rebase only disjoint changes. Never rewrite an unacknowledged request.
+// Equal display paths from unrelated libraries must retain both identities.
+fn rebase_tags(
+    tx: &Connection,
+    previous: &Tree,
+    incoming: &Tree,
+    changed: &BTreeSet<String>,
+) -> Result<()> {
+    let mut pending = tx
+        .prepare(
+            "SELECT generation,state,wire IS NOT NULL,rejected IS 'stale_rev'
+         FROM cloud_queue WHERE entity='tags' AND generation>?1 ORDER BY generation LIMIT 1",
+        )
+        .sql()?;
+    let mut last = 0;
+    let mut names = BTreeSet::new();
+    while let Some((generation, state, sent, rejected)) = pending
+        .query_row([last], |r| {
             Ok((
-                (node.parent_id.clone(), segment_key(&node.name)?),
-                node.id.clone(),
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, bool>(3)?,
             ))
         })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let queued = tx
-        .prepare("SELECT generation,state FROM cloud_queue WHERE entity='tags' AND wire IS NULL")
+        .optional()
         .sql()?
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
-        .sql()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .sql()?;
-    for (generation, state) in queued {
-        let mut delta: Value = parse(&state)?;
-        let mut modified = false;
-        for value in delta["upsert"].as_array_mut().ok_or("无效标签操作")? {
-            let node: Node = serde_json::from_value(value.clone()).map_err(|_| tag_conflict())?;
+    {
+        last = generation;
+        let mut delta: Delta = parse(&state)?;
+        if sent && !rejected
+            || delta.upsert.iter().any(|tag| changed.contains(&tag.id))
+            || delta.remove_ids.iter().any(|id| changed.contains(id))
+        {
+            return Err(tag_conflict());
+        }
+        if names.is_empty() {
+            for node in incoming.values() {
+                names.insert((node.parent_id.clone(), segment_key(&node.name)?));
+            }
+        }
+        let mut modified = sent;
+        for node in &mut delta.upsert {
             let key = segment_key(&node.name)?;
             if previous.contains_key(&node.id)
-                || !names.contains_key(&(node.parent_id.clone(), key.clone()))
+                || !names.contains(&(node.parent_id.clone(), key.clone()))
             {
                 continue;
             }
-            let label = format!(
+            node.name = format!(
                 "{}（本机 {}）",
                 node.name.chars().take(240).collect::<String>(),
                 node.id.chars().rev().take(6).collect::<String>()
             );
-            let new_key = segment_key(&label)?;
-            if names.contains_key(&(node.parent_id.clone(), new_key.clone())) {
+            let new_key = segment_key(&node.name)?;
+            if names.contains(&(node.parent_id.clone(), new_key.clone())) {
                 return Err(tag_conflict());
             }
             tx.execute(
                 "UPDATE tags SET name=?1,name_key=?2 WHERE id=?3 AND parent IS ?4 AND name_key=?5",
-                params![label, new_key, node.id, node.parent_id, key],
+                params![node.name, new_key, node.id, node.parent_id, key],
             )
             .map_err(|_| tag_conflict())?;
-            value["name"] = json!(label);
             modified = true;
         }
         if modified {
             tx.execute(
-                "UPDATE cloud_queue SET state=?1,op=?2 WHERE generation=?3 AND wire IS NULL",
-                params![delta.to_string(), new_id(), generation],
+                "UPDATE cloud_queue SET state=?1,op=?2,wire=NULL,rejected=NULL WHERE generation=?3",
+                params![encode(&delta)?, new_id(), generation],
             )
             .sql()?;
         }
@@ -66,17 +90,11 @@ fn reserve_names(tx: &Connection, previous: &Tree, incoming: &Tree) -> Result<()
 }
 
 fn apply_tree(tx: &Connection) -> Result<bool> {
-    let Some((rev, seq, data)) = tx
+    let Some((rev, seq, data)): Option<(u64, u64, String)> = tx
         .query_row(
             "SELECT rev,seq,payload FROM cloud_inbox WHERE id='tags'",
             [],
-            |row| {
-                Ok((
-                    row.get::<_, u64>(0)?,
-                    row.get::<_, u64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            },
+            |r| r.try_into(),
         )
         .optional()
         .sql()?
@@ -91,57 +109,19 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
         .filter(|id| incoming.get(*id) != previous.get(*id))
         .cloned()
         .collect();
-    // A confirmed rejection is safe to reissue only for disjoint changes.
-    // Unknown-outcome messages keep their original request bytes.
-    let mut rows=tx.prepare("SELECT generation,state,wire,rejected FROM cloud_queue WHERE entity='tags' ORDER BY generation").sql()?;
-    let jobs = rows
-        .query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-            ))
-        })
-        .sql()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .sql()?;
-    for (generation, state, wire, rejected) in jobs {
-        let delta: Value = parse(&state)?;
-        if delta["upsert"]
-            .as_array()
-            .ok_or("标签操作无效")?
-            .iter()
-            .any(|node| node["id"].as_str().is_some_and(|id| changed.contains(id)))
-            || delta["removeIds"]
-                .as_array()
-                .ok_or("标签操作无效")?
-                .iter()
-                .any(|k| k.as_str().is_some_and(|id| changed.contains(id)))
-        {
-            return Err(tag_conflict());
-        }
-        if wire.is_some() {
-            if rejected.as_deref() != Some("stale_rev") {
-                return Err(tag_conflict());
-            }
-            tx.execute(
-                "UPDATE cloud_queue SET wire=NULL,rejected=NULL,op=?1 WHERE generation=?2",
-                params![new_id(), generation],
-            )
-            .sql()?;
-        }
-    }
     if !changed.is_empty() {
-        let drafts=tx.prepare("WITH RECURSIVE protected(id) AS (
-            SELECT tag_id FROM links WHERE draft=1 UNION SELECT parent FROM tags JOIN protected USING(id) WHERE parent IS NOT NULL)
-            SELECT id FROM protected").sql()?.query_map([],|r|r.get::<_,String>(0)).sql()?
-            .collect::<rusqlite::Result<BTreeSet<_>>>().sql()?;
-        if !drafts.is_disjoint(&changed) {
+        let drafts = query_ids(
+            tx,
+            "WITH RECURSIVE protected(id) AS (
+               SELECT tag_id FROM links WHERE draft=1
+               UNION SELECT parent FROM tags JOIN protected USING(id) WHERE parent IS NOT NULL)
+             SELECT id FROM protected",
+        )?;
+        if drafts.iter().any(|id| changed.contains(id)) {
             return Err(tag_conflict());
         }
     }
-    reserve_names(tx, &previous, &incoming)?;
+    rebase_tags(tx, &previous, &incoming, &changed)?;
     // Temporarily release sibling keys so a legal rename/swap is atomic.
     for id in &changed {
         if previous.contains_key(id) {
@@ -168,13 +148,7 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
                 )
                 .map_err(|_| tag_conflict())?;
             }
-            if !previous.contains_key(id)
-                && tx
-                    .prepare("SELECT 1 FROM tags WHERE id=?1")
-                    .sql()?
-                    .exists([id])
-                    .sql()?
-            {
+            if !previous.contains_key(id) && exists(tx, "SELECT 1 FROM tags WHERE id=?1", [id])? {
                 return Err(tag_conflict());
             }
             tx.execute("INSERT INTO tags(id,parent,name,name_key) VALUES(?1,?2,?3,?4)
@@ -183,40 +157,24 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
             tx.execute("INSERT OR IGNORE INTO cloud_publish VALUES(?1)", [id])
                 .sql()?;
         } else {
-            if tx
-                .prepare("SELECT 1 FROM links WHERE tag_id=?1 AND draft=1")
-                .sql()?
-                .exists([id])
-                .sql()?
-            {
-                return Err(tag_conflict());
-            }
             tx.execute("DELETE FROM tags WHERE id=?1", [id]).sql()?;
             tx.execute("DELETE FROM cloud_publish WHERE id=?1", [id])
                 .sql()?;
         }
     }
-    let valid: bool = tx
-        .query_row(
-            "SELECT (SELECT count(*) FROM tags)=(SELECT count(*) FROM paths)",
-            [],
-            |r| r.get(0),
-        )
-        .sql()?;
+    let valid: bool = scalar(
+        tx,
+        "SELECT (SELECT count(*) FROM tags)=(SELECT count(*) FROM paths)",
+        [],
+    )
+    .sql()?;
     if !valid {
         return Err(tag_conflict());
     }
     remember(tx, TREE, &encode(&published(tx)?)?)?;
     // Missing files can carry unrelated local edits in cloud_dirty. They
     // must not be signed off merely because a remote tree was applied.
-    let projected = tx
-        .prepare("SELECT id FROM cloud_dirty WHERE reproject=1")
-        .sql()?
-        .query_map([], |r| r.get::<_, String>(0))
-        .sql()?
-        .collect::<rusqlite::Result<Vec<_>>>()
-        .sql()?;
-    for id in projected {
+    for id in query_ids(tx, "SELECT id FROM cloud_dirty WHERE reproject=1")? {
         remember(
             tx,
             &id,
@@ -236,6 +194,8 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
 }
 
 fn put_saved(tx: &Connection, id: &str, state: &Saved, updated: i64) -> Result<()> {
+    // Legacy inbox rows predate validation on download.
+    crate::files::validate_body(&state.body)?;
     tx.execute(
         "INSERT INTO notes(id,deleted_at) VALUES(?1,?2)
                 ON CONFLICT(id) DO UPDATE SET rev=rev+1,deleted_at=excluded.deleted_at",
@@ -260,6 +220,14 @@ fn put_saved(tx: &Connection, id: &str, state: &Saved, updated: i64) -> Result<(
     Ok(())
 }
 
+fn name_copy(state: &mut Saved) -> Result<()> {
+    if state.title.chars().count() > 1024 {
+        return Err("本机标题超过同步上限，已保留原保存版本".into());
+    }
+    state.title = copy_title(&state.title, "（本机冲突副本）");
+    Ok(())
+}
+
 fn apply_note(
     tx: &Connection,
     root: Option<&Path>,
@@ -267,27 +235,25 @@ fn apply_note(
     tree: Option<&Tree>,
 ) -> Result<Option<markdown::OldFile>> {
     crate::files::validate_id(id)?;
-    if tx
-        .prepare_cached("SELECT 1 FROM cloud_queue WHERE entity=?1 UNION ALL SELECT 1 FROM cloud_dirty WHERE id=?1")
-        .sql()?
-        .exists([id])
-        .sql()?
-    {
+    if exists(
+        tx,
+        "SELECT 1 FROM cloud_queue WHERE entity=?1 UNION ALL SELECT 1 FROM cloud_dirty WHERE id=?1",
+        [id],
+    )? {
         return Err("保存版本有冲突，两端内容均已保留，可选择保留两份".into());
     }
-    if tx
-        .prepare_cached("SELECT 1 FROM documents WHERE note_id=?1 AND draft=1")
-        .sql()?
-        .exists([id])
-        .sql()?
-    {
+    if exists(
+        tx,
+        "SELECT 1 FROM documents WHERE note_id=?1 AND draft=1",
+        [id],
+    )? {
         return Err("云端已有新版，未覆盖草稿。请先保存或放弃本机草稿".into());
     }
     let (rev, seq, data, updated): (u64, u64, String, i64) = tx
         .query_row(
             "SELECT rev,seq,payload,updated FROM cloud_inbox WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| r.try_into(),
         )
         .sql()?;
     let mut incoming: Saved = parse(&data)?;
@@ -297,21 +263,16 @@ fn apply_note(
     } else if !incoming.tag_ids.is_empty() {
         return Err(tag_conflict());
     }
-    let prior: Option<String> = tx
-        .query_row(
-            "SELECT title FROM documents WHERE note_id=?1 AND draft=0",
-            [id],
-            |r| r.get(0),
-        )
-        .optional()
-        .sql()?;
+    let prior: Option<String> = scalar(
+        tx,
+        "SELECT title FROM documents WHERE note_id=?1 AND draft=0",
+        [id],
+    )
+    .optional()
+    .sql()?;
     if prior.is_some()
         && revision(tx, id)? == 0
-        && !tx
-            .prepare("SELECT 1 FROM cloud_local WHERE id=?1")
-            .sql()?
-            .exists([id])
-            .sql()?
+        && !exists(tx, "SELECT 1 FROM cloud_local WHERE id=?1", [id])?
     {
         return Err("发现未建立基线的同编号笔记，未覆盖".into());
     }
@@ -347,22 +308,16 @@ impl Store {
     pub fn apply_sync(&self, round: online::Round) -> Result<String> {
         self.sync_changed.set(false);
         let db = &self.library;
-        if !db
-            .prepare("SELECT 1 FROM cloud_binding WHERE library=?1 AND epoch=?2")
-            .sql()?
-            .exists(params![round.library, round.epoch])
-            .sql()?
-        {
+        if !exists(
+            db,
+            "SELECT 1 FROM cloud_binding WHERE library=?1 AND epoch=?2",
+            params![round.library, round.epoch],
+        )? {
             return Err("同步目标已变化，本次未应用".into());
         }
         let mut count = 0;
         let mut warning = round.warning;
-        if db
-            .prepare("SELECT 1 FROM cloud_inbox")
-            .sql()?
-            .exists([])
-            .sql()?
-        {
+        if exists(db, "SELECT 1 FROM cloud_inbox", [])? {
             let tree = match transaction(db, apply_tree) {
                 Ok(changed) => {
                     self.sync_changed.set(changed);
@@ -373,14 +328,10 @@ impl Store {
                     None
                 }
             };
-            let ids = db
-                .prepare("SELECT id FROM cloud_inbox WHERE id<>'tags' ORDER BY seq")
-                .sql()?
-                .query_map([], |r| r.get::<_, String>(0))
-                .sql()?
-                .collect::<rusqlite::Result<Vec<_>>>()
-                .sql()?;
-            for id in ids {
+            for id in query_ids(
+                db,
+                "SELECT id FROM cloud_inbox WHERE id<>'tags' ORDER BY seq",
+            )? {
                 match transaction(db, |tx| {
                     apply_note(tx, self.root.as_deref(), &id, tree.as_ref())
                 }) {
@@ -418,16 +369,11 @@ impl Store {
         if !enabled(db)? {
             return Err("未启用同步".into());
         }
-        let ids = db
-            .prepare(
-                "SELECT i.id FROM cloud_inbox i JOIN cloud_queue q ON i.id=q.entity
-                   WHERE i.id<>'tags' AND q.rejected='stale_rev' ORDER BY q.generation",
-            )
-            .sql()?
-            .query_map([], |r| r.get::<_, String>(0))
-            .sql()?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .sql()?;
+        let ids = query_ids(
+            db,
+            "SELECT i.id FROM cloud_inbox i JOIN cloud_queue q ON i.id=q.entity
+             WHERE i.id<>'tags' AND q.rejected='stale_rev' ORDER BY q.generation",
+        )?;
         if ids.is_empty() {
             return Err("暂无需要保留两份的笔记冲突".into());
         }
@@ -440,17 +386,33 @@ impl Store {
             transaction(db, |tx| {
                 let copy = new_id();
                 let mut state = saved(tx, id)?;
-                state.title.push_str("（本机冲突副本）");
+                name_copy(&mut state)?;
                 put_saved(tx, &copy, &state, now())?;
-                // Fork the complete unsent branch, preserving generation order,
-                // even when the user saved B and then A again offline.
-                let journals=tx.prepare("SELECT generation,state FROM cloud_queue WHERE entity=?1 ORDER BY generation").sql()?
-                    .query_map([id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?))).sql()?.collect::<rusqlite::Result<Vec<_>>>().sql()?;
-                for (generation, data) in journals {
+                // Moving the head removes it from the old branch's index.
+                // Keep only one saved body at a time, in generation order.
+                let mut head = tx.prepare(
+                    "SELECT generation,state FROM cloud_queue WHERE entity=?1 ORDER BY generation LIMIT 1",
+                ).sql()?;
+                let mut fork = tx
+                    .prepare(
+                        "UPDATE cloud_queue SET entity=?1,op=?2,wire=NULL,rejected=NULL,state=?3
+                     WHERE generation=?4 AND (wire IS NULL OR rejected='stale_rev')",
+                    )
+                    .sql()?;
+                while let Some((generation, data)) = head
+                    .query_row([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                    .optional()
+                    .sql()?
+                {
                     let mut version: Saved = parse(&data)?;
-                    version.title.push_str("（本机冲突副本）");
-                    tx.execute("UPDATE cloud_queue SET entity=?1,op=?2,wire=NULL,rejected=NULL,state=?3 WHERE generation=?4",
-                        params![copy,new_id(),encode(&version)?,generation]).sql()?;
+                    name_copy(&mut version)?;
+                    if fork
+                        .execute(params![copy, new_id(), encode(&version)?, generation])
+                        .sql()?
+                        != 1
+                    {
+                        return Err("尚有同步结果未知的保存版本，请先重试同步".into());
+                    }
                 }
                 if let Some(root) = &self.root {
                     markdown::create(tx, root, &copy, &state.title, &state.body)?;

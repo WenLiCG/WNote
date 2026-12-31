@@ -1,6 +1,6 @@
 import Dexie, { type Table } from 'dexie'
 import { assetPaths } from '../../worker/markdown'
-import {Failure, updateTree, validateWrite, type Note, type Tree, type Change, type Asset, type NoteRead as Entry, type Restore} from '../../worker/protocol'
+import {applyTagPatch, encoder, Failure, hex, id, pathFor, updateTree, validateWrite, type Note, type Tree, type Change, type Asset, type NoteRead as Entry, type Restore} from '../../worker/protocol'
 export type {Asset, FileRef as Ref, Note, NoteRead as Entry, Change, Tag, Tree, Restore, Problem as Issue} from '../../worker/protocol'
 import type {Tag, Problem as Issue} from '../../worker/protocol'
 
@@ -9,7 +9,8 @@ export type Info = { libraryId: string; epoch: string; head: number; writable: b
 export type TreeEvent = {kind:'tags'; rev:number; seq:number; state:Change}
 export type Version = { version:Entry; atRevision:{id:string;path:string}[]; restorable:boolean; epoch:string }
 type PendingBase = { key?:number; opId:string; entity:string; time:number; baseRev:number; parent?:string; wire?:string; issue?:Issue }
-export type Pending = PendingBase & ({kind:'note';state:Note;restoreFrom?:Restore;excerpt:string;base?:Note}|{kind:'tags';state:Change})
+export type Pending = PendingBase & ({kind:'note';state:Note;restoreFrom?:Restore;excerpt:string}|{kind:'tags';state:Change})
+type Enqueue=(noteId:string,state:Note,excerpt:string,restoreFrom?:Restore)=>void
 export type Draft = { editorId:string; noteId:string; title:string; text:string; tagIds:string[]; assets:Asset[]; base:string; generation:number; updated:number }
 export function sameDraft(a:Draft|undefined,b:Draft){
   return a===b || !!a && a.noteId===b.noteId && a.editorId===b.editorId && a.generation===b.generation &&
@@ -17,20 +18,9 @@ export function sameDraft(a:Draft|undefined,b:Draft){
     JSON.stringify(a.tagIds)===JSON.stringify(b.tagIds) && JSON.stringify(a.assets)===JSON.stringify(b.assets)
 }
 type Receipt = {opId:string; rev:number; requestHash:string; entityId:string; seq:number; epoch:string}
-export type Mirror = {tree:Tree; notes:Entry[]; queue:Pending[]; drafts:Draft[]; cursor:number}
-export const blank = (): Mirror => ({tree:{rev:0,nodes:[]},notes:[],queue:[],drafts:[],cursor:-1})
-export const id = () => {
-  const bytes = crypto.getRandomValues(new Uint8Array(16))
-  let time = Date.now()
-  for (let i=5;i>=0;i--) { bytes[i]=time%256; time=Math.floor(time/256) }
-  let value='', bits=2, bucket=0
-  for (const byte of bytes) {
-    bucket=bucket*256+byte; bits+=8
-    while(bits>=5){bits-=5; value+='0123456789abcdefghjkmnpqrstvwxyz'[bucket>>>bits];bucket&=(1<<bits)-1}
-  }
-  return value
-}
-export const utf8 = (s:string) => new TextEncoder().encode(s)
+export type Mirror = {tree:Tree; notes:Map<string,Entry>; queue:Pending[]; drafts:Draft[]; cursor:number}
+export const blank = (): Mirror => ({tree:{rev:0,nodes:[]},notes:new Map(),queue:[],drafts:[],cursor:-1})
+export {id}
 // The protocol counts Unicode code points. Bound the scan for long bodies.
 function firstCharacters(text:string,count:number){
   return [...text.slice(0,count*2)].slice(0,count).join('')
@@ -38,11 +28,13 @@ function firstCharacters(text:string,count:number){
 export const excerptOf=(text:string)=>firstCharacters(text,200)
 export function copyTitle(title:string,conflict=false){
   const suffix=conflict?' · 冲突副本':' · 副本'
+  // Resolving a conflict replaces the local queue. Preserve its only title.
+  if(conflict&&[...title].length+suffix.length>1024)return title
   return firstCharacters(title,1024-suffix.length)+suffix
 }
 export const digest = async (data:Blob|string) => {
-  const raw=typeof data==='string'?utf8(data):await data.arrayBuffer()
-  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',raw)),b=>b.toString(16).padStart(2,'0')).join('')
+  const raw=typeof data==='string'?encoder.encode(data):await data.arrayBuffer()
+  return hex(await crypto.subtle.digest('SHA-256',raw))
 }
 export function download(blob:Blob, name:string) {
   const url=URL.createObjectURL(blob), link=document.createElement('a')
@@ -54,28 +46,18 @@ export function stamp(note?:Note) {
 }
 export function paths(nodes:Tag[]) {
   const tags=new Map(nodes.map(t=>[t.id,t]))
-  const result=new Map<string,string>()
-  for (const item of nodes) {
-    const parts=[item.name]
-    let t=item
-    while(t.parentId && parts.length<=32){
-      const parent=tags.get(t.parentId)
-      if (!parent) break
-      t=parent; parts.unshift(t.name)
-    }
-    result.set(item.id,parts.join('/'))
-  }
-  return result
+  return new Map(nodes.map(t=>[t.id,pathFor(tags,t.id,false)]))
 }
 export function applyTags(nodes:Tag[], patch:Change) {
-  const map=new Map(nodes.map(t=>[t.id,t]))
-  for(const key of patch.removeIds) {
-    const parentId=map.get(key)?.parentId??null
-    map.delete(key)
-    for(const t of map.values()) if(t.parentId===key)map.set(t.id,{...t,parentId})
+  return [...applyTagPatch(nodes,patch).values()]
+}
+export function localEntry(op:Pending & {kind:'note'},prev?:Entry):Entry {
+  return {
+    noteId:op.entity,kind:'note',rev:prev?.rev??0,seq:prev?.seq??0,tagRev:0,
+    state:op.state,action:'save',acceptedAt:op.time,deviceLabel:'本机',excerpt:op.excerpt,
+    createdAt:prev?.createdAt??op.time,
+    updatedAt:prev && prev.state.body.sha256===op.state.body.sha256 && prev.state.title===op.state.title ? prev.updatedAt : op.time
   }
-  for(const t of patch.upsert)map.set(t.id,t)
-  return [...map.values()]
 }
 
 export class Store extends Dexie {
@@ -102,23 +84,23 @@ export class Store extends Dexie {
       const notes=new Map((await this.mirror.toArray()).map(n=>[n.noteId,n]))
       for (const op of queue) {
         if(op.kind==='tags')tree.nodes=applyTags(tree.nodes,op.state)
-        else if(!op.restoreFrom || op.restoreFrom.mode==='copy') {
-          const prev=notes.get(op.entity)
-          notes.set(op.entity,{
-            noteId:op.entity,kind:'note',rev:prev?.rev??0,seq:prev?.seq??0,tagRev:tree.rev,
-            state:op.state,action:'save',acceptedAt:op.time,deviceLabel:'本机',excerpt:op.excerpt,
-            createdAt:prev?.createdAt??op.time,
-            updatedAt:prev && prev.state.body.sha256===op.state.body.sha256 && prev.state.title===op.state.title ? prev.updatedAt : op.time
-          })
-        }
+        else if(!op.restoreFrom || op.restoreFrom.mode==='copy')
+          notes.set(op.entity,{...localEntry(op,notes.get(op.entity)),tagRev:tree.rev})
       }
       const ids=new Set(tree.nodes.map(t=>t.id))
-      for(const n of notes.values())n.state.tagIds=n.state.tagIds.filter(t=>ids.has(t))
-      return {notes:[...notes.values()],tree,queue,drafts:includeDrafts?await this.drafts.toArray():[],cursor:(await this.meta.get('cursor') as number|undefined)??-1}
+      // The projected note can share its state with an immutable queued save.
+      for(const n of notes.values())if(n.state.tagIds.some(t=>!ids.has(t)))
+        n.state={...n.state,tagIds:n.state.tagIds.filter(t=>ids.has(t))}
+      return {notes,tree,queue,drafts:includeDrafts?await this.drafts.toArray():[],cursor:(await this.meta.get('cursor') as number|undefined)??-1}
     })
   }
   async savedGeneration(editorId:string,noteId:string){
     return Number(await this.meta.get('saved:'+editorId+':'+noteId))||0
+  }
+  async finishDraft(d:Draft) {
+    const key='saved:'+d.editorId+':'+d.noteId
+    if(d.generation<=Number(await this.meta.get(key)))throw Error('草稿已被保存或放弃，请先查看最新内容')
+    await this.meta.put(d.generation,key)
   }
   async draft(d:Draft) {
     await this.transaction('rw',[this.drafts,this.meta],async()=>{
@@ -137,51 +119,60 @@ export class Store extends Dexie {
     })
   }
   async save(d:Draft,editorId:string) {
-    const data=new Blob([utf8(d.text)]), sha256=await digest(data)
+    if(/[\0\uD800-\uDFFF]/u.test(d.text))throw Error('正文含空字符或无效 Unicode，请修正后保存。草稿仍保留')
+    const data=new Blob([d.text])
     if(data.size>this.info.maxBodyBytes)throw Error('正文超过当前服务支持的大小，草稿仍可导出')
+    const sha256=await digest(data)
     const assets:Asset[]=[]
+    const byPath=new Map(d.assets.map(a=>[a.path,a]))
     let references:string[]
     try{references=assetPaths(d.text)}catch{throw Error('附件链接格式无效，请通过插入附件重新添加')}
     for(const path of references) {
-      const existing=d.assets.find(a=>a.path===path)
+      const existing=byPath.get(path)
       const sha=path.split('/').pop()!.split('.')[0]!.toLowerCase()
       const blob=existing?null:await this.blobs.get(sha)
       if(!existing && !blob)throw Error('找不到附件，请重新插入或移除链接：'+path)
       assets.push(existing??{path,sha256:sha,bytes:blob!.size})
     }
     const state:Note={title:d.title,body:{sha256,bytes:data.size},tagIds:d.tagIds,assets,trashed:false}
-    await this.write(async m=>{
+    const next=stamp(state)
+    await this.write(async (m,enqueue)=>{
       // Hashing can outlive the draft in another tab. Recheck inside the enqueue transaction.
       const old=await this.drafts.get([d.editorId,d.noteId])
       if(d.editorId!==editorId&&!sameDraft(old,d))throw Error('其他窗口已修改或放弃这份草稿，请先查看最新内容')
-      const note=m.notes.find(n=>n.noteId===d.noteId)
+      const note=m.notes.get(d.noteId)
       if(stamp(note?.state)!==d.base)throw Error('保存版已有变化，草稿仍保留。请先另存副本或查看差异')
-      if(d.tagIds.some(t=>!m.tree.nodes.some(n=>n.id===t)))throw Error('所选标签已移除，请重新选择')
-      if(stamp(state)!==d.base){
+      if(next!==d.base){
         await this.blobs.put(data,sha256)
-        await this.enqueue(m,d.noteId,state,excerptOf(d.text))
+        enqueue(d.noteId,state,excerptOf(d.text))
       }
       if(old&&old.generation<=d.generation)await this.drafts.delete([d.editorId,d.noteId])
-      else if(old&&old.base===d.base)await this.drafts.put({...old,base:stamp(state)})
-      await this.meta.put(d.generation,'saved:'+d.editorId+':'+d.noteId)
+      else if(old&&old.base===d.base)await this.drafts.put({...old,base:next})
+      await this.finishDraft(d)
     })
-    return stamp(state)
+    return next
   }
-  async write(fn:(m:Mirror)=>Promise<void>) {
+  async write(fn:(m:Mirror,enqueue:Enqueue)=>Promise<void>|void) {
     if(!this.info.writable||this.info.minWriterSchema>2)throw Error('当前库只读或需要升级客户端')
-    await this.transaction('rw',this.tables,async()=>fn(await this.state()))
-  }
-  async enqueue(m:Mirror,noteId:string,state:Note,excerpt:string,restoreFrom?:Restore) {
-    const source=m.notes.find(n=>n.noteId===noteId)
-    const prev=m.queue.filter(x=>x.entity===noteId).at(-1)
-    if(prev?.kind==='note'&&prev.restoreFrom&&prev.restoreFrom.mode!=='copy')throw Error('正在核对恢复请求，请稍后重试')
-    const opId=id()
-    try{
-      validateWrite({kind:'note',noteId,opId,epoch:this.info.epoch,baseRev:source?.rev??0,writeSchema:2,state,restoreFrom})
-    }catch(e){throw e instanceof Failure?Error(e.problem.message):e}
-    await this.queue.add({
-      opId,entity:noteId,time:Date.now(),kind:'note',state,base:source?.state,
-      baseRev:source?.rev??0,parent:prev?.opId,excerpt,restoreFrom
+    await this.transaction('rw',this.tables,async()=>{
+      const m=await this.state()
+      const tails=new Map(m.queue.map(op=>[op.entity,op]))
+      const tags=new Set(m.tree.nodes.map(t=>t.id))
+      const pending:Pending[]=[]
+      // One transaction for the whole batch, including multiple versions of one copy.
+      await fn(m,(noteId,state,excerpt,restoreFrom)=>{
+        const prev=tails.get(noteId)
+        if(prev?.kind==='note'&&prev.restoreFrom&&prev.restoreFrom.mode!=='copy')throw Error('正在核对恢复请求，请稍后重试')
+        if(state.tagIds.some(t=>!tags.has(t)))throw Error('所选标签已移除，请重新选择')
+        const opId=id(), baseRev=m.notes.get(noteId)?.rev??0
+        try{
+          validateWrite({kind:'note',noteId,opId,epoch:this.info.epoch,baseRev,writeSchema:2,state,restoreFrom})
+        }catch(e){throw e instanceof Failure?Error(e.problem.message):e}
+        const op:Pending={opId,entity:noteId,time:Date.now(),kind:'note',state,baseRev,parent:prev?.opId,excerpt,restoreFrom}
+        pending.push(op)
+        tails.set(noteId,op)
+      })
+      if(pending.length)await this.queue.bulkAdd(pending)
     })
   }
   async tagEdit(patch:Change,expected:Tree){

@@ -2,14 +2,11 @@ import { type Call, type Env, type Reply, sessionSeconds } from "./library";
 import { type Operation, randomSecret } from "./store";
 import { assetPaths } from "./markdown";
 import {
-  check, encoder, fail, Failure, fields, isHash, isId, maxAsset, maxBody, MiB, size, strictJson,
+  check, encoder, fail, Failure, fields, hex, isHash, isId, maxAsset, maxBody, MiB, size, strictJson,
 } from "./protocol";
 
 export {Library} from "./library";
 
-function hex(data: ArrayBuffer) {
-  return [...new Uint8Array(data)].map(byte=>byte.toString(16).padStart(2,"0")).join("");
-}
 async function hash(value: string | Uint8Array) {
   const bytes = typeof value === "string" ? encoder.encode(value) : value;
   return hex(await crypto.subtle.digest("SHA-256",bytes));
@@ -44,32 +41,25 @@ function decode(bytes: Uint8Array, preserveBOM=false) {
 async function readJson(req: Request, limit = 16384) {
   if (!/^application\/json(?:\s*;|$)/i.test(req.headers.get("content-type") ?? ""))
     fail(415,"invalid_type","需要 application/json");
-  size(Number(req.headers.get("content-length") ?? 0)<=limit);
-  const reader = req.body?.getReader();
-  check(reader);
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  for (;;) {
-    const part = await reader.read();
-    if (part.done) break;
-    bytes += part.value.byteLength;
-    size(bytes<=limit);
-    chunks.push(part.value);
-  }
-  const buffer = new Uint8Array(bytes);
+  const capacity = Number(req.headers.get("content-length") ?? limit);
+  size(Number.isSafeInteger(capacity) && capacity>=0 && capacity<=limit);
+  check(req.body);
+  const buffer = new Uint8Array(capacity);
   let offset = 0;
-  for (const chunk of chunks) {
+  for await (const chunk of req.body) {
+    size(offset+chunk.byteLength<=capacity);
     buffer.set(chunk,offset);
     offset += chunk.byteLength;
   }
-  return strictJson(decode(buffer));
+  check(!req.headers.has("content-length") || offset===capacity);
+  return strictJson(decode(buffer.subarray(0,offset)));
 }
 async function batch(req:Request):Promise<Operation[]> {
   const body = await readJson(req,MiB);
   fields(body,["ops"]);
   check(Array.isArray(body.ops) && body.ops.length >= 1 && body.ops.length <= 50);
   const wires = body.ops;
-  const ops = await Promise.all(wires.map(async (wire):Promise<Operation>=>{
+  return Promise.all(wires.map(async (wire):Promise<Operation>=>{
     check(typeof wire==="string");
     const bytes=encoder.encode(wire);
     const data = strictJson(wire);
@@ -84,7 +74,6 @@ async function batch(req:Request):Promise<Operation[]> {
     }
     return item;
   }));
-  return ops;
 }
 function checkStored(object:R2Object|null, sha:string, bytes:number):asserts object is R2Object {
   if (!object || object.size!==bytes || !object.checksums.sha256 || hex(object.checksums.sha256)!==sha)
@@ -129,6 +118,7 @@ async function storeUpload(req:Request, env:Env, key:string, lease:string, sha:s
     const bytes = new Uint8Array(await req.arrayBuffer());
     check(bytes.length===length && await hash(bytes)===sha,"invalid_manifest","正文摘要或长度不符");
     const text = decode(bytes,true);
+    check(!text.includes("\0"),"invalid_text","正文含空字符，无法作为文本打开");
     try { registration.paths=assetPaths(text); }
     catch { fail(422,"invalid_path","正文中含无效的本地附件链接"); }
     check(registration.paths.length<=512,"invalid_manifest","正文引用的附件数过多");

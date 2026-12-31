@@ -1,5 +1,27 @@
 use super::*;
 
+#[test]
+fn asset_filter_preserves_entity_and_reference_destinations() {
+    for input in [
+        "正文含 assets/ 和 &，无链接",
+        "[普通](外部地址)",
+        "[转义](&#97;ssets/abc)",
+        "![图片][ref]\n\n[ref]: ./assets/abc",
+        "[链接](assets&#47;abc)",
+        "\x60[例子](assets/abc)\x60",
+    ] {
+        let expected: Vec<_> = assets::destinations(input)
+            .map(|s| s.strip_prefix("./").unwrap_or(&s).to_owned())
+            .filter(|s| s.starts_with("assets/"))
+            .collect();
+        assert_eq!(
+            assets::asset_links(input).collect::<Vec<_>>(),
+            expected,
+            "{input}"
+        );
+    }
+}
+
 struct TestDir(PathBuf);
 
 impl TestDir {

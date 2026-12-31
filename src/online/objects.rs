@@ -76,6 +76,10 @@ impl Sync<'_> {
     }
 
     pub(super) fn upload(&self, note: Saved) -> Result<Value> {
+        files::validate_body(&note.body)?;
+        if note.title.chars().count() > 1024 || note.title.contains('\0') {
+            return Err("笔记标题超过 1024 字符或含空字符，已保留本地版本".into());
+        }
         let bytes = note.body.as_bytes();
         if bytes.len() as u64 > BODY {
             return Err("正文超过 32 MiB，已保留本地版本".into());
@@ -154,6 +158,7 @@ impl Sync<'_> {
         if state.body.bytes > BODY
             || state.assets.len() > 512
             || state.tag_ids.len() > 256
+            || state.title.chars().count() > 1024
             || state.title.contains('\0')
         {
             return Err("云端笔记超出限制".into());
@@ -163,6 +168,8 @@ impl Sync<'_> {
         }
         let data = self.download(&state.body.sha256, state.body.bytes)?;
         let body = String::from_utf8(data).map_err(|_| "云端正文不是 UTF-8")?;
+        files::validate_body(&body)
+            .map_err(|_| "云端正文含空字符，未覆盖本机。请在网页修正正文后重新同步")?;
         let mut paths = BTreeSet::new();
         files::links(&body, &mut paths);
         if !paths.iter().eq(state.assets.iter().map(|a| &a.path)) {

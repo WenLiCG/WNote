@@ -107,6 +107,12 @@ impl Engine {
                     .is_some();
         }
         let line = b.line_range(b.line_of(at));
+        // Modified by WNote 2026-12-31. A letter (including CJK) cannot
+        // begin a list marker, quotation, indentation or a blank line.
+        // Do not flatten a long Rope line for each selection endpoint.
+        if line.len() > 1024 && b.slice(line.start..line.start + 4).starts_with(char::is_alphabetic) {
+            return true;
+        }
         let text = b.slice(line.clone());
         if text.trim().is_empty() {
             // 空行：顶层的空行是一个空段落，列表、引用里的空行不是。

@@ -136,12 +136,16 @@ pub(crate) fn lay_out(
             .filter(|l| !l.prose)
             .map(|l| l.range.clone()),
     );
+    // Modified by WNote 2026-12-31. Rope lines already have valid UTF-8
+    // boundaries. Avoid translating both endpoints to characters and back.
+    let rope = buffer.rope();
     let source_blank_at = |line: usize| {
-        let range = buffer.line_range(line);
-        let text = buffer.slice(range.clone());
-        let text = text.trim();
+        let line = line.min(rope.len_lines() - 1);
+        let start = rope.line_to_byte(line);
+        let source: std::borrow::Cow<'_, str> = rope.line(line).into();
+        let text = source.trim();
         let at = if text.is_empty() {
-            range.start
+            start
         } else {
             let mut text = text;
             while let Some(rest) = text.strip_prefix('>') {
@@ -150,9 +154,9 @@ pub(crate) fn lay_out(
             if !text.is_empty() {
                 return None;
             }
-            range.end
+            start + source.strip_suffix('\n').unwrap_or(&source).len()
         };
-        (!inside_raw(&raw_leaves, range.start)).then_some(at)
+        (!inside_raw(&raw_leaves, start)).then_some(at)
     };
     let toggled = HashSet::new();
     let colors = theme.colors();
@@ -271,12 +275,15 @@ pub(crate) fn lay_out(
         } else {
             buffer.line_of(range.end - 1)
         };
-        previous_line = Some(
+        // A single-line block produces last_line whether it is blank or not.
+        previous_line = Some(if parsed.lines[i] == last_line {
+            last_line
+        } else {
             (parsed.lines[i]..=last_line)
                 .rev()
-                .find(|&line| !buffer.slice(buffer.line_range(line)).trim().is_empty())
-                .unwrap_or(last_line),
-        );
+                .find(|&line| rope.line(line).chunks().any(|s| !s.trim().is_empty()))
+                .unwrap_or(last_line)
+        });
         blocks.push((hash, laid));
         previous_block = Some(i);
     }

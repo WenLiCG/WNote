@@ -340,10 +340,10 @@ impl Notebook {
     }
 
     fn search_field(&mut self, ui: &mut Ui<'_>) -> bool {
-        let hint = if self.scope == Scope::Trash {
-            "搜索回收站标题"
-        } else {
-            "搜索标题和正文"
+        let hint = match self.scope {
+            Scope::Trash => "搜索回收站标题",
+            Scope::Missing => "搜索缺失笔记标题",
+            _ => "搜索标题和正文",
         };
         ui.row()
             .h(TOP_BAR)
@@ -366,7 +366,7 @@ impl Notebook {
                         if let Err(e) = self.flush() {
                             self.fail(e);
                         }
-                    } else if self.scope != Scope::Trash {
+                    } else if !matches!(self.scope, Scope::Trash | Scope::Missing) {
                         self.search.find(&self.query);
                     }
                     ui.request_repaint();

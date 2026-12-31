@@ -43,7 +43,9 @@ function decodePath(href: string) {
 
 export function assetPaths(text: string): string[] {
   const paths = new Set<string>();
-  if (!text.includes("assets") && !text.includes("&")) return [];
+  // Local paths require a link/image label (including reference-style
+  // links). Markdown autolinks without a label require a scheme or email.
+  if (!text.includes("[") || (!text.includes("assets") && !text.includes("&"))) return [];
   // Marked treats bare CR as a newline and unescapes backslashes in URLs.
   // A literal escaped ampersand must not turn into a character reference.
   text = text.replace(/\r(?!\n)/g, " ");

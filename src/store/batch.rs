@@ -17,24 +17,19 @@ impl Store {
                      WHERE note_id=?1 AND draft=?2
                      ON CONFLICT(note_id,draft,tag_id) DO NOTHING",
                 )
-                .map_err(db_error)?;
-            let mut advance = tx
-                .prepare("UPDATE notes SET rev=rev+1 WHERE id=?1")
-                .map_err(db_error)?;
+                .sql()?;
+            let mut advance = tx.prepare("UPDATE notes SET rev=rev+1 WHERE id=?1").sql()?;
             self.apply_selected(tx, notes, |n| {
                 if n.deleted || n.unavailable || n.conflict {
                     return Err("所选笔记在回收站、文件缺失或有冲突，未添加标签。".into());
                 }
                 let mut changed = false;
                 for tag in &tags {
-                    changed |= append
-                        .execute(params![n.id, n.dirty, tag])
-                        .map_err(db_error)?
-                        != 0;
+                    changed |= append.execute(params![n.id, n.dirty, tag]).sql()? != 0;
                 }
                 if changed {
                     // Even a draft must reject a stale editor's old tag list.
-                    advance.execute([&n.id]).map_err(db_error)?;
+                    advance.execute([&n.id]).sql()?;
                 }
                 Ok(changed)
             })
@@ -70,7 +65,7 @@ impl Store {
                  AND e.title=?5 AND e.updated=?6 AND coalesce(m.unavailable,0)=?7
                  AND coalesce(m.draft_base<>m.digest,0)=?8 AND (?9 OR m.note_id IS NOT NULL)",
             )
-            .map_err(db_error)?;
+            .sql()?;
         let mut seen = HashSet::with_capacity(notes.len());
         let mut changed = 0;
         for n in notes {
@@ -89,7 +84,8 @@ impl Store {
                     n.conflict,
                     self.root.is_none(),
                 ])
-                .map_err(db_error)?
+                .sql()?
+                || note_paths(tx, &n.id, n.dirty)? != n.tags
             {
                 return Err("所选笔记已变化，未执行批量操作。请刷新后重新选择。".into());
             }

@@ -5,6 +5,142 @@ fn memory() -> Store {
     Store::open(Path::new(":memory:")).unwrap()
 }
 
+#[test]
+fn search_streams_beyond_the_text_cache_and_never_crosses_field_boundaries() -> Result<()> {
+    let store = memory();
+    let id = store.create("标题", "正文", &[])?;
+    assert_eq!(store.search("正文")?, [id.as_str()]);
+    assert!(store.search("题正")?.is_empty());
+    assert!(
+        store
+            .search_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .records
+            .is_some()
+    );
+    let huge = store.create("长文", &("a".repeat(16 << 20) + "结尾"), &[])?;
+    assert_eq!(store.search("结尾")?, [huge]);
+    assert!(
+        store
+            .search_cache
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .records
+            .is_none()
+    );
+    assert_eq!(store.search("正文")?, [id]);
+    Ok(())
+}
+
+#[test]
+fn selected_ancestors_are_ordered_and_reject_cycles_and_stale_tags() -> Result<()> {
+    let db = memory();
+    let paths = ["甲/乙/丙".into(), "甲".into(), "丁".into(), "甲/乙".into()];
+    let id = db.create("标题", "正文", &paths)?;
+    assert_eq!(db.load(&id)?.tags, paths);
+    let selection = db.notes()?;
+    let root = db.create_tag("甲")?;
+    let leaf = db.create_tag("甲/乙/丙")?;
+    db.move_tag(&root, "新")?;
+    assert!(db.batch_trash(&selection, false).is_err());
+    assert!(!db.load(&id)?.deleted);
+    db.library
+        .execute("UPDATE tags SET parent=?1 WHERE id=?2", params![leaf, root])
+        .sql()?;
+    assert!(db.load(&id).is_err());
+    Ok(())
+}
+
+#[test]
+fn searches_follow_local_and_external_commits_but_not_rolled_back_reads() -> Result<()> {
+    let d = Sandbox::new();
+    let file = d.0.join("library.sqlite");
+    let db = Store::open(&file)?;
+    let id = db.create("标题", "待查", &[])?;
+    let reader = Store::open_reader(&file)?;
+    let check = |present: bool| -> Result<()> {
+        for store in [&db, &reader] {
+            for _ in 0..2 {
+                assert_eq!(store.search("待查")?.contains(&id), present);
+            }
+        }
+        Ok(())
+    };
+    check(true)?;
+    let mut n = db.load(&id)?;
+    n.body = "私有\0草稿".into();
+    db.draft(&n)?;
+    assert!(db.save(&n).is_err());
+    assert_eq!(db.load(&id)?.body, n.body);
+    assert_eq!(fs::read_to_string(db.document_path(&id)?).unwrap(), "待查");
+    check(false)?;
+    db.discard(&id)?;
+    check(true)?;
+    let tx = db.library.unchecked_transaction().sql()?;
+    set_deleted(&tx, &id, Some(now()))?;
+    assert!(db.search("待查")?.is_empty());
+    assert_eq!(reader.search("待查")?, [id.as_str()]);
+    tx.rollback().sql()?;
+    check(true)?;
+    db.trash(&id)?;
+    check(false)?;
+    db.restore(&id)?;
+    check(true)
+}
+
+#[test]
+#[ignore = "release measurements for note loading, attachment discovery and searches"]
+fn benchmark_library() -> Result<()> {
+    use std::{collections::BTreeSet, hint::black_box, time::Instant};
+    fn sample(name: &str, mut work: impl FnMut(usize)) {
+        let mut times = Vec::new();
+        for i in 0..31 {
+            let start = Instant::now();
+            work(i);
+            times.push(start.elapsed().as_secs_f64() * 1e6);
+        }
+        times.sort_by(f64::total_cmp);
+        println!(
+            "QA {name} samples=31 median_us={:.2} p95_us={:.2}",
+            times[15], times[29]
+        );
+    }
+    let store = memory();
+    let tags: Vec<_> = (0..2000).map(|i| format!("项目{i}")).collect();
+    store.create_tags(&tags)?;
+    let id = store.create("点检", "正文", &tags[100..101])?;
+    sample("load_2000_tags", |_| {
+        assert_eq!(store.load(&id).unwrap().tags, ["项目100"]);
+    });
+    let text = "## 设备点检 & 巡检\n\n检查开关，记录结果和 **温度**。\n\n".repeat(16384);
+    sample("scan_plain_markdown", |_| {
+        let mut assets = BTreeSet::new();
+        crate::files::links(black_box(&text), &mut assets);
+        assert!(assets.is_empty());
+    });
+    let d = Sandbox::new();
+    let file = d.0.join("library.sqlite");
+    let writer = Store::open(&file)?;
+    for i in 0..500 {
+        writer.create(
+            &format!("点检 {i}"),
+            &format!("{}编号{i:03}。", &text[..text.floor_char_boundary(10000)]),
+            &[],
+        )?;
+    }
+    let reader = Store::open_reader(&file)?;
+    sample("search_distinct", |i| {
+        assert_eq!(reader.search(&format!("编号{i:03}。")).unwrap().len(), 1);
+    });
+    sample("search_repeated", |_| {
+        assert_eq!(reader.search("温度").unwrap().len(), 500);
+    });
+    Ok(())
+}
+
 struct Sandbox(PathBuf);
 
 impl Sandbox {
@@ -237,7 +373,7 @@ fn batch_failure_rolls_back_prior_notes_and_new_tags() -> Result<()> {
              WHEN NEW.note_id=(SELECT note_id FROM documents WHERE title='8')
              BEGIN SELECT RAISE(ABORT,'eighth'); END;",
         )
-        .map_err(db_error)?;
+        .sql()?;
     let err = db.batch_add_tags(&selected, &tags).unwrap_err();
     assert!(err.contains("eighth"), "{err}");
     assert!(db.tags()?.is_empty());

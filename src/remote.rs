@@ -283,42 +283,22 @@ pub fn browse(origin: &str, note: Option<&str>, devices: bool) -> R<()> {
 }
 
 impl Client {
-    fn path(&self, path: &str) -> String {
-        format!("/v2/libraries/{}{path}", self.library)
+    fn send(&self, method: &str, path: &str, body: &[u8], binary: bool) -> R<Vec<u8>> {
+        let path = format!("/v2/libraries/{}{path}", self.library);
+        request(&self.origin, method, &path, Some(&self.token), body, binary).map(|r| r.1)
     }
+
     pub fn json(&self, method: &str, path: &str, data: Option<&Value>) -> R<Value> {
         let body = data.map(Value::to_string).unwrap_or_default();
-        let (_, data) = request(
-            &self.origin,
-            method,
-            &self.path(path),
-            Some(&self.token),
-            body.as_bytes(),
-            false,
-        )?;
-        decode(&data)
+        decode(&self.send(method, path, body.as_bytes(), false)?)
     }
+
     pub fn get(&self, path: &str) -> R<Vec<u8>> {
-        request(
-            &self.origin,
-            "GET",
-            &self.path(path),
-            Some(&self.token),
-            &[],
-            true,
-        )
-        .map(|r| r.1)
+        self.send("GET", path, &[], true)
     }
+
     pub fn put(&self, path: &str, body: &[u8]) -> R<()> {
-        request(
-            &self.origin,
-            "PUT",
-            &self.path(path),
-            Some(&self.token),
-            body,
-            true,
-        )
-        .map(|_| ())
+        self.send("PUT", path, body, true).map(|_| ())
     }
 }
 

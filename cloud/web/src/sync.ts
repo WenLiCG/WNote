@@ -1,4 +1,4 @@
-import { applyTags, digest, Store, type Entry, type Info, type Issue, type Pending, type Ref, type Session, type Tree, type TreeEvent, type Version } from './model'
+import { applyTags, digest, localEntry, Store, type Entry, type Info, type Issue, type Pending, type Ref, type Session, type Tree, type TreeEvent, type Version } from './model'
 
 export class ApiError extends Error {
   constructor(readonly status:number,readonly problem:Issue){super(problem.message || '请求未成功，请稍后重试')}
@@ -89,11 +89,21 @@ export class Client {
   private async snapshot(){
     const db=this.db
     const notes:Entry[]=[]
+    const visited=new Set<string>()
     let tree:Tree|undefined, page:string|null=null, through=-1
     do{
       const part:Page=await this.api('/snapshot'+this.query+(page?'&page='+encodeURIComponent(page):''))
-      if(part.epoch!==this.info.epoch||through>=0&&part.through!==through)throw Error('快照已变化，请重试')
-      tree??=part.tree;through=part.through;page=part.next;notes.push(...part.notes)
+      if(part.epoch!==this.info.epoch||!Number.isSafeInteger(part.through)||part.through<0||
+        through>=0&&part.through!==through)throw Error('快照已变化，请重试')
+      if(!Array.isArray(part.notes)||part.next!==null&&
+        (typeof part.next!=='string'||!part.next||visited.has(part.next)))throw Error('快照分页无效，请重试')
+      if(part.next)visited.add(part.next)
+      for(const n of part.notes){
+        if(n?.kind!=='note'||!n.noteId||n.noteId<=(notes.at(-1)?.noteId??'')||
+          !Number.isSafeInteger(n.seq)||n.seq<1||n.seq>part.through)throw Error('快照笔记重复或超出范围，请重试')
+        notes.push(n)
+      }
+      tree??=part.tree;through=part.through;page=part.next
     }while(page)
     if(!tree)throw Error('服务器没有返回标签树')
     const captured=tree
@@ -112,7 +122,12 @@ export class Client {
     let through:number|undefined
     for(;;){
       const delta:Changes=await this.api('/changes'+this.query+'&after='+after+(through===undefined?'':'&through='+through))
-      if(delta.epoch!==this.info.epoch||delta.cursor<after||delta.more&&delta.cursor===after||through!==undefined&&through!==delta.through)throw Error('增量位置有误，请重新核对库')
+      // No filtered events in v2. Never advance past a missing or out-of-order save.
+      if(delta.epoch!==this.info.epoch||!Number.isSafeInteger(delta.through)||through!==undefined&&through!==delta.through||
+        !Array.isArray(delta.events)||delta.cursor!==after+delta.events.length||delta.cursor>delta.through||
+        delta.more!==(delta.cursor<delta.through)||delta.more&&!delta.events.length||
+        delta.events.some((e,i)=>e?.seq!==after+i+1||e.kind!=='note'&&e.kind!=='tags'))
+        throw Error('增量位置有误，请重新核对库')
       through=delta.through
       await db.transaction('rw',[db.mirror,db.meta],async()=>{
         if(await db.meta.get('cursor')!==after)throw Error('另一个窗口已更新，请重试')
@@ -146,14 +161,20 @@ export class Client {
       const frozen=await db.queue.update(op.key!,{wire})
       if(!frozen)return
     }
-    const commit=async()=> (await this.api<{results:Result[]}>('/commit','POST',{ops:[wire]})).results[0]
+    const commit=async()=>{
+      const {results}=await this.api<{results:Result[]}>('/commit','POST',{ops:[wire]})
+      const result=Array.isArray(results)&&results.length===1&&results[0]
+      if(!result||typeof result.ok!=='boolean'||!result.ok&&(result.opId!==op.opId||
+        typeof result.problem?.code!=='string'||typeof result.problem.message!=='string'))
+        throw Error('回执校验失败，保留待发版本')
+      return result
+    }
     let result=await commit()
     // Unpublished object leases can expire while an immutable request is offline.
-    if(result&&!result.ok&&result.problem.code==='missing_object'){
+    if(!result.ok&&result.problem.code==='missing_object'){
       await this.prepare(op)
       result=await commit()
     }
-    if(!result)throw Error('没有收到操作回执，稍后将重新核对')
     if(!result.ok)throw new ApiError(409,result.problem)
     const r=result.receipt
     if(r.opId!==op.opId||r.entityId!==op.entity||r.epoch!==this.info.epoch||r.requestHash!==await digest(wire)||r.rev!==baseRev+1||!Number.isSafeInteger(r.seq)||r.seq<1)throw Error('回执校验失败，保留待发版本')
@@ -162,11 +183,7 @@ export class Client {
       // Keep the just accepted state visible, without skipping unrelated changes.
       if(op.kind==='note'){
         const prev=await db.mirror.get(op.entity)
-        if(!prev||prev.rev<r.rev)await db.mirror.put({
-          kind:'note',state:op.state,noteId:op.entity,rev:r.rev,seq:r.seq,tagRev:0,action:'save',deviceLabel:'本机',
-          createdAt:prev?.createdAt??op.time,updatedAt:prev&&prev.state.title===op.state.title&&prev.state.body.sha256===op.state.body.sha256?prev.updatedAt:op.time,
-          acceptedAt:op.time,excerpt:op.excerpt
-        })
+        if(!prev||prev.rev<r.rev)await db.mirror.put({...localEntry(op,prev),rev:r.rev,seq:r.seq})
       }else{
         const tree=await db.meta.get('tree') as Tree
         if(tree.rev<r.rev)await db.meta.put({rev:r.rev,nodes:applyTags(tree.nodes,op.state)},'tree')
