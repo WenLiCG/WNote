@@ -2,6 +2,10 @@
 
 WNote（原栖页 QiNote）使用以下开源组件。本文件说明来源、改动与随包材料，不指定 WNote 自有代码的许可。产品图标采用本项目生成的蓝白 W 折页稿。上游项目名称仅用于署名和说明来源。
 
+## 可选网页和同步服务
+
+Windows 版使用现有 windows-sys 接口访问系统 WinHTTP 和 DPAPI。云部署另使用 React、CodeMirror 6、Dexie、Lucide、react-markdown、remark-gfm、diff、marked 及 Cloudflare Workers 工具链。网页依赖与版本见 package.json 和 package-lock.json，各软件包的许可和版权声明随相应 npm 包提供。它们不打入 Windows 可执行文件。
+
 ## 界面参考
 
 WNote 从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的工作区](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-app/src/view/workspace)。该版本的 [NOTICE](https://github.com/DEEIX-AI/winc/blob/74505b3f9768c1325d2309ea5597ac07cb7b75ad/NOTICE) 与 GPL-3.0-or-later 许可适用于相应的上游代码。界面由 WNote 用 CPUI 实现，更新工具从 [winc-theme](https://github.com/DEEIX-AI/winc/tree/74505b3f9768c1325d2309ea5597ac07cb7b75ad/crates/winc-theme/src) 读取尺寸与颜色数值。具体参数来源提交见应用菜单「关于 WNote」与源码 src/winc/generated.rs。未打包本次参考的 IDE 工作区实现、商标资源或图标。下表中的旧版 Winc 组件另有独立版本与许可。将来如引入新版实现，发布前需重新核对许可与分发要求。

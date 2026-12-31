@@ -10,6 +10,8 @@ impl Notebook {
             Panel::TabActions(_) => "标签页",
             Panel::Format => "Markdown",
             Panel::Menu => "WNote",
+            Panel::Cloud => "在线同步",
+            Panel::KeepCloudCopies => "将冲突笔记保留为两份？",
             Panel::Directory(_) => "更换笔记库目录",
             Panel::Busy => "正在处理笔记库",
             Panel::Conflict(_) => "磁盘和草稿都有修改",
@@ -265,6 +267,9 @@ impl Notebook {
                 choice(ui, "暂不处理", I::Close, "Esc");
             }
             Panel::Menu => {
+                if choice(ui, "在线同步", I::Cloud, self.cloud.badge()) {
+                    next = Some(Panel::Cloud);
+                }
                 if choice(ui, "整库备份", I::Database, "含回收站与附件") {
                     ui.show_file_dialog("backup", FileDialog::open_folder());
                 }
@@ -300,6 +305,24 @@ impl Notebook {
                     self.quit = true;
                 }
             }
+            Panel::Cloud => {
+                if !dismiss {
+                    let response = self.cloud_dialog(ui)?;
+                    dismiss = response.0;
+                    next = response.1;
+                }
+            }
+            Panel::KeepCloudCopies => {
+                caption(ui, "将所有有冲突的本机保存版另存为副本，再接收云端版本。");
+                caption(ui, "未处理的草稿保持在本机。");
+                if choice(ui, "保留两份", I::FilePlus, "") {
+                    self.keep_cloud_copies()?;
+                    next = Some(Panel::Cloud);
+                }
+                if choice(ui, "返回", I::ArrowRight, "Esc") {
+                    next = Some(Panel::Cloud);
+                }
+            }
             Panel::Context => {
                 if choice(ui, "复制", I::Copy, "Ctrl+C") {
                     self.editor.copy();
@@ -320,6 +343,9 @@ impl Notebook {
                 }
             }
             Panel::Note(id) => {
+                if self.cloud.paired() && choice(ui, "版本历史", I::History, "网页版") {
+                    self.cloud.browse(Some(id))?;
+                }
                 if self.notes.iter().any(|n| &n.id == id && n.conflict)
                     && choice(ui, "处理版本冲突", I::Copy, "")
                 {
@@ -578,9 +604,9 @@ impl Notebook {
         let width = if menu { 248. } else { 416. };
         let rows = match &panel {
             Panel::Format => 9,
-            Panel::Menu => 7,
+            Panel::Menu => 8,
             Panel::Tag(_) => 4,
-            Panel::Note(_) => 6,
+            Panel::Note(_) => 7,
             Panel::Switcher => self.session.pages.len().min(10),
             Panel::TabActions(_) => 2,
             _ => 5,

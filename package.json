@@ -1,0 +1,44 @@
+{
+  "name": "wnote-cloud",
+  "version": "0.5.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "build": "vite build cloud/web && node cloud/build-pwa.mjs",
+    "dev": "wrangler dev --local",
+    "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p cloud/worker.tsconfig.json",
+    "test": "node --test cloud/worker/*.test.mjs",
+    "test:web": "npm run build && node cloud/test/browser.mjs && node cloud/web/browser.mjs",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "@codemirror/commands": "6.11.2",
+    "@codemirror/lang-markdown": "6.5.3",
+    "@codemirror/language": "6.13.1",
+    "@codemirror/language-data": "6.5.2",
+    "@codemirror/search": "6.7.3",
+    "@codemirror/state": "6.7.6",
+    "@codemirror/view": "6.44.5",
+    "@uiw/react-codemirror": "4.25.20",
+    "dexie": "4.4.7",
+    "diff": "10.0.1",
+    "lucide-react": "1.98.0",
+    "marked": "18.4.5",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "react-markdown": "10.1.0",
+    "remark-gfm": "4.0.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261229.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "playwright": "1.66.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.6",
+    "wrangler": "4.177.0"
+  }
+}

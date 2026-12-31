@@ -371,7 +371,7 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
     snapshot(&target, "menu.png");
-    ctx.input.pointer = Some((147., 246.));
+    ctx.input.pointer = Some((147., 276.));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -613,7 +613,7 @@ fn window_controls_theme_and_outline() {
     shortcut(&mut ctx, &mut target, &mut nb, "escape");
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
-    click(&mut ctx, &mut target, &mut nb, 147., 186.);
+    click(&mut ctx, &mut target, &mut nb, 147., 216.);
     assert_eq!(nb.session.workspace.mode, crate::winc::Mode::Dark);
     click(&mut ctx, &mut target, &mut nb, 1132., 62.);
     assert!(nb.session.workspace.outline_open);
@@ -626,6 +626,27 @@ fn window_controls_theme_and_outline() {
     let restored = d.open();
     assert_eq!(restored.session.workspace.mode, crate::winc::Mode::Dark);
     assert!(restored.session.workspace.outline_open);
+}
+
+#[test]
+fn cloud_is_opt_in_from_the_first_menu_row() {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut target = cpui::Offscreen::with_fonts(1160., 780., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 275., 26.);
+    assert!(matches!(nb.panel, Some(Panel::Menu)));
+    click(&mut ctx, &mut target, &mut nb, 147., 64.);
+    assert!(matches!(nb.panel, Some(Panel::Cloud)));
+    assert!(!nb.cloud.paired() && !nb.cloud.syncing());
+    snapshot(&target, "cloud.png");
+    ctx.input.keys.push(cpui::Key::Escape);
+    ctx.frame(&mut target, &mut nb);
+    assert!(nb.panel.is_none());
+    assert!(!nb.cloud.paired() && !nb.cloud.syncing());
 }
 
 #[test]

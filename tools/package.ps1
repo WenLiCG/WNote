@@ -82,6 +82,7 @@ Test-WNoteBinary $Binary $Version $files['WNote.exe']
 foreach ($name in 'README.md', 'THIRD_PARTY.md', '验证记录.md') {
     $files[$name] = [File]::ReadAllBytes((Join-Path $root $name))
 }
+$files['cloud/README.md'] = [File]::ReadAllBytes((Join-Path $root 'cloud/README.md'))
 $notices = & "$PSScriptRoot/licenses.ps1" -LlvmMingw $LlvmMingw -CollectOnly
 foreach ($name in $notices.Keys) { $files["licenses/$name"] = $notices[$name] }
 if (![Linq.Enumerable]::SequenceEqual($files['THIRD_PARTY.md'], $files['licenses/THIRD_PARTY.md'])) {

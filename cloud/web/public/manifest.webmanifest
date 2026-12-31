@@ -1,0 +1,24 @@
+{
+  "name": "WNote · 我的笔记",
+  "short_name": "WNote",
+  "description": "本地优先的 Markdown 笔记，保留历史版本，支持多设备同步。",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "lang": "zh-CN",
+  "background_color": "#f7f8f6",
+  "theme_color": "#155f52",
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

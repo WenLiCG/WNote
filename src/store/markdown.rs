@@ -529,20 +529,26 @@ impl Store {
             )
             .map_err(db_error)?;
         if changed || unavailable {
-            self.library
-                .execute(
+            let update = |tx: &Connection| {
+                tx.execute(
                     "UPDATE markdown SET digest=?2, unavailable=0 WHERE note_id=?1",
                     params![id, digest.as_slice()],
                 )
                 .map_err(db_error)?;
-        }
-        if changed {
-            self.library
-                .execute(
-                    "UPDATE documents SET body=?2,updated=?3 WHERE note_id=?1 AND draft=0",
-                    params![id, body, now()],
-                )
-                .map_err(db_error)?;
+                if changed {
+                    tx.execute(
+                        "UPDATE documents SET body=?2,updated=?3 WHERE note_id=?1 AND draft=0",
+                        params![id, body, now()],
+                    )
+                    .map_err(db_error)?;
+                }
+                Ok(())
+            };
+            if self.library.is_autocommit() {
+                write(&self.library, update)?;
+            } else {
+                update(&self.library)?;
+            }
             // As in sync::publish, indexing never invalidates an editor revision.
             // Its original base digest guards both pending and persisted drafts.
         }

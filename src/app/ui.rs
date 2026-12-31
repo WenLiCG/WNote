@@ -156,6 +156,7 @@ impl Notebook {
     }
     fn frame(&mut self, ui: &mut Ui<'_>) -> R {
         self.directory_frame(ui)?;
+        self.cloud_frame(ui);
         self.platform.attach(ui);
         if self.panel.is_none() && !self.queue.is_empty() {
             self.advance_queue()?;

@@ -29,8 +29,11 @@ if (!$ToolchainRoot -and !$LlvmMingw -and $env:LOCALAPPDATA) {
 if ($ToolchainRoot) { $ToolchainRoot = (Resolve-Path -LiteralPath $ToolchainRoot).Path }
 if ($LlvmMingw) { $LlvmMingw = (Resolve-Path -LiteralPath $LlvmMingw).Path }
 
+$savedOutputEncoding = [Console]::OutputEncoding
 Push-Location -LiteralPath $root
 try {
+    # Cargo emits UTF-8 JSON even when Windows uses a legacy console code page.
+    [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
     $flags = @('--locked')
     if ($Offline) {
         $flags += '--offline'
@@ -78,6 +81,7 @@ try {
     }
     & "$PSScriptRoot/package.ps1" -Binary $artifacts[0].executable -Version $pkg.version -LlvmMingw $LlvmMingw
 } finally {
+    [Console]::OutputEncoding = $savedOutputEncoding
     Pop-Location
     foreach ($key in $saved.Keys) {
         if ($null -eq $saved[$key]) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }

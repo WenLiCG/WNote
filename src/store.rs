@@ -14,6 +14,7 @@ use ulid::Ulid;
 use unicode_normalization::UnicodeNormalization;
 
 mod batch;
+pub(crate) mod cloud;
 mod markdown;
 pub mod sync;
 #[cfg(test)]
@@ -137,6 +138,7 @@ pub struct Tag {
 pub struct Store {
     library: Connection,
     root: Option<PathBuf>,
+    sync_changed: std::cell::Cell<bool>,
     // External file drafts belong to the device, not to a portable library backup.
     local: Option<Connection>,
 }
@@ -159,6 +161,7 @@ fn db_error(error: rusqlite::Error) -> String {
 fn write<T>(db: &Connection, action: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate).map_err(db_error)?;
     let result = action(&tx)?;
+    cloud::capture(&tx)?;
     tx.commit().map_err(db_error)?;
     Ok(result)
 }
@@ -204,7 +207,9 @@ fn connect(path: &Path, app_id: u32, schema: &str, readonly: bool) -> Result<Con
         })?;
     } else if !readonly && app_id == LIBRARY_ID && kind == LIBRARY_ID && version == 1 {
         markdown::migrate(&db, path)?;
-    } else if kind != app_id || version != expected {
+    } else if kind != app_id
+        || (version != expected && !(app_id == LIBRARY_ID && version == cloud::VERSION))
+    {
         return Err("文件类型或笔记库版本不兼容，未修改原文件".into());
     }
     // Only change a validated, writable local database. Keep FULL durability.
@@ -234,6 +239,7 @@ impl Store {
         let local = connect(Path::new(&session), SESSION_ID, SESSION_SCHEMA, false)?;
         let store = Self {
             library,
+            sync_changed: Default::default(),
             root: markdown::root(path)?,
             local: Some(local),
         };
@@ -244,6 +250,7 @@ impl Store {
         let library = connect(path, LIBRARY_ID, SCHEMA, true)?;
         Ok(Self {
             library,
+            sync_changed: Default::default(),
             root: markdown::root(path)?,
             local: None,
         })
@@ -334,6 +341,9 @@ impl Store {
             .map_err(db_error)?;
         if self.root.is_some() {
             self.load_markdown(&mut note, saved_only)?;
+            if self.local.is_some() && !saved_only {
+                cloud::capture(&tx)?;
+            }
         }
         tx.commit().map_err(db_error)?;
         Ok(note)
@@ -441,11 +451,11 @@ impl Store {
     }
 
     pub fn trash(&self, id: &str) -> Result<()> {
-        set_deleted(&self.library, id, Some(now()))
+        write(&self.library, |tx| set_deleted(tx, id, Some(now())))
     }
 
     pub fn restore(&self, id: &str) -> Result<()> {
-        set_deleted(&self.library, id, None)
+        write(&self.library, |tx| set_deleted(tx, id, None))
     }
 
     pub fn notes(&self) -> Result<Vec<Summary>> {
@@ -570,7 +580,11 @@ impl Store {
 
     // Resolve every requested path in one transaction, including shared parents.
     pub fn create_tags(&self, paths: &[String]) -> Result<Vec<String>> {
-        write(&self.library, |tx| ensure_paths(tx, paths))
+        write(&self.library, |tx| {
+            let ids = ensure_paths(tx, paths)?;
+            cloud::publish_tags(tx, &ids)?;
+            Ok(ids)
+        })
     }
 
     #[cfg(test)]

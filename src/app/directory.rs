@@ -164,6 +164,9 @@ impl Notebook {
     }
 
     pub(super) fn change_directory(&mut self, summary: &library::Summary, op: Operation) -> R {
+        if self.cloud.syncing() {
+            return Err("请等本轮同步结束后再切换笔记库。".into());
+        }
         if self.busy() {
             return Err("上一次目录操作尚未结束".into());
         }

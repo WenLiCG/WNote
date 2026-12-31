@@ -15,6 +15,7 @@ use std::{
 };
 
 mod batch_export;
+mod cloud;
 mod directory;
 mod monitor;
 mod outside;
@@ -132,6 +133,8 @@ enum Panel {
     Note(String),
     Tag(String),
     Menu,
+    Cloud,
+    KeepCloudCopies,
     Directory(crate::library::Summary),
     Recover(String),
     Conflict(String),
@@ -204,6 +207,7 @@ impl Search {
     }
 }
 struct Notebook {
+    cloud: cloud::Cloud,
     directory: directory::Directory,
     root: PathBuf,
     store: Store,
@@ -262,6 +266,7 @@ impl Notebook {
         session.active = session.active.min(session.pages.len().saturating_sub(1));
         let tags = store.tags()?;
         let mut nb = Self {
+            cloud: cloud::Cloud::open(&root),
             directory: directory::Directory::default(),
             root,
             store,
@@ -504,6 +509,7 @@ impl Notebook {
             self.session_write()?;
         }
         self.notice("已保存");
+        self.cloud.soon();
         Ok(())
     }
     fn notice(&mut self, msg: &str) {
@@ -658,6 +664,9 @@ impl Notebook {
         self.refresh()
     }
     fn archive(&mut self, folder: &Path, full: bool) -> R {
+        if full && self.cloud.syncing() {
+            return Err("正在同步，请稍后再备份。".into());
+        }
         self.flush()?;
         let result = self.write_archive(folder, full);
         // A backup or export may have reindexed an external change before
