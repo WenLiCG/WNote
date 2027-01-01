@@ -31,7 +31,7 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS settings(k INTEGER PRIMARY KEY CHECK(k=1),library TEXT,dataset TEXT,epoch TEXT);" +
       "CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY,actor TEXT,expires INTEGER,owner TEXT);" +
       "CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY,name TEXT,token TEXT UNIQUE,expires INTEGER,owner TEXT);" +
-      "CREATE TABLE IF NOT EXISTS pairing(id TEXT PRIMARY KEY,code TEXT UNIQUE,name TEXT,secret TEXT UNIQUE,expires INTEGER,approved INTEGER DEFAULT 0,last_poll INTEGER DEFAULT 0,owner TEXT);" +
+      "CREATE TABLE IF NOT EXISTS account(k INTEGER PRIMARY KEY CHECK(k=1),owner TEXT NOT NULL,username TEXT NOT NULL,salt TEXT NOT NULL,digest TEXT NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS rates(ip TEXT PRIMARY KEY,window INTEGER,hits INTEGER);" +
       "CREATE TABLE IF NOT EXISTS versions(seq INTEGER PRIMARY KEY,entity TEXT,rev INTEGER,event TEXT NOT NULL,UNIQUE(entity,rev));" +
       "CREATE INDEX IF NOT EXISTS versions_by_entity ON versions(entity,seq);" +

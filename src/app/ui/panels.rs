@@ -347,7 +347,7 @@ impl Notebook {
                 }
             }
             Panel::Note(id) => {
-                if self.cloud.paired() && choice(ui, "版本历史", I::History, "网页版") {
+                if self.cloud.connected() && choice(ui, "版本历史", I::History, "网页版") {
                     self.cloud.browse(Some(id))?;
                 }
                 if self.notes.iter().any(|n| &n.id == id && n.conflict)
@@ -678,6 +678,9 @@ impl Notebook {
             dismiss = true;
         }
         if dismiss {
+            if matches!(self.panel, Some(Panel::Cloud)) {
+                self.cloud.dismiss_login();
+            }
             self.panel = next;
             if self.panel.is_none() && !self.chrome.focus_search {
                 self.editor.focus();

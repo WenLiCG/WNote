@@ -364,6 +364,7 @@ impl cpui::App for Notebook {
         }
     }
     fn close_requested(&mut self, _: cpui::Window) -> bool {
+        self.cloud.dismiss_login();
         if self.busy() {
             self.platform.hide();
             return false;

@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { Failure, check, fail, fields, id, isHash, isId, notFound, validName } from "./protocol";
+import { Failure, check, encoder, fail, fields, hex, id, isHash, isId, notFound, validName } from "./protocol";
 import { Store, ManifestMismatch, numberParam, randomSecret, type Actor, type Operation, type Registration } from "./store";
 
 export interface Env {
@@ -30,11 +30,14 @@ const empty: Reply = {status:204};
 const minute = 60_000;
 export const sessionSeconds = 12 * 3600;
 type Device = {id:string;label:string;expires:number};
-type Pairing = {id:string;name:string;approved:number;last_poll:number};
+async function derive(attempt:string,salt:string) {
+  const key=await crypto.subtle.importKey("raw",encoder.encode(attempt),"PBKDF2",false,["deriveBits"]);
+  return hex(await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",iterations:600_000,
+    salt:encoder.encode(salt)},key,256));
+}
 function ownerOnly(actor:Actor) {
   if (!actor.owner) fail(403,"owner_only","仅限网页所有者操作");
 }
-function slow() { fail(429,"rate_limited","请求太频繁，请稍后重试",{retryable:true}); }
 
 export class Library extends DurableObject<Env> {
   private readonly store: Store;
@@ -47,94 +50,87 @@ export class Library extends DurableObject<Env> {
       "SELECT actor id,'Web' label,expires FROM sessions WHERE token=? AND owner=? AND expires>?" :
       "SELECT id,name label,expires FROM devices WHERE token=? AND owner=? AND expires>?",
       c.token,c.owner,Date.now());
-    if (!actor) fail(401,"unauthorized","请重新登录或配对");
+    if (!actor) fail(401,"unauthorized","授权已失效，请重新登录");
     return {...actor,owner:c.web};
   }
-  private rate(c:Call, max:number) {
-    const key = c.ip + c.path;
-    const window = Math.floor(Date.now()/minute);
-    const row = this.store.sql.exec<{hits:number}>(
+  private account(owner:string) {
+    // Keep the original library and device tokens. Rotating the deployment
+    // secret starts a new owner scope with fresh bootstrap credentials.
+    return this.store.one<{username:string;salt:string;digest:string}>(
+      "SELECT username,salt,digest FROM account WHERE k=1 AND owner=?",owner);
+  }
+  private async access(c:Call):Promise<Reply> {
+    const {sql,meta}=this.store;
+    const device=c.path==="/v2/device/login", change=c.path==="/v2/account";
+    const body=c.body;
+    if (change) ownerOnly(this.authenticate(c));
+    fields(body,["username","attempt","initial",...(change?["replacement","reused"]:device?["name","token"]:["session","actor"])]);
+    check(validName(body.username,64) && isHash(body.attempt) && typeof body.initial==="boolean");
+    const username=body.username;
+    const account=this.account(c.owner);
+    // Share the failure budget across both clients and count in-flight work.
+    // Charge before the expensive derivation, outside any rollback on failure.
+    const now=Date.now(), window=Math.floor(now/minute), bucket=c.ip+":login";
+    const {hits}=sql.exec<{hits:number}>(
       "INSERT INTO rates VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET " +
       "window=excluded.window,hits=CASE WHEN window=excluded.window THEN hits+1 ELSE 1 END RETURNING hits",
-      key,window).one();
-    if (row.hits>max) slow();
-    if (row.hits===1) this.store.sql.exec("DELETE FROM rates WHERE window<?",window-2);
-  }
-  private login(c:Call):Reply {
-    const body = c.body;
-    fields(body,["verified","actor","session"]);
-    if (!body.verified) {
-      this.rate(c,8);
-      fail(401,"unauthorized","登录密钥无效");
+      bucket,window).one();
+    if (hits>8) fail(429,"rate_limited","登录尝试过多，请稍后重试",{retryable:true});
+    if (hits===1) sql.exec("DELETE FROM rates WHERE window<?",window-2);
+    const verified=account ? crypto.subtle.timingSafeEqual(
+      encoder.encode(account.digest),encoder.encode(await derive(body.attempt,account.salt))
+    ) : body.initial;
+    if (!verified || !change && username!==(account?.username ?? "admin")) {
+      if (change) fail(403,"invalid_password","当前密码不正确");
+      fail(401,"unauthorized","账户或密码不正确");
     }
-    check(isHash(body.actor) && isHash(body.session));
-    const now=Date.now(), expiresAt = now + sessionSeconds*1000;
-    this.store.sql.exec("DELETE FROM sessions WHERE expires<=? OR actor=? OR owner!=?",now,body.actor,c.owner);
-    this.store.sql.exec("UPDATE devices SET token=NULL,expires=0 WHERE owner!=? AND token IS NOT NULL",c.owner);
-    this.store.sql.exec("DELETE FROM pairing WHERE owner!=? OR expires<=?",c.owner,now);
-    this.store.sql.exec("INSERT INTO sessions VALUES(?,?,?,?)",body.session,body.actor,expiresAt,c.owner);
-    return ok({libraryId:this.store.meta.library,expiresAt});
-  }
-  private pair(c:Call):Reply {
-    const {sql,meta} = this.store;
-    const now = Date.now(), body = c.body;
-    if (c.path === "/v2/pair/request") {
-      this.rate(c,6);
-      fields(body,["name","secret"]);
-      check(validName(body.name,80) && isHash(body.secret));
-      sql.exec("DELETE FROM pairing WHERE expires<=? OR owner!=?",now,c.owner);
-      if (sql.exec<{n:number}>("SELECT count(*) n FROM pairing").one().n >= 100) slow();
-      const pairId=id(), userCode=randomSecret().slice(0,10).toUpperCase(), expiresAt=now+5*minute;
-      sql.exec("INSERT INTO pairing(id,code,name,secret,expires,owner) VALUES (?,?,?,?,?,?)",
-        pairId,userCode,body.name,body.secret,expiresAt,c.owner);
-      return ok({pairId,userCode,expiresAt,intervalSec:2});
+    const salt=change?randomSecret():"";
+    let digest="";
+    if (change) {
+      check(isHash(body.replacement) && typeof body.reused==="boolean");
+      check(!body.reused,"password_reused","请使用与当前密码和初始密码不同的新密码");
+      digest=await derive(body.replacement,salt);
     }
-    this.rate(c,60);
-    fields(body,["secret","token"]);
-    check(isHash(body.secret) && isHash(body.token));
-    const secret = body.secret, token = body.token;
     return this.ctx.storage.transactionSync(()=>{
-      const pair = this.store.one<Pairing>("SELECT * FROM pairing WHERE secret=? AND owner=? AND expires>?",secret,c.owner,now);
-      if (!pair) fail(410,"pair_expired","配对申请已失效，请重新申请");
-      if (pair.last_poll+2000 > now) slow();
-      if (!pair.approved) {
-        sql.exec("UPDATE pairing SET last_poll=? WHERE id=?",now,pair.id);
-        return {status:202};
+      // A password change or logout may have finished during PBKDF2.
+      if (this.account(c.owner)?.salt!==account?.salt) fail(401,"unauthorized","账户已修改，请重新登录");
+      sql.exec("DELETE FROM rates WHERE ip=? AND window=?",bucket,window);
+      if (change) {
+        ownerOnly(this.authenticate(c));
+        sql.exec("INSERT OR REPLACE INTO account VALUES(1,?,?,?,?)",c.owner,username,salt,digest);
+        sql.exec("DELETE FROM sessions WHERE token<>?",c.token);
+        sql.exec("UPDATE devices SET token=NULL,expires=0 WHERE token IS NOT NULL");
+        return ok({username});
       }
-      const deviceId = id(), expiresAt = now + 180*24*3600_000;
-      sql.exec("DELETE FROM pairing WHERE id=?",pair.id);
-      sql.exec("INSERT INTO devices VALUES (?,?,?,?,?)",deviceId,pair.name,token,expiresAt,c.owner);
-      return ok({libraryId:meta.library,deviceId,expiresAt});
+      sql.exec("UPDATE devices SET token=NULL,expires=0 WHERE owner!=? AND token IS NOT NULL",c.owner);
+      if (device) {
+        check(validName(body.name,80) && isHash(body.token));
+        const deviceId=id(), expiresAt=now+180*24*3600_000;
+        sql.exec("INSERT INTO devices VALUES (?,?,?,?,?)",deviceId,body.name,body.token,expiresAt,c.owner);
+        return ok({libraryId:meta.library,deviceId,expiresAt});
+      }
+      check(isHash(body.actor) && isHash(body.session));
+      const expiresAt=now+sessionSeconds*1000;
+      sql.exec("DELETE FROM sessions WHERE expires<=? OR actor=? OR owner!=?",now,body.actor,c.owner);
+      sql.exec("INSERT INTO sessions VALUES(?,?,?,?)",body.session,body.actor,expiresAt,c.owner);
+      return ok({libraryId:meta.library,expiresAt,username});
     });
   }
   private dispatch(c: Call): Reply {
     const {store} = this, {meta,sql} = store;
     const {verb,path,query:q} = c;
     const now = Date.now(), writable = this.env.READ_ONLY !== "true";
-    if (verb==="POST" && path==="/v2/session") return this.login(c);
-    if (verb==="POST" && (path==="/v2/pair/request" || path==="/v2/pair/poll")) return this.pair(c);
     const actor=this.authenticate(c);
     if (path==="/v2/session") {
       ownerOnly(actor);
-      if (verb==="GET") return ok({libraryId:meta.library,expiresAt:actor.expires});
+      if (verb==="GET") return ok({libraryId:meta.library,expiresAt:actor.expires,username:this.account(c.owner)?.username ?? "admin"});
       if (verb==="DELETE") {
         sql.exec("DELETE FROM sessions WHERE token=?",c.token);
         return empty;
       }
     }
-    if (verb==="GET" && path==="/v2/pair/pending") {
-      ownerOnly(actor);
-      return ok({pending:sql.exec("SELECT id pairId,code userCode,name,expires expiresAt FROM pairing " +
-        "WHERE owner=? AND approved=0 AND expires>? ORDER BY expires",c.owner,now).toArray()});
-    }
-    if (verb==="POST" && path==="/v2/pair/approve") {
-      ownerOnly(actor);
-      const body=c.body;
-      fields(body,["userCode","libraryId"]);
-      check(typeof body.userCode==="string" && body.libraryId===meta.library);
-      const code=body.userCode.replace(/[ -]/g,"").toUpperCase();
-      const approved=sql.exec("UPDATE pairing SET approved=1 WHERE code=? AND owner=? AND expires>? AND approved=0",code,c.owner,now);
-      if (!approved.rowsWritten) fail(410,"pair_expired","未找到有效的配对申请");
+    if (verb==="DELETE" && path==="/v2/device/session" && !actor.owner) {
+      sql.exec("UPDATE devices SET token=NULL,expires=0 WHERE token=?",c.token);
       return empty;
     }
     const prefix="/v2/libraries/"+meta.library+"/";
@@ -145,8 +141,9 @@ export class Library extends DurableObject<Env> {
     if (resource==="devices") {
       ownerOnly(actor);
       if (verb==="GET" && route==="devices") {
-        return ok({devices:sql.exec("SELECT id,name,CASE WHEN expires>? AND token IS NOT NULL AND owner=? THEN 'active' ELSE 'revoked' END status " +
-          "FROM devices ORDER BY id DESC LIMIT 2000",now,c.owner).toArray()});
+        const devices=sql.exec("SELECT id,name,CASE WHEN expires>? AND token IS NOT NULL AND owner=? THEN 'active' ELSE 'revoked' END status " +
+          "FROM devices ORDER BY status, id DESC LIMIT 2000",now,c.owner).toArray();
+        return ok({username:this.account(c.owner)?.username ?? "admin",devices});
       }
       if (verb==="DELETE" && isId(arg) && route==="devices/"+arg) {
         if (!sql.exec("UPDATE devices SET token=NULL,expires=0 WHERE id=?",arg).rowsWritten) notFound();
@@ -199,8 +196,12 @@ export class Library extends DurableObject<Env> {
     }
     return notFound();
   }
-  execute(c: Call): string {
-    try { return JSON.stringify(this.dispatch(c)); }
+  async execute(c: Call): Promise<string> {
+    try {
+      const access=c.verb==="POST" && (c.path==="/v2/session" || c.path==="/v2/device/login")
+        || c.verb==="PUT" && c.path==="/v2/account";
+      return JSON.stringify(access ? await this.access(c) : this.dispatch(c));
+    }
     catch (error) {
       if (error instanceof Failure) return JSON.stringify({status:error.status,data:error.problem});
       throw error;

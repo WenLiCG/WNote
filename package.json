@@ -1,6 +1,6 @@
 {
   "name": "wnote-cloud",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -11,7 +11,7 @@
     "dev": "wrangler dev --local",
     "check": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p cloud/worker.tsconfig.json",
     "test": "node --test cloud/worker/*.test.mjs",
-    "test:web": "npm run build && node cloud/test/browser.mjs && node cloud/web/browser.mjs && node cloud/test/resilience.mjs && node cloud/test/concurrent.mjs && node cloud/test/pairing.mjs",
+    "test:web": "npm run build && node cloud/test/browser.mjs && node cloud/web/browser.mjs && node cloud/test/resilience.mjs && node cloud/test/concurrent.mjs && node cloud/test/account.mjs",
     "bench": "node cloud/worker/benchmark.mjs && npm run build && node cloud/test/large-library.mjs",
     "deploy": "wrangler deploy"
   },

@@ -46,6 +46,8 @@ WNote 从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的�
 
 - `crates/antheia-view` 和 `crates/antheia-media` 在各自的 `Cargo.toml` 与 `src/lib.rs` 添加默认开启的 `image-crop` 功能。前者的 `src/{editor,keys,mouse,view}.rs` 同步控制裁剪状态、输入和绘制。上游裁剪实现保留。WNote 没有裁剪命令，根项目关闭该默认功能，避免链接裁剪另存调用的通用图像编码器。PNG、JPEG、GIF、WebP、BMP 预览及 CPUI 的剪贴板 PNG 编码保持可用。
 - 桌面宿主 `src/editor.rs` 使用 Antheia 现有的 `body_width = 1.0`，正文随编辑区宽度换行，沿用组件左右内距。
+- `vendor/cpui/cpui/src/platform/windows/file_dialog.rs` 改用系统 `IFileOpenDialog` 的 [FOS_PICKFOLDERS](https://learn.microsoft.com/windows/win32/api/shobjidl_core/ne-shobjidl_core-_fileopendialogoptions) 模式选择目录，沿用异步回调、标题和初始目录。文件打开、多选和另存沿用原实现。
+- `vendor/cpui/cpui/src/ui/text_input/editor.rs` 禁止从密码框复制明文和通过撤销历史恢复密码，保留粘贴能力。
 
 ## 发行包中的许可材料
 

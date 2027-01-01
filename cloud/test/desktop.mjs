@@ -13,7 +13,7 @@ const { origin, key } = server
 let browser, page, child
 const errors=[]
 try {
-  let approve
+  let verifyDevice
   if (web) {
     browser = await chromium.launch({channel:process.env.WNOTE_BROWSER||'chrome',headless:true})
     page = await browser.newPage({locale:'zh-CN'})
@@ -21,36 +21,41 @@ try {
     page.on('pageerror', e=>errors.push(e.message))
     page.on('dialog', d=>d.accept())
     await page.goto(origin)
-    await page.locator('#key').fill(key)
+    await page.locator('#username').fill('admin')
+    await page.locator('#password').fill(key)
     await page.locator('.login button.primary').click()
     await page.locator('.workspace').waitFor()
+    verifyDevice = async active=>{
+      await page.goto(origin+'/#devices')
+      const row=page.locator('dialog .device').filter({hasText:'WNote · Windows'})
+      await row.getByText(active?'撤销':'已失效',{exact:true}).waitFor()
+      assert.equal(await row.count(),1)
+    }
   } else {
-    const login = await fetch(origin+'/v2/session', {method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({key})})
+    const login = await fetch(origin+'/v2/session', {method:'POST',headers:{Origin:origin,'Content-Type':'application/json'},body:JSON.stringify({username:'admin',password:key})})
     assert.equal(login.status,200)
-    const { csrf, libraryId } = await login.json()
+    const { libraryId } = await login.json()
     const cookie = login.headers.getSetCookie().map(v=>v.split(';')[0]).join('; ')
-    approve = userCode=>fetch(origin+'/v2/pair/approve',{method:'POST',
-      headers:{Cookie:cookie,Origin:origin,'Content-Type':'application/json','X-WNote-CSRF':csrf},
-      body:JSON.stringify({libraryId,userCode})})
+    verifyDevice = async active=>{
+      const response = await fetch(origin+'/v2/libraries/'+libraryId+'/devices',{headers:{Cookie:cookie,Origin:origin}})
+      assert.equal(response.status,200)
+      const {devices} = await response.json()
+      assert.equal(devices.length,1)
+      assert.equal(devices[0].name,'WNote · Windows')
+      assert.equal(devices[0].status,active?'active':'revoked')
+    }
   }
   child = spawn(process.argv[2], ['--ignored','--nocapture','desktop_worker_roundtrip'], {
     env:{...process.env,WNOTE_LOCAL_TEST:origin,WNOTE_WEB_TEST:web?'1':'0'},stdio:['pipe','pipe','inherit'],windowsHide:true
   })
   const done=once(child,'close')
-  let approved=false, returned=false, passed=false
+  child.stdin.write(key+'\n')
+  let signedIn=false, returned=false, passed=false
   for await (const line of createInterface({input:child.stdout})) {
-    const match=line.match(/approval ([A-Z0-9]+)/)
-    if (match) {
-      if (web) {
-        await page.goto(origin+'/#devices')
-        await page.locator('dialog').getByText('WNote · Windows').first().waitFor()
-        assert((await page.locator('dialog').innerText()).includes(match[1]))
-        await page.getByText('批准配对').click()
-        await page.locator('dialog [role=status]').waitFor()
-      } else {
-        assert.equal((await approve(match[1])).status,204)
-      }
-      approved=true
+    if (line.includes('desktop signed in')) {
+      await verifyDevice(true)
+      child.stdin.write('ready\n')
+      signedIn=true
     } else if (line.includes('browser restore requested')) {
       assert(web)
       await page.goto(origin+'/')
@@ -76,7 +81,8 @@ try {
     }
   }
   assert.equal((await done)[0],0)
-  assert(approved && passed && returned===web)
+  assert(signedIn && passed && returned===web)
+  await verifyDevice(false)
   assert.deepEqual(errors,[])
   if(web)console.log('PASS Windows → Worker → browser restore and download → both Windows libraries')
 } finally {

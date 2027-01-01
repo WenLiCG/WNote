@@ -17,7 +17,8 @@ async function tab(context,login=false){
   page.on('dialog',d=>d.accept())
   await page.goto(origin)
   if(login){
-    await page.locator('#key').fill(key)
+    await page.locator('#username').fill('admin')
+    await page.locator('#password').fill(key)
     await page.locator('.login button.primary').click()
   }
   await page.locator('.side footer').getByText('已同步',{exact:true}).waitFor()
@@ -226,7 +227,8 @@ try{
     assert.equal((await countRecords(page))[queue?'queue':'drafts'],1)
     await peer.close()
     await page.reload()
-    await page.locator('#key').fill(key)
+    await page.locator('#username').fill('admin')
+    await page.locator('#password').fill(key)
     await page.locator('.login button.primary').click()
     await item(page,name).waitFor()
     if(queue)await saved(page,1)
@@ -239,7 +241,7 @@ try{
     assert((await countRecords(page)).mirror>0)
     await exit(page)
     for(const p of [page,peer]){
-      await p.locator('#key').waitFor()
+      await p.locator('#username').waitFor()
       assert.equal(await p.evaluate(()=>localStorage.getItem('wnote:local-library')),null)
       assert(Object.values(await countRecords(p)).every(n=>n===0))
     }

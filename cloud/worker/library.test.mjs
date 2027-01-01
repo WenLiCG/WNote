@@ -45,9 +45,10 @@ test("WNote v2 — isolated SQLite Durable Object and R2", async t=>{
     if (response.headers.get("content-type")==="application/octet-stream") return Buffer.from(await response.arrayBuffer());
     return response.json();
   }
-  await api("!/session","POST",{key:"bad"},401);
-  await api("!/session","POST",{key},403,{Origin:"https://invalid.test"});
-  const session=await api("!/session","POST",{key});
+  const credentials={username:"admin",password:key};
+  await api("!/session","POST",{...credentials,password:"bad"},401);
+  await api("!/session","POST",credentials,403,{Origin:"https://invalid.test"});
+  const session=await api("!/session","POST",credentials);
   csrf=session.csrf;
   assert.equal((await api("!/session")).csrf,csrf);
   assert.match(cookie,/__Host-wnote=/);
@@ -57,7 +58,7 @@ test("WNote v2 — isolated SQLite Durable Object and R2", async t=>{
   assert.equal((await replay.json()).code,"unauthorized");
   const local="http://127.0.0.1:8787";
   const dev=await mf.dispatchFetch(local+"/v2/session",{
-    method:"POST",headers:{Origin:local,"Content-Type":"application/json"},body:JSON.stringify({key}),
+    method:"POST",headers:{Origin:local,"Content-Type":"application/json"},body:JSON.stringify(credentials),
   });
   assert.equal(dev.status,200);
   assert.match(dev.headers.getSetCookie()[0],/^wnote=.+HttpOnly; SameSite=Strict/);
@@ -148,12 +149,12 @@ test("WNote v2 — isolated SQLite Durable Object and R2", async t=>{
   assert.equal(tail.cursor,8);
   assert.equal(tail.more,false);
   await api("/changes"+q+"&after=99","GET",undefined,409);
-  const pair=await api("!/pair/request","POST",{name:"Windows"});
-  assert.equal((await api("!/pair/pending")).pending[0].name,"Windows");
-  await api("!/pair/approve","POST",{libraryId:session.libraryId,userCode:pair.userCode},204);
-  const poll={deviceCode:pair.deviceCode};
-  const device=await api("!/pair/poll","POST",poll);
-  await api("!/pair/poll","POST",poll,410);
+  const desktop=await mf.dispatchFetch(origin+"/v2/device/login",{
+    method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({...credentials,name:"Windows"}),
+  });
+  assert.equal(desktop.status,200);
+  const device=await desktop.json();
+  assert.equal(device.libraryId,session.libraryId);
   const auth={Cookie:"",Authorization:"Bearer "+device.token};
   assert.equal((await api("/info","GET",undefined,200,auth)).head,9);
   const pending=await upload("private uncommitted object");

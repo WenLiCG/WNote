@@ -1,7 +1,9 @@
-//! Windows transport. Only the paired device token lives on this machine.
+//! Windows transport. Persist a device token, never the account password.
 //! HTTP redirects are disabled so credentials stay on the approved origin.
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
@@ -23,13 +25,34 @@ pub struct Client {
     token: String,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Pair {
-    pub user_code: String,
-    device_code: String,
-    pub interval_sec: u64,
-    pub expires_at: u64,
+const LOGIN: &str = "/v2/device/login";
+
+// No Clone, Debug or Serialize. Move the field to the network thread on submit.
+#[derive(Default)]
+pub struct Password(pub String);
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        // A shorter edit may still leave bytes beyond the current string length.
+        bytes.resize(bytes.capacity(), 0);
+        wipe(&mut bytes);
+    }
+}
+
+fn wipe(bytes: &mut [u8]) {
+    for byte in bytes {
+        // SAFETY: each byte is exclusively borrowed. Volatile writes prevent
+        // the compiler from discarding the final wipe before deallocation.
+        unsafe { std::ptr::write_volatile(byte, 0) }
+    }
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 64
+        && token
+            .bytes()
+            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -110,8 +133,8 @@ fn request(
     }
     .to_owned();
     if let Some(token) = token {
-        if token.is_empty() || token.len() > 2048 || !token.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("设备凭据无效，请重新配对".into());
+        if !valid_token(token) {
+            return Err("设备凭据无效，请重新登录".into());
         }
         headers.push_str(&format!("Authorization: Bearer {token}\r\n"));
     }
@@ -126,7 +149,7 @@ fn request(
     // body remains borrowed through receipt, and each output buffer has its stated size.
     unsafe {
         let session = handle(WinHttpOpen(
-            windows_sys::w!("WNote/0.5"),
+            windows_sys::w!("WNote"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             null(),
             null(),
@@ -148,6 +171,13 @@ fn request(
             req.0,
             WINHTTP_OPTION_REDIRECT_POLICY,
             (&raw const policy).cast(),
+            4,
+        ))?;
+        let disabled = WINHTTP_DISABLE_COOKIES;
+        check(WinHttpSetOption(
+            req.0,
+            WINHTTP_OPTION_DISABLE_FEATURE,
+            (&raw const disabled).cast(),
             4,
         ))?;
         check(WinHttpSendRequest(
@@ -193,6 +223,16 @@ fn request(
             out.extend_from_slice(&chunk[..n as usize]);
         }
         if !(200..300).contains(&status) {
+            if path == LOGIN {
+                // Never echo an untrusted login response back to the user.
+                return Err(match status {
+                    401 => "账户或密码不正确，请重新输入。".into(),
+                    403 => "登录被拒绝，请核对服务网址。".into(),
+                    404 => "此服务未提供设备登录，请核对网址及服务版本。".into(),
+                    429 => "登录尝试过于频繁，请稍后再试。".into(),
+                    _ => format!("登录失败（HTTP {status}），请核对网址及服务设置。"),
+                });
+            }
             let problem = serde_json::from_slice::<Value>(&out).ok();
             let code = problem
                 .as_ref()
@@ -211,65 +251,72 @@ fn decode<T: serde::de::DeserializeOwned>(body: &[u8]) -> R<T> {
     serde_json::from_slice(body).map_err(|_| "服务响应格式有误，请检查地址及版本".into())
 }
 
-pub fn begin(origin: &str) -> R<Pair> {
-    let body = json!({"name":"WNote · Windows"}).to_string();
-    let (_, data) = request(
-        origin,
-        "POST",
-        "/v2/pair/request",
-        None,
-        body.as_bytes(),
-        false,
-    )?;
-    decode_pair(&data)
-}
-fn decode_pair(data: &[u8]) -> R<Pair> {
-    let pair: Pair = decode(data)?;
-    // The only value shown and copied is the v2 short code. Reject arbitrary
-    // server-supplied clipboard text, including whitespace and control bytes.
-    if pair.user_code.len() != 10
-        || !pair.user_code.bytes().all(|b| b.is_ascii_hexdigit())
-        || pair.device_code.len() != 64
-        || !pair.device_code.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err("服务返回的配对信息无效".into());
+fn login_body(username: &str, password: &Password) -> R<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Credentials<'a> {
+        username: &'a str,
+        password: &'a str,
+        name: &'static str,
     }
-    Ok(pair)
-}
-pub fn poll(origin: &str, pair: &Pair) -> R<Option<Client>> {
-    let body = json!({"deviceCode":pair.device_code}).to_string();
-    let (code, data) = request(
-        origin,
-        "POST",
-        "/v2/pair/poll",
-        None,
-        body.as_bytes(),
-        false,
-    )?;
-    if code == 202 {
-        return Ok(None);
+    let username = username.trim();
+    if username.is_empty() || password.0.is_empty() {
+        return Err("请填写账户和密码。".into());
     }
+    let len = username.len().saturating_add(password.0.len());
+    if len > 64 * 1024 {
+        return Err("账户或密码过长。".into());
+    }
+    // Allocate once, even if every byte needs a six-byte JSON escape.
+    let mut data = Vec::with_capacity(6 * len + 128);
+    serde_json::to_writer(
+        &mut data,
+        &Credentials {
+            username,
+            password: &password.0,
+            name: "WNote · Windows",
+        },
+    )
+    .map_err(|_| "无法生成登录请求")?;
+    Ok(data)
+}
+
+pub fn login(origin: &str, username: &str, password: Password) -> R<Client> {
+    let mut body = login_body(username, &password)?;
+    drop(password);
+    let response = request(origin, "POST", LOGIN, None, &body, false);
+    wipe(&mut body);
+    let (_, mut data) = response?;
+    let grant = decode_login(origin, &data);
+    wipe(&mut data);
+    grant
+}
+
+fn decode_login(origin: &str, data: &[u8]) -> R<Client> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Grant {
-        #[serde(rename = "libraryId")]
-        library: String,
+        library_id: String,
+        device_id: String,
         token: String,
+        expires_at: u64,
     }
-    let grant: Grant = decode(&data)?;
-    crate::files::validate_id(&grant.library)?;
-    Ok(Some(Client {
+    let grant: Grant = decode(data)?;
+    crate::files::validate_id(&grant.library_id)?;
+    crate::files::validate_id(&grant.device_id)?;
+    if !valid_token(&grant.token) || grant.expires_at == 0 {
+        return Err("服务返回的设备授权无效。".into());
+    }
+    Ok(Client {
         origin: origin.to_owned(),
-        library: grant.library,
+        library: grant.library_id,
         token: grant.token,
-    }))
+    })
 }
-pub fn browse(origin: &str, note: Option<&str>, devices: bool) -> R<()> {
+pub fn browse(origin: &str, note: Option<&str>) -> R<()> {
     endpoint(origin)?;
     let url = if let Some(id) = note {
         crate::files::validate_id(id)?;
         format!("{origin}/#history={id}")
-    } else if devices {
-        format!("{origin}/#devices")
     } else {
         format!("{origin}/")
     };
@@ -292,6 +339,25 @@ pub fn browse(origin: &str, note: Option<&str>, devices: bool) -> R<()> {
 }
 
 impl Client {
+    pub fn revoke(&self) -> R<()> {
+        match request(
+            &self.origin,
+            "DELETE",
+            "/v2/device/session",
+            Some(&self.token),
+            &[],
+            false,
+        ) {
+            Ok((204, _)) => Ok(()),
+            Err(e) if e.starts_with("HTTP 401 ") => Ok(()),
+            _ => Err("设备授权未能自动撤销，请在网页版的设备列表中核对。".into()),
+        }
+    }
+
+    pub fn same_device(&self, other: &Self) -> bool {
+        self.origin == other.origin && self.token == other.token
+    }
+
     fn send(&self, method: &str, path: &str, body: &[u8], binary: bool) -> R<Vec<u8>> {
         let path = format!("/v2/libraries/{}{path}", self.library);
         request(&self.origin, method, &path, Some(&self.token), body, binary).map(|r| r.1)
@@ -342,11 +408,11 @@ fn protect(data: &mut [u8], encrypt: bool) -> R<Vec<u8>> {
             )
         };
         if result == 0 || output.pbData.is_null() {
-            return Err("无法访问本机设备凭据，请重新配对".into());
+            return Err("无法访问本机设备凭据，请重新登录".into());
         }
         let plain = std::slice::from_raw_parts_mut(output.pbData, output.cbData as usize);
         let result = plain.to_vec();
-        plain.fill(0);
+        wipe(plain);
         LocalFree(output.pbData.cast());
         Ok(result)
     }
@@ -371,9 +437,15 @@ pub fn load(root: &Path) -> R<Option<(Client, bool)>> {
     }
     crate::files::regular(&file, false)?;
     let mut data = std::fs::read(&file).map_err(|e| e.to_string())?;
-    let (client, paused): (Client, bool) = decode(&protect(&mut data, false)?)?;
+    let mut plain = protect(&mut data, false)?;
+    let decoded = decode(&plain);
+    wipe(&mut plain);
+    let (client, paused): (Client, bool) = decoded?;
     endpoint(&client.origin)?;
     crate::files::validate_id(&client.library)?;
+    if !valid_token(&client.token) {
+        return Err("设备凭据无效，请重新登录".into());
+    }
     Ok(Some((client, paused)))
 }
 pub fn remember(root: &Path, client: &Client, paused: bool) -> R<()> {
@@ -384,8 +456,9 @@ pub fn remember(root: &Path, client: &Client, paused: bool) -> R<()> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     crate::files::regular(dir, true)?;
     let mut bytes = serde_json::to_vec(&(client, paused)).map_err(|e| e.to_string())?;
-    let encrypted = protect(&mut bytes, true)?;
-    bytes.fill(0);
+    let encrypted = protect(&mut bytes, true);
+    wipe(&mut bytes);
+    let encrypted = encrypted?;
     let tmp = dir.join(format!("{}.partial", ulid::Ulid::new()));
     let mut f = std::fs::File::create_new(&tmp).map_err(|e| e.to_string())?;
     let result = (|| {
@@ -442,17 +515,32 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_accepts_only_a_short_pairing_code() {
-        let parse = |code: &str| {
-            let payload = json!({
-                "userCode": code, "deviceCode": "0".repeat(64),
-                "intervalSec": 2, "expiresAt": 0
-            });
-            decode_pair(payload.to_string().as_bytes())
-        };
-        assert!(parse("012345ABCD").is_ok());
-        for code in ["", "012345678", "0123456789A", "012345678\n", "01234x6789"] {
-            assert!(parse(code).is_err());
+    fn login_preserves_password_and_rejects_invalid_grants() {
+        let password = Password("  含 空格\t\"\\\n ".into());
+        let payload: Value = decode(&login_body("  admin  ", &password).unwrap()).unwrap();
+        assert_eq!(payload["username"], "admin");
+        assert_eq!(payload["name"], "WNote · Windows");
+        assert!(payload["password"] == password.0);
+        assert!(login_body(" ", &password).is_err());
+        assert!(login_body("admin", &Password::default()).is_err());
+
+        let parse =
+            |grant: &Value| decode_login("https://example.invalid", grant.to_string().as_bytes());
+        let valid = json!({
+            "libraryId":"0".repeat(26),"deviceId":"1".repeat(26),
+            "token":"a".repeat(64),"expiresAt":u64::MAX
+        });
+        assert!(parse(&valid).is_ok());
+        for (field, bad) in [
+            ("token", json!("bad\nheader")),
+            ("token", json!("a".repeat(63))),
+            ("expiresAt", json!(0)),
+            ("deviceId", json!("../wrong")),
+            ("libraryId", json!(null)),
+        ] {
+            let mut malformed = valid.clone();
+            malformed[field] = bad;
+            assert!(parse(&malformed).is_err());
         }
     }
 }

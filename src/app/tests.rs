@@ -672,12 +672,12 @@ fn cloud_is_opt_in_from_the_first_menu_row() {
     assert!(matches!(nb.panel, Some(Panel::Menu)));
     click(&mut ctx, &mut target, &mut nb, 147., 64.);
     assert!(matches!(nb.panel, Some(Panel::Cloud)));
-    assert!(!nb.cloud.paired() && !nb.cloud.syncing());
+    assert!(!nb.cloud.connected() && !nb.cloud.syncing());
     snapshot(&target, "cloud.png");
     ctx.input.keys.push(cpui::Key::Escape);
     ctx.frame(&mut target, &mut nb);
     assert!(nb.panel.is_none());
-    assert!(!nb.cloud.paired() && !nb.cloud.syncing());
+    assert!(!nb.cloud.connected() && !nb.cloud.syncing());
 }
 
 #[test]

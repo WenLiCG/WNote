@@ -2,7 +2,7 @@ import { type Call, type Env, type Reply, sessionSeconds } from "./library";
 import { type Operation, randomSecret } from "./store";
 import { assetPaths } from "./markdown";
 import {
-  check, encoder, fail, Failure, fields, hex, isHash, isId, maxAsset, maxBody, MiB, size, strictJson,
+  check, encoder, fail, Failure, fields, hex, isHash, isId, maxAsset, maxBody, MiB, size, strictJson, validName,
 } from "./protocol";
 
 export {Library} from "./library";
@@ -14,6 +14,28 @@ async function hash(value: string | Uint8Array) {
 function same(a: string,b: string) {
   const x = encoder.encode(a), y = encoder.encode(b);
   return x.length===y.length && crypto.subtle.timingSafeEqual(x,y);
+}
+// Keep plaintext passwords on the HTTPS request boundary. Only a keyed
+// pre-hash crosses the internal RPC. The DO salts and stretches it on change.
+async function credentials(env:Env, body:unknown, change:boolean, device:boolean) {
+  fields(body,["username","password",...(change?["currentPassword"]:device?["name"]:[])]);
+  const username=typeof body.username==="string" ? body.username.trim() : "";
+  check(validName(username,64) && !/[\u2028\u2029]/u.test(username),
+    "invalid_username","请输入 1 到 64 个字符的单行账户名");
+  if (device) check(validName(body.name,80));
+  const key=await crypto.subtle.importKey("raw",encoder.encode(env.OWNER_KEY),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+  const proof=async(value:unknown)=>{
+    check(typeof value==="string" && !/[\p{Cs}\r\n\0]/u.test(value));
+    return hex(await crypto.subtle.sign("HMAC",key,encoder.encode("wnote-password-v1:"+value)));
+  };
+  const current=change ? body.currentPassword : body.password;
+  const attempt=await proof(current);
+  const initial=same(attempt,await proof(env.OWNER_KEY));
+  if (!change) return {username,attempt,initial,...(device?{name:body.name}:{})};
+  const next=body.password;
+  check(typeof next==="string" && !!next.trim() && [...next].length>=15 && [...next].length<=256,
+    "invalid_password","新密码须为 15 到 256 个字符");
+  return {username,attempt,initial,replacement:await proof(next),reused:next===current || next===env.OWNER_KEY};
 }
 function respond(reply: Reply, cookies: string[] = []) {
   const headers = new Headers({
@@ -169,12 +191,17 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
   if (auth && session) fail(403,"mixed_credentials","不能混用设备和网页凭据");
   const login=verb==="POST" && path==="/v2/session";
   const sessionScope="session:"+url.origin+":";
-  const requestPair=verb==="POST" && path==="/v2/pair/request";
-  const poll=verb==="POST" && path==="/v2/pair/poll";
+  const device=verb==="POST" && path==="/v2/device/login";
+  const change=verb==="PUT" && path==="/v2/account";
+  if (path.startsWith("/v2/pair/")) fail(410,"upgrade_required","请更新 WNote 后使用账户和密码登录");
+  if (login || change || device) check(!url.search);
   let csrf="";
   if (login) {
     if (!sameOrigin || auth) fail(403,"invalid_origin","请从本站登录");
-  } else if (!requestPair && !poll) {
+  } else if (device) {
+    if (hasOrigin || auth || session || req.headers.has("Sec-Fetch-Site"))
+      fail(403,"invalid_origin","请从桌面客户端登录");
+  } else {
     if (auth) {
       if (!/^Bearer [a-f0-9]{64}$/.test(auth)) fail(401,"unauthorized","设备凭据无效");
     } else {
@@ -197,13 +224,16 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
   };
   const library=env.LIBRARY.getByName("personal-v2");
   const stub: Stub={execute:async call=>JSON.parse(await library.execute(call))};
-  if (login) {
-    const body=await readJson(req);
-    fields(body,["key"]);
-    check(typeof body.key==="string");
+  if (login || device) {
+    const attempt=await credentials(env,await readJson(req),false,device);
     const secret=randomSecret(), client=isHash(browser) ? browser : randomSecret();
+    if (device) {
+      c.body={...attempt,token:await hash("device:"+secret)};
+      const reply=await stub.execute(c);
+      return reply.status===200 ? respond({status:200,data:{...(reply.data as object),token:secret}}) : respond(reply);
+    }
     c.body={
-      verified:same(c.owner,await hash("owner:"+body.key)),
+      ...attempt,
       actor:await hash("browser:"+url.origin+":"+client),
       session:await hash(sessionScope+secret),
     };
@@ -213,20 +243,10 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
       cookie("wnote",secret,sessionSeconds),cookie("wnote-browser",client,365*24*3600),
     ]);
   }
-  if (requestPair || poll) {
-    const body=await readJson(req);
-    const secret=randomSecret();
-    if (requestPair) {
-      fields(body,["name"]);
-      c.body={name:body.name,secret:await hash("pair:"+secret)};
-    } else {
-      fields(body,["deviceCode"]);
-      check(isHash(body.deviceCode));
-      c.body={secret:await hash("pair:"+body.deviceCode),token:await hash("device:"+secret)};
-    }
-    const reply=await stub.execute(c);
-    if (reply.status!==200) return respond(reply);
-    return respond({status:200,data:{...(reply.data as object),[requestPair?"deviceCode":"token"]:secret}});
+  if (change) {
+    if (auth) fail(403,"owner_only","请从网页登录后修改账户");
+    c.body=await credentials(env,await readJson(req),true,false);
+    return respond(await stub.execute(c));
   }
   const object=/^\/v2\/libraries\/[^/]+\/objects\/([a-f0-9]{64})$/.exec(path);
   if (object && (verb==="PUT" || verb==="GET")) return transfer(req,env,stub,c,object[1]!);

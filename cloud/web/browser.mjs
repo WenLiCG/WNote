@@ -27,7 +27,8 @@ try {
     page.on('pageerror',e=>failures.push(e.message))
     page.on('dialog',d=>d.accept())
     await page.goto(origin)
-    await page.locator('#key').fill(key)
+    await page.locator('#username').fill('admin')
+    await page.locator('#password').fill(key)
     await page.locator('form button').click()
     await page.locator('.side .create').waitFor()
     return page
@@ -125,15 +126,11 @@ try {
   assert.equal(Buffer.concat(chunks).toString('utf8'),payload)
   console.log('OK: verified attachment bytes in independent profiles')
 
-  const request=await fetch(origin+'/v2/pair/request',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name:'临时设备'})})
-  const pair=await request.json()
-  assert.equal(request.status,200)
+  const grant=await fetch(origin+'/v2/device/login',{method:'POST',headers:{'content-type':'application/json'},
+    body:JSON.stringify({username:'admin',password:key,name:'临时设备'})})
+  assert.equal(grant.status,200)
   await first.goto(origin+'/#devices')
   await first.locator('dialog').getByText('临时设备').waitFor()
-  await first.getByText('批准配对').click()
-  await first.locator('dialog [role=status]').waitFor()
-  const grant=await fetch(origin+'/v2/pair/poll',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({deviceCode:pair.deviceCode})})
-  assert.equal(grant.status,200)
   const {libraryId,token}=await grant.json()
   const authorize=()=>fetch(origin+'/v2/libraries/'+libraryId+'/info',{headers:{authorization:'Bearer '+token}})
   assert.equal((await authorize()).status,200)
@@ -141,7 +138,7 @@ try {
   await first.locator('dialog').getByText('撤销',{exact:true}).click()
   await first.locator('dialog').getByText('已失效',{exact:true}).waitFor()
   assert.equal((await authorize()).status,401)
-  console.log('OK: device approval, pairing, revocation')
+  console.log('OK: desktop account login, device list and revocation')
   assert.deepEqual(failures,[])
 } catch (error) {
   for(const p of pages){

@@ -21,28 +21,33 @@ function Login({start,initial}:{start:(c:Client)=>void;initial:string}) {
   const [message,setMessage]=useState(initial)
   const [busy,setBusy]=useState(false)
   const [remember,setRemember]=useState(true)
-  async function enter(key:string){
+  async function enter(data:FormData){
+    if(busy)return
+    const username=String(data.get('username')).trim()
+    if(!username){setMessage('请输入账号。');return}
     setBusy(true);setMessage('')
     try{
-      const {info,session}=await connect(key)
+      const {info,session}=await connect({username,password:String(data.get('password'))})
       if(remember)localStorage.setItem(pointer,JSON.stringify(info))
       else localStorage.removeItem(pointer)
       start(new Client(info,session))
     }catch(e){
-      setMessage(e instanceof ApiError&&e.status===401?'网页访问密钥不正确，请核对部署时设置的 OWNER_KEY。':reason(e))
+      setMessage(e instanceof ApiError&&e.status===401?'账号或密码不正确，请重新输入。':reason(e))
     }finally{setBusy(false)}
   }
   return <main className="login">
-    <form onSubmit={e=>{e.preventDefault();void enter(String(new FormData(e.currentTarget).get('key')||''))}}>
+    <form method="post" autoComplete="on" onSubmit={e=>{e.preventDefault();void enter(new FormData(e.currentTarget))}}>
       <div className="brand"><img src="/icon-192.png" alt=""/> WNote</div>
       <h1>打开我的笔记库</h1>
-      {location.hash==='#devices'&&<p>请使用部署时设置的访问密钥（OWNER_KEY）登录。登录后再核对桌面显示的 10 位配对码。</p>}
-      <label htmlFor="key">网页访问密钥</label>
-      <input id="key" type="password" placeholder="输入部署时设置的密钥" name="key" required autoFocus autoComplete="current-password"/>
+      <p className="muted">使用与 Windows 版相同的账号和密码登录。</p>
+      <label>账号<input id="username" name="username" type="text" autoComplete="username" autoCapitalize="none"
+        spellCheck={false} required autoFocus placeholder="首次登录使用 admin"/></label>
+      <label>密码<input id="password" name="password" type="password" autoComplete="current-password" required placeholder="输入密码"/></label>
+      {message&&<p role="alert">{message}</p>}
       <label className="row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/>允许在本机离线打开</label>
       <button className="primary" disabled={busy}>{busy?'正在连接…':'登录'}<ArrowRight/></button>
-      {message&&<p role="alert">{message}</p>}
-      <p className="muted">笔记和草稿会缓存在此浏览器，仅在受信任的设备上使用。退出登录时清除本机缓存。</p>
+      <p className="muted">仅在可信设备上使用。退出时会清除此浏览器的笔记缓存。</p>
+      <details><summary>首次登录</summary><p>初始账号为 <b>admin</b>，密码为部署时设置的完整 OWNER_KEY。登录后可在「账户与设备」修改。</p></details>
     </form>
   </main>
 }
@@ -344,7 +349,7 @@ function Workspace({client}:{client:Client}) {
         {!names.size&&<button className="muted" onClick={()=>{setTag(undefined);setPanel('tag')}}><Tag/>创建第一个标签</button>}
       </div>
       <footer>
-        <button onClick={()=>setPanel('devices')}><MonitorSmartphone/>设备与配对</button>
+        <button onClick={()=>setPanel('devices')}><MonitorSmartphone/>账户与设备</button>
         <div className="row">
           <button onClick={()=>setPanel('queue')} className={problem||issues.length?'warning':''}>{!online?<CloudOff/>:busy?<Loader className="spin"/>:problem||issues.length?<AlertCircle/>:m.queue.length?<CloudUpload/>:<CircleCheck/>}{status}{m.queue.length?' · '+m.queue.length:''}</button>
           <button className="icon" title="立即同步" disabled={busy} onClick={()=>void sync()}><RefreshCw/></button>

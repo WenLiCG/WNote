@@ -2,19 +2,20 @@ import {useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'reac
 import {Check, Copy, Download, Monitor, RefreshCw, RotateCcw, Trash2, X} from 'lucide-react'
 import {diffLines} from 'diff'
 import {copyTitle,download,id,paths,stamp,type Entry,type Mirror,type Pending,type Restore,type Tag,type Version} from './model'
-import {normalizePairCode,reason,request,type Client} from './sync'
+import {ApiError,reason,request,type Client} from './sync'
+import {validName} from '../../worker/protocol'
 
 type Base={client:Client;m:Mirror;close:()=>void;warn:(e:unknown)=>void}
 const date=(n:number)=>new Date(n).toLocaleString('zh-CN',{hour12:false})
-export function Dialog({title,close,children,wide=false}:{title:string;close:()=>void;children:ReactNode;wide?:boolean}){
+export function Dialog({title,close,children,wide=false,locked=false}:{title:string;close:()=>void;children:ReactNode;wide?:boolean;locked?:boolean}){
   const ref=useRef<HTMLDialogElement>(null)
   useEffect(()=>{
     const d=ref.current!
     d.showModal()
     return ()=>d.close()
   },[])
-  return <dialog ref={ref} aria-label={title} onCancel={close} className={wide?'wide':''}>
-    <header><h2>{title}</h2><button className="icon" aria-label="关闭" onClick={close}><X/></button></header>
+  return <dialog ref={ref} aria-label={title} onCancel={e=>locked?e.preventDefault():close()} className={wide?'wide':''}>
+    <header><h2>{title}</h2><button className="icon" aria-label="关闭" disabled={locked} onClick={close}><X/></button></header>
     <div className="inner">{children}</div>
   </dialog>
 }
@@ -44,24 +45,25 @@ export function Tags({client,m,close,warn,tag,initial,after}:Base&{tag?:Tag;init
 }
 
 type Device={id:string;name:string;status:'active'|'revoked'}
-type Pair={pairId:string;name:string;userCode:string;expiresAt:number}
 export function Devices({client,close,warn}:Base){
-  const [requests,pending]=useState<Pair[]>([])
-  const [code,filter]=useState('')
-  const matches=code?requests.filter(p=>p.userCode===code):requests
   const latest=useRef(0)
-  const [devices,setDevices]=useState<Device[]>([])
+  const [devices,setDevices]=useState<Device[]>()
   const [message,hint]=useState('')
   const [error,fail]=useState('')
+  const [editing,edit]=useState(false)
+  const [formError,invalid]=useState('')
   const [busy,setBusy]=useState(false)
   const refresh=useCallback(async()=>{
     const current=++latest.current
     try{
-      const [newPairs,known]=await Promise.all([
-        request<{pending:Pair[]}>('/pair/pending'),client.api<{devices:Device[]}>('/devices')
-      ])
+      const known=await client.api<{username:string;devices:Device[]}>('/devices')
       if(current!==latest.current)return
-      pending(newPairs.pending);setDevices(known.devices);fail('')
+      if(client.session&&known.username&&client.session.username!==known.username){
+        client.session.username=known.username
+        edit(false)
+        hint('账号已在其他标签页更新。')
+      }
+      setDevices(known.devices);fail('')
     }catch(e){if(current===latest.current)fail(reason(e))}
   },[client])
   useEffect(()=>{
@@ -69,14 +71,31 @@ export function Devices({client,close,warn}:Base){
     const timer=setInterval(()=>{if(!document.hidden)void refresh()},6000)
     return ()=>clearInterval(timer)
   },[refresh])
-  async function approve(pair:Pair){
-    if(!confirm('请核对 '+pair.name+' 显示的配对码是否为 '+pair.userCode+'。批准后，设备可以读取和修改整个笔记库。'))return
+  async function update(data:FormData){
+    if(busy)return
+    const session=client.session
+    if(!session)return invalid('请联网并重新登录后再修改账号。')
+    const username=String(data.get('username')).trim()
+    const currentPassword=String(data.get('currentPassword'))
+    const password=String(data.get('password'))
+    if(!validName(username,64)||/[\u2028\u2029]/u.test(username))
+      return invalid('账号须为 1 至 64 个字符，不能换行或含控制字符。')
+    const length=[...password].length
+    if(length<15||length>256||!password.trim())return invalid('新密码须为 15 至 256 个字符，不能全为空格。')
+    if(password!==data.get('confirmPassword'))return invalid('两次输入的新密码不一致。')
+    if(password===currentPassword)return invalid('新密码不能与原密码相同。')
+    invalid('')
     setBusy(true)
     try{
-      await request('/pair/approve','POST',{userCode:pair.userCode,libraryId:client.info.libraryId},client.session?.csrf)
-      hint('已批准 '+pair.name+'，请返回桌面端完成配对。')
-      filter('')
-      await refresh()
+      const account=await request<{username:string}>('/account','PUT',{currentPassword,username,password},session.csrf)
+      session.username=account.username
+      edit(false)
+      hint('账号和密码已更新。当前浏览器可继续使用，其他浏览器和所有 Windows 设备需重新登录。')
+      setDevices(undefined)
+      void refresh()
+    }catch(e){
+      if(e instanceof ApiError&&e.status===403&&e.problem.code==='invalid_password')invalid('原密码不正确，请重新输入。')
+      else invalid(e instanceof ApiError?reason(e):'未收到修改结果，请联网后核对当前账号。')
     }finally{setBusy(false)}
   }
   async function revoke(d:Device){
@@ -84,25 +103,34 @@ export function Devices({client,close,warn}:Base){
     await client.api('/devices/'+d.id,'DELETE')
     hint('已撤销 '+d.name+' 的访问权限。');await refresh()
   }
-  return <Dialog title="设备与配对" close={close}>
-    <label>同步服务器<input readOnly value={location.origin} onFocus={e=>e.target.select()}/></label>
-    <div className="row"><h3>待批准的设备</h3><button title="刷新" className="icon" onClick={()=>void refresh()}><RefreshCw/></button></div>
-    {error?<p role="alert">{error}</p>:!requests.length&&<p className="muted">在桌面端填入上方地址并申请配对，然后在这里核对设备名和配对码。</p>}
-    {!!requests.length&&<label>按配对码查找（可选）
-      <input autoComplete="off" placeholder="粘贴桌面显示的 10 位配对码" value={code} onChange={e=>{
-        const value=normalizePairCode(e.currentTarget.value)
-        if(/^[0-9A-F]{0,10}$/.test(value))filter(value)
-        else warn(Error('这里只能填写桌面显示的 10 位配对码。'))
-      }}/>
-    </label>}
-    {!!requests.length&&!matches.length&&<p className="muted">{code.length<10?'请输入完整的 10 位配对码。':'没有匹配的申请，请核对配对码或刷新列表。'}</p>}
-    {matches.map(p=><div key={p.pairId} className="device row"><Monitor/><div><strong>{p.name}</strong><div className="code">{p.userCode}</div>
-      <small>有效至 {date(p.expiresAt)}</small></div><button className="primary" disabled={busy} onClick={()=>approve(p).catch(warn)}>批准配对</button></div>)}
-    {message&&<p role="status">{message}</p>}
-    <h3>已配对设备</h3>
-    {!devices.length&&<p className="muted">尚未配对设备</p>}
-    {devices.map(d=><div key={d.id} className="device row"><Monitor/><span>{d.name}<br/><small>{d.id.slice(-8)}</small></span>
-      {d.status==='active'?<button className="danger" onClick={()=>revoke(d).catch(warn)}>撤销</button>:<small>已失效</small>}</div>)}
+  return <Dialog title="账户与设备" close={close} locked={busy}>
+    <section className="account">
+      <div className="row">
+        <div><small>当前账号</small><strong>{client.session?.username??'尚未连接'}</strong></div>
+        {!editing&&<button className="modify" disabled={!client.session} onClick={()=>{hint('');invalid('');edit(true)}}>修改账号和密码</button>}
+      </div>
+      {editing?<form method="post" autoComplete="on" onSubmit={e=>{e.preventDefault();void update(new FormData(e.currentTarget))}}>
+        <label>原密码<input type="password" name="currentPassword" autoComplete="current-password" readOnly={busy} autoFocus required/></label>
+        <label>新用户名<input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} readOnly={busy}
+          defaultValue={client.session?.username} required/></label>
+        <label>新密码<input type="password" name="password" autoComplete="new-password" placeholder="15 至 256 个字符" readOnly={busy} required/></label>
+        <label>确认新密码<input type="password" name="confirmPassword" autoComplete="new-password" readOnly={busy} required/></label>
+        <p className="muted">保存后，此浏览器可继续使用。其他浏览器和所有 Windows 设备都需要重新登录。</p>
+        {formError&&<p role="alert">{formError}</p>}
+        <div className="actions">
+          <button type="button" disabled={busy} onClick={()=>edit(false)}>取消</button>
+          <button className="primary" disabled={busy}>{busy?'正在保存…':'保存修改'}</button>
+        </div>
+      </form>:<>
+        {message&&<p role="status">{message}</p>}
+        <label>服务地址<input readOnly value={location.origin} onFocus={e=>e.target.select()}/></label>
+        <p className="muted">在 Windows 版中填写此地址，用同一账号和密码登录。</p>
+        <div className="row devices"><h3>Windows 设备</h3><button title="刷新" className="icon" onClick={()=>void refresh()}><RefreshCw/></button></div>
+        {error?<p role="alert">{error}</p>:!devices?<p className="muted">正在读取设备…</p>:!devices.length&&<p className="muted">还没有登录过的设备。</p>}
+        {devices?.map(d=><div key={d.id} className="device row"><Monitor/><span>{d.name}<br/><small>{d.id.slice(-8)}</small></span>
+          {d.status==='active'?<button className="danger" onClick={()=>revoke(d).catch(warn)}>撤销</button>:<small>已失效</small>}</div>)}
+      </>}
+    </section>
   </Dialog>
 }
 type Page={epoch:string;events:Entry[];next:string|null}

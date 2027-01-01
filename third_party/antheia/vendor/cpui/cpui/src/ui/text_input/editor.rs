@@ -544,6 +544,12 @@ impl<'v> Editor<'v, '_> {
         join: Join,
     ) {
         self.goal = None;
+        // A masked field must not copy plaintext into the shared undo history.
+        if self.layout.password {
+            self.cursor = Cursor::at(range.start + insert.len());
+            self.value.replace_range(range, insert);
+            return;
+        }
         let (now, frame) = (ctx.now(), ctx.frames);
         let (history, _) =
             (ctx.histories.entry(self.id)).or_insert_with(|| (History::default(), frame));
@@ -775,7 +781,7 @@ impl<'v> Editor<'v, '_> {
                     self.delete(ctx, self.cursor.selection(), Join::Never)
                 }
                 Key::Enter if multiline => self.insert(ctx, "\n", Join::Typing),
-                Key::Undo | Key::Redo => {
+                Key::Undo | Key::Redo if !password => {
                     let (value, cursor) = (&mut *self.value, &mut self.cursor);
                     ctx.histories
                         .get_mut(&self.id)

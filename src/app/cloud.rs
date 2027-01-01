@@ -1,34 +1,51 @@
-//! Background device pairing and sync. All editor and note changes run on the UI thread.
+//! Background device login and sync. Only the UI thread can enable a library.
 use super::*;
 use crate::{
     online,
-    remote::{self, Client, Pair},
+    remote::{self, Client, Password},
     winc::{colors, controls::*},
 };
 use cpui::{IconName as I, Ui};
-use std::{
-    thread::JoinHandle,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::thread::JoinHandle;
 
 enum Reply {
-    Requested(Pair),
-    Polled(R<Option<Client>>),
+    Login,
     Synced(online::Round),
+}
+
+// Closing the dialog drops the decision sender. The network thread then
+// revokes its own grant, including responses that arrive after cancellation.
+struct Login {
+    incoming: mpsc::Receiver<Client>,
+    confirm: mpsc::Sender<Option<Client>>,
+    grant: Option<Client>,
 }
 
 pub(super) struct Cloud {
     client: Option<Client>,
     address: String,
-    pair: Option<Pair>,
-    copied_until: Option<Instant>,
-    approved: Option<Client>,
+    username: String,
+    password: Password,
+    relogin: bool,
+    login: Option<Login>,
+    account_job: bool,
     job: Option<JoinHandle<R<Reply>>>,
     next: Instant,
     paused: bool,
     error: bool,
     pending: usize,
     status: String,
+}
+
+impl Drop for Cloud {
+    fn drop(&mut self) {
+        self.login.take();
+        if self.account_job
+            && let Some(job) = self.job.take()
+        {
+            let _ = job.join();
+        }
+    }
 }
 
 impl Cloud {
@@ -47,9 +64,11 @@ impl Cloud {
             client,
             address,
             paused,
-            pair: None,
-            copied_until: None,
-            approved: None,
+            username: String::new(),
+            password: Password::default(),
+            relogin: false,
+            login: None,
+            account_job: false,
             job: None,
             next: Instant::now() + Duration::from_secs(3),
             pending: 0,
@@ -58,8 +77,8 @@ impl Cloud {
         }
     }
     pub(super) fn badge(&self) -> &str {
-        if self.pair.is_some() {
-            "待批准"
+        if self.grant().is_some() {
+            "待确认"
         } else if self.job.is_some() {
             "连接中"
         } else if self.error {
@@ -77,16 +96,17 @@ impl Cloud {
     pub(super) fn syncing(&self) -> bool {
         self.job.is_some()
     }
-    pub(super) fn paired(&self) -> bool {
+    pub(super) fn connected(&self) -> bool {
         self.client.is_some()
     }
     pub(super) fn soon(&mut self) {
-        if self.paired() {
+        if self.connected() {
             self.next = Instant::now() + Duration::from_secs(1);
         }
     }
     pub(super) fn browse(&self, note: Option<&str>) -> R {
-        remote::browse(&self.address, note, self.pair.is_some())
+        let client = self.client.as_ref().ok_or("请先登录")?;
+        remote::browse(&client.origin, note)
     }
     fn start(&mut self, task: impl FnOnce() -> R<Reply> + Send + 'static) -> R {
         if self.job.is_some() {
@@ -101,75 +121,124 @@ impl Cloud {
         self.error = false;
         Ok(())
     }
-    fn polled(&mut self, result: R<Option<Client>>) -> R {
-        // A cancelled poll can still finish on the network thread. Its handle
-        // stays occupied until joined, so a new request cannot inherit its reply.
-        let Some(pair) = &self.pair else {
-            return Ok(());
-        };
-        match result {
-            Ok(None) => {
-                self.next = Instant::now() + Duration::from_secs(pair.interval_sec.clamp(1, 60));
-                self.status = "等待网页批准配对…".into();
+    fn grant(&self) -> Option<&Client> {
+        self.login.as_ref()?.grant.as_ref()
+    }
+
+    pub(super) fn dismiss_login(&mut self) {
+        if self.login.is_none()
+            && self.username.is_empty()
+            && self.password.0.capacity() == 0
+            && !self.relogin
+        {
+            return;
+        }
+        self.password = Password::default();
+        self.username.clear();
+        self.relogin = false;
+        if self.login.take().is_some() {
+            self.status.clear();
+        }
+        if let Some(client) = &self.client {
+            self.address.clone_from(&client.origin);
+        }
+    }
+
+    fn sign_in(&mut self) -> R {
+        let password = std::mem::take(&mut self.password);
+        self.address = self
+            .address
+            .trim()
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        let origin = self.address.clone();
+        let username = self.username.trim().to_owned();
+        if username.is_empty() || password.0.is_empty() {
+            return Err("请填写账户和密码。".into());
+        }
+        if self.client.as_ref().is_some_and(|c| c.origin != origin) {
+            return Err("请使用此笔记库原来的服务网址。".into());
+        }
+        let (send, incoming) = mpsc::channel();
+        let (confirm, decision) = mpsc::channel::<Option<Client>>();
+        self.start(move || {
+            let grant = remote::login(&origin, &username, password)?;
+            if send.send(grant.clone()).is_err() {
+                grant.revoke()?;
+            } else {
+                match decision.recv() {
+                    Ok(Some(old)) if !grant.same_device(&old) => old.revoke()?,
+                    Ok(_) => {}
+                    Err(_) => grant.revoke()?,
+                }
             }
-            Ok(Some(client)) => {
-                self.pair = None;
-                self.approved = Some(client);
-                self.status = "设备已获授权，请核对笔记库后再开始同步。".into();
+            Ok(Reply::Login)
+        })?;
+        self.login = Some(Login {
+            incoming,
+            confirm,
+            grant: None,
+        });
+        self.account_job = true;
+        self.status = "正在登录…".into();
+        Ok(())
+    }
+
+    fn receive_login(&mut self) -> R {
+        if let Some(login) = &mut self.login
+            && login.grant.is_none()
+            && let Ok(grant) = login.incoming.try_recv()
+        {
+            if self
+                .client
+                .as_ref()
+                .is_some_and(|c| c.library != grant.library || c.origin != grant.origin)
+            {
+                self.dismiss_login();
+                return Err("此账户对应另一笔记库，已保留原有连接，未上传内容。".into());
             }
-            Err(err) if err.starts_with("HTTP 410 ") => {
-                self.pair = None;
-                return Err("配对申请已失效，请重新获取配对码。".into());
-            }
-            Err(err) => return Err(err),
+            login.grant = Some(grant);
+            self.status = "登录成功，请确认要同步的笔记库。".into();
         }
         Ok(())
     }
-    fn pair_controls(&mut self, ui: &mut Ui<'_>) -> R {
-        let Some(pair) = &self.pair else {
-            return Ok(());
-        };
-        let t = colors(ui);
-        ui.row().h(40).w_fill().items_center().children(|ui| {
-            ui.text(&pair.user_code)
-                .text_size(26)
-                .font_semibold()
-                .text_color(t.text);
-            ui.spacer();
-            let copied = self
-                .copied_until
-                .is_some_and(|until| Instant::now() < until);
-            let (label, icon) = if copied {
-                ("已复制配对码", I::Check)
-            } else {
-                ("复制配对码", I::Copy)
-            };
-            if button(ui, label, icon, false) {
-                ui.copy_text(&pair.user_code);
-                let delay = Duration::from_secs(3);
-                self.copied_until = Some(Instant::now() + delay);
+
+    fn login_form(&mut self, ui: &mut Ui<'_>) {
+        caption(ui, "网址");
+        ui.text_input(&mut self.address)
+            .placeholder("https://wnote.example.com")
+            .autofocus()
+            .w_fill();
+        caption(ui, "账户");
+        ui.text_input(&mut self.username)
+            .placeholder("与网页版相同")
+            .w_fill();
+        caption(ui, "密码");
+        let enter = ui
+            .text_input(&mut self.password.0)
+            .password()
+            .placeholder("密码仅用于本次登录")
+            .w_fill()
+            .submitted();
+        ui.row().w_fill().items_center().children(|ui| {
+            if button(ui, "登录", I::Cloud, true) || enter {
+                if let Err(e) = self.sign_in() {
+                    self.trouble(e);
+                }
                 ui.request_repaint();
-                ui.request_repaint_after(delay);
+            }
+            if self.relogin && button(ui, "返回", I::Close, false) {
+                self.dismiss_login();
+                self.status.clear();
+                self.error = false;
+                ui.request_repaint();
             }
         });
-        ui.row().w_fill().items_center().children(|ui| {
-            if button(ui, "打开网页版", I::ExternalLink, true) {
-                self.browse(None)?;
-            }
-            ui.spacer();
-            if button(ui, "取消配对", I::Close, false) {
-                self.pair = None;
-                self.error = false;
-                self.status = "本机已取消配对，请勿批准原配对码。".into();
-                ui.request_repaint();
-            }
-            Ok(())
-        })
     }
     fn trouble(&mut self, err: String) {
         if self.client.is_some() && (err.starts_with("HTTP 401") || err.starts_with("HTTP 403")) {
             self.paused = true;
-            self.status = "设备授权已失效，请重新配对。".into();
+            self.status = "设备授权已失效，请重新登录。".into();
         } else {
             self.status = err;
         }
@@ -180,6 +249,9 @@ impl Cloud {
 
 impl Notebook {
     pub(super) fn cloud_frame(&mut self, ui: &mut Ui<'_>) {
+        if !matches!(self.panel, Some(Panel::Cloud)) {
+            self.cloud.dismiss_login();
+        }
         // A form edits the state the user saw when it opened. Do not apply a
         // newer cloud snapshot behind it, even if the network job has finished.
         if self.busy()
@@ -208,9 +280,9 @@ impl Notebook {
             }
         }
         let c = &self.cloud;
-        if c.job.is_some() {
+        if c.job.is_some() && c.grant().is_none() {
             ui.request_repaint_after(Duration::from_millis(180));
-        } else if c.pair.is_some() || (c.paired() && !c.paused) {
+        } else if c.connected() && !c.paused {
             ui.request_repaint_after(
                 c.next
                     .saturating_duration_since(Instant::now())
@@ -220,24 +292,17 @@ impl Notebook {
     }
 
     fn cloud_step(&mut self) -> R {
+        self.cloud.receive_login()?;
         if let Some(job) = &self.cloud.job {
             if !job.is_finished() {
                 return Ok(());
             }
             let job = self.cloud.job.take().unwrap();
+            self.cloud.account_job = false;
+            self.cloud.login.take();
             let reply = job.join().map_err(|_| "同步线程意外停止")??;
             match reply {
-                Reply::Requested(p) => {
-                    self.cloud.copied_until = None;
-                    self.cloud.pair = Some(p);
-                    self.cloud.polled(Ok(None))?;
-                }
-                Reply::Polled(result) => {
-                    self.cloud.polled(result)?;
-                    if self.cloud.approved.is_some() && self.panel.is_none() {
-                        self.notice("配对已获批准，请在在线同步中确认启用");
-                    }
-                }
+                Reply::Login => {}
                 Reply::Synced(round) => {
                     self.before_switch()?;
                     let result = self.store.apply_sync(round);
@@ -259,21 +324,8 @@ impl Notebook {
         if Instant::now() < self.cloud.next {
             return Ok(());
         }
-        if let Some(p) = self.cloud.pair.clone() {
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis();
-            if now >= u128::from(p.expires_at) {
-                self.cloud.pair = None;
-                return Err("配对码已过期，请重新申请。".into());
-            }
-            let origin = self.cloud.address.clone();
-            self.cloud
-                .start(move || Ok(Reply::Polled(remote::poll(&origin, &p))))?;
-        } else if !self.cloud.paused
+        if !self.cloud.paused
             && !self.directory.checking
-            && self.cloud.approved.is_none()
             && let Some(c) = self.cloud.client.clone()
         {
             let db = self.root.join(DB);
@@ -295,6 +347,22 @@ impl Notebook {
         Ok(())
     }
 
+    fn enable_login(&mut self) -> R {
+        self.flush()?;
+        let grant = self.cloud.grant().ok_or("请先登录")?;
+        self.store.enable_sync(&grant.library)?;
+        remote::remember(&self.root, grant, false)?;
+        let login = self.cloud.login.take().unwrap();
+        let previous = self.cloud.client.replace(login.grant.unwrap());
+        let _ = login.confirm.send(previous);
+        self.cloud.username.clear();
+        self.cloud.relogin = false;
+        self.cloud.paused = false;
+        self.cloud.status = "正在核对笔记…".into();
+        self.cloud.next = Instant::now();
+        Ok(())
+    }
+
     pub(super) fn cloud_dialog(&mut self, ui: &mut Ui<'_>) -> R<(bool, Option<Panel>)> {
         let c = &mut self.cloud;
         let t = colors(ui);
@@ -305,25 +373,32 @@ impl Notebook {
                 .text_color(if c.error { t.error } else { t.text })
                 .w_fill();
         }
-        if let Some(client) = c.approved.as_ref() {
+        if let Some(client) = c.grant() {
             caption(ui, &client.origin);
+            caption(ui, &format!("账户 · {}", c.username.trim()));
             caption(ui, &format!("本机 {} 篇记录，含回收站。", self.notes.len()));
-            caption(ui, "将与这个私人服务双向同步保存版、标签和附件。");
+            caption(ui, "将与以上账户双向同步保存版、标签和附件。");
             caption(ui, "草稿仅在本机。首次使用建议先做整库备份。");
             if button(ui, "确认启用同步", I::Check, true) {
-                self.flush()?;
-                let client = self.cloud.approved.as_ref().unwrap();
-                self.store.enable_sync(&client.library)?;
-                remote::remember(&self.root, client, false)?;
-                self.cloud.client = self.cloud.approved.take();
-                self.cloud.paused = false;
-                self.cloud.status = "正在核对笔记…".into();
-                self.cloud.next = Instant::now();
+                self.enable_login()?;
                 ui.request_repaint();
             } else if button(ui, "取消", I::Close, false) {
-                self.cloud.approved = None;
-                self.cloud.status.clear();
+                c.dismiss_login();
+                ui.request_repaint();
             }
+            return Ok(keep);
+        }
+        if c.account_job {
+            if c.login.is_some() && button(ui, "取消登录", I::Close, false) {
+                c.dismiss_login();
+                ui.request_repaint();
+            } else if c.login.is_none() && c.status.is_empty() {
+                caption(ui, "正在结束登录…");
+            }
+            return Ok(keep);
+        }
+        if c.relogin || !c.connected() {
+            c.login_form(ui);
             return Ok(keep);
         }
         if let Some(client) = c.client.as_ref() {
@@ -354,10 +429,12 @@ impl Notebook {
                 if count > 0 && button(ui, "处理冲突，保留两份", I::FilePlus, false) {
                     return Ok((true, Some(Panel::KeepCloudCopies)));
                 }
-                if c.paused && button(ui, "重新配对", I::Refresh, false) {
-                    // Keep existing credentials paused on disk until the new grant is confirmed.
-                    c.client = None;
+                if c.paused && button(ui, "重新登录", I::Refresh, false) {
+                    // Keep the existing token available until its replacement is saved.
+                    c.relogin = true;
                     c.status.clear();
+                    c.error = false;
+                    ui.request_repaint();
                     return Ok(keep);
                 }
             }
@@ -368,30 +445,6 @@ impl Notebook {
                 && button(ui, "查看当前笔记的版本历史", I::History, false)
             {
                 c.browse(Some(&n.id))?;
-            }
-        } else if c.pair.is_some() {
-            caption(ui, "请用部署时设置的网页访问密钥（OWNER_KEY）登录。");
-            caption(ui, "登录后，在「设备与配对」中核对并批准下方配对码。");
-            c.pair_controls(ui)?;
-        } else if c.job.is_some() {
-            if c.status.is_empty() {
-                caption(ui, "正在连接服务…");
-            }
-        } else {
-            caption(ui, "填写自己部署的 WNote 网页地址");
-            let enter = ui
-                .text_input(&mut c.address)
-                .placeholder("https://wnote.example.com")
-                .autofocus()
-                .w_fill()
-                .submitted();
-            caption(ui, "在网页中批准这台设备后，还需在本机确认开启同步。");
-            if button(ui, "获取配对码", I::Cloud, true) || enter {
-                c.address = c.address.trim().trim_end_matches('/').to_lowercase();
-                let origin = c.address.clone();
-                c.status.clear();
-                c.start(move || remote::begin(&origin).map(Reply::Requested))?;
-                ui.request_repaint();
             }
         }
         Ok(keep)

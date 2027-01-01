@@ -9,7 +9,7 @@ const file = data=>({sha256:createHash('sha256').update(data).digest('hex'),byte
 
 async function browser({origin,key,send=fetch}) {
   const login = await send(origin+'/v2/session',{
-    method:'POST', headers:{Origin:origin,'Content-Type':'application/json'}, body:JSON.stringify({key})
+    method:'POST', headers:{Origin:origin,'Content-Type':'application/json'}, body:JSON.stringify({username:"admin",password:key})
   })
   assert.equal(login.status,200)
   const {libraryId,csrf}=await login.json()
@@ -47,7 +47,7 @@ test('Chunked JSON respects byte limits and UTF-8 boundaries without Content-Len
       body:new ReadableStream({start(c){for(const part of parts)c.enqueue(Buffer.from(part));c.close()}})})
     return (await response.json()).code??response.status
   }
-  const start='{"key":"'
+  const start='{"username":"admin","password":"'
   assert.equal(await login(start,key,'"}'),200)
   assert.equal(await login(start,[0xe4],[0xb8,0xad],'"}'),'unauthorized')
   assert.equal(await login(start,[0xe4],'"}'),'invalid_utf8')
@@ -244,9 +244,9 @@ test('A legacy body can be resubmitted without an upload and restored after re-r
       import worker, {Library as Base} from './cloud/worker/index.ts'
       export default worker
       export class Library extends Base {
-        execute(call) {
+        async execute(call) {
           if(call.registration)call.registration.paths=[]
-          const reply=JSON.parse(super.execute(call))
+          const reply=JSON.parse(await super.execute(call))
           delete reply.recheck
           return JSON.stringify(reply)
         }

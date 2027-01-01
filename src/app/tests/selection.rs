@@ -101,10 +101,11 @@ fn batch_export_uses_confirmed_ids_and_handles_folder_cancel() -> R {
         ctx.frame(&mut target, &mut nb);
         ctx.input.released = true;
         ctx.input.down = false;
-        let (picker, _) = ctx
+        let (picker, dialog) = ctx
             .frame(&mut target, &mut nb)
             .file_dialog
             .expect("folder picker");
+        assert_eq!(dialog.kind, cpui::FileDialogKind::OpenFolder);
         let cancel = folders.is_empty();
         nb.notes.reverse();
         ctx.input.file_dialog = Some((picker, folders));
@@ -308,5 +309,37 @@ fn menu_drag_and_middle_click_still_target_one_note() -> R {
     assert_eq!(nb.page().unwrap().id, ids[1]);
     assert!(nb.page().unwrap().pinned);
     assert_eq!(nb.session.pages.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn export_shortcut_uses_folder_picker_while_open_still_accepts_multiple_files() -> R {
+    use cpui::FileDialogKind::{OpenFiles, OpenFolder};
+    let (_d, mut nb, mut ctx, mut target) = fixture(false)?;
+    let output = Sandbox::new();
+    for (key, kind, paths) in [
+        ("ctrl-o", OpenFiles, vec![]),
+        ("ctrl-shift-e", OpenFolder, vec![]),
+        ("ctrl-shift-e", OpenFolder, vec![output.0.clone()]),
+    ] {
+        ctx.input.push_shortcut(cpui::Shortcut::parse(key).unwrap());
+        let (request, dialog) = ctx.frame(&mut target, &mut nb).file_dialog.expect(key);
+        assert_eq!(dialog.kind, kind);
+        let cancelled = paths.is_empty();
+        ctx.input.file_dialog = Some((request, paths));
+        ctx.frame(&mut target, &mut nb);
+        if cancelled {
+            assert!(nb.panel.is_none());
+            assert!(fs::read_dir(&output.0).unwrap().next().is_none());
+        }
+    }
+    assert!(matches!(nb.panel, Some(Panel::Info(_, _))));
+    let archive = fs::read_dir(&output.0)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(archive.join("manifest.json").is_file());
     Ok(())
 }

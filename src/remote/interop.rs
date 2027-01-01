@@ -1,7 +1,7 @@
 //! Launch through cloud/test/desktop.mjs. Uses only disposable localhost data.
 use super::*;
 use crate::{files, online, store::Store};
-use std::{env, fs, thread, time::Duration};
+use std::{env, fs};
 
 struct Temp(PathBuf);
 impl Drop for Temp {
@@ -25,17 +25,25 @@ fn desktop_worker_roundtrip() -> R<()> {
     let origin = env::var("WNOTE_LOCAL_TEST").map_err(|_| "missing localhost runner")?;
     let (host, _, secure) = endpoint(&origin)?;
     assert!(host == "127.0.0.1" && !secure);
-    let ticket = begin(&origin)?;
-    println!("approval {}", ticket.user_code);
-    let mut client = None;
-    for _ in 0..10 {
-        thread::sleep(Duration::from_secs(ticket.interval_sec));
-        client = poll(&origin, &ticket)?;
-        if client.is_some() {
-            break;
-        }
+    // The disposable secret arrives over stdin, never in argv or logs.
+    let mut password = Password::default();
+    std::io::stdin()
+        .read_line(&mut password.0)
+        .map_err(|e| e.to_string())?;
+    if password.0.pop() != Some('\n') {
+        return Err("missing local test password".into());
     }
-    let c = client.ok_or("未在本地测试服务确认")?;
+    assert!(matches!(
+        login(&origin, "admin", Password(format!("{} ", password.0))),
+        Err(message) if message.contains("账户或密码")
+    ));
+    let c = login(&origin, " admin ", password)?;
+    println!("desktop signed in");
+    let mut ready = String::new();
+    std::io::stdin()
+        .read_line(&mut ready)
+        .map_err(|e| e.to_string())?;
+    assert_eq!(ready.trim(), "ready");
     let tmp = Temp(env::temp_dir().join(format!("wnote-qa-{}", ulid::Ulid::new())));
     fs::create_dir(&tmp.0).unwrap();
     let a = tmp.0.join("a");
@@ -153,5 +161,7 @@ fn desktop_worker_roundtrip() -> R<()> {
             assert_eq!(fs::read(root.join(path)).unwrap(), b"sample");
         }
     }
+    c.revoke()?;
+    assert!(matches!(c.json("GET", "/info", None), Err(e) if e.starts_with("HTTP 401 ")));
     Ok(())
 }

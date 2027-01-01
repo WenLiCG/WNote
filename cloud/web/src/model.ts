@@ -4,7 +4,7 @@ import {applyTagPatch, encoder, Failure, hex, id, pathFor, updateTree, validateW
 export type {Asset, FileRef as Ref, Note, NoteRead as Entry, Change, Tag, Tree, Restore, Problem as Issue} from '../../worker/protocol'
 import type {Tag, Problem as Issue} from '../../worker/protocol'
 
-export type Session = { libraryId: string; csrf: string; expiresAt: number }
+export type Session = { username:string; libraryId:string; csrf:string; expiresAt:number }
 export type Info = { libraryId: string; epoch: string; head: number; writable: boolean; minWriterSchema: number; readSchema: number; protocol: number; maxBodyBytes: number; maxAttachmentBytes: number }
 export type TreeEvent = {kind:'tags'; rev:number; seq:number; state:Change}
 export type Version = { version:Entry; atRevision:{id:string;path:string}[]; restorable:boolean; epoch:string }
