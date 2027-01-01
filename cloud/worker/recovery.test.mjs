@@ -252,10 +252,10 @@ test('A legacy body can be resubmitted without an upload and restored after re-r
         }
       }`:"export {default,Library} from './cloud/worker/index.ts'"
     const bundle=await build({
-      stdin:{contents:entry,resolveDir:process.cwd()},format:'esm',bundle:true,external:['cloudflare:*'],write:false
+      stdin:{contents:entry,resolveDir:process.cwd()},format:'esm',bundle:true,external:['cloudflare:*','node:*'],write:false
     })
     return convertV4MiniflareOptions({cf:false,host:'127.0.0.1',port:0,workers:[{
-      modules:true,script:bundle.outputFiles[0].text,compatibilityDate:'2026-12-31',
+      modules:true,script:bundle.outputFiles[0].text,compatibilityDate:'2026-12-31',compatibilityFlags:['nodejs_compat'],
       bindings:{OWNER_KEY:key},r2Buckets:['BUCKET'],durableObjects:{LIBRARY:{className:'Library',useSQLite:true}}
     }]})
   }

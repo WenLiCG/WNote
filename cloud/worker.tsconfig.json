@@ -8,7 +8,8 @@
     "noEmit": true,
     "isolatedModules": true,
     "types": [
-      "@cloudflare/workers-types"
+      "@cloudflare/workers-types",
+      "node"
     ],
     "jsx": "react-jsx",
     "lib": [

@@ -20,10 +20,10 @@ const origin="https://wnote.test";
 test("WNote v2 — isolated SQLite Durable Object and R2", async t=>{
   const key=randomBytes(32).toString("hex");
   const bundle=await build({
-    entryPoints:["cloud/worker/index.ts"],format:"esm",bundle:true,external:["cloudflare:*"],write:false,
+    entryPoints:["cloud/worker/index.ts"],format:"esm",bundle:true,external:["cloudflare:*","node:*"],write:false,
   });
   const mf=new Miniflare(convertV4MiniflareOptions({cf:false,workers:[{
-    modules:true,script:bundle.outputFiles[0].text,compatibilityDate:"2026-12-31",
+    modules:true,script:bundle.outputFiles[0].text,compatibilityDate:"2026-12-31",compatibilityFlags:["nodejs_compat"],
     bindings:{OWNER_KEY:key},r2Buckets:["BUCKET"],durableObjects:{LIBRARY:{className:"Library",useSQLite:true}},
   }]}));
   t.after(()=>mf.dispose());

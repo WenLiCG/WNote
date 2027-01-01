@@ -76,9 +76,9 @@ export default {async fetch(req,env){
   return new Response(String(await env.TEST.getByName('local').run(name,Number(times))))
 }}
 `
-const bundle=await build({...options,stdin:{contents:entry,resolveDir:process.cwd()},external:['cloudflare:*']})
+const bundle=await build({...options,stdin:{contents:entry,resolveDir:process.cwd()},external:['cloudflare:*','node:*']})
 const mf=new Miniflare(convertV4MiniflareOptions({cf:false,host:'127.0.0.1',port:0,workers:[{
-  modules:true,script:bundle.outputFiles[0].text,compatibilityDate:'2026-12-31',
+  modules:true,script:bundle.outputFiles[0].text,compatibilityDate:'2026-12-31',compatibilityFlags:['nodejs_compat'],
   durableObjects:{TEST:{className:'Fixture',useSQLite:true}}
 }]}))
 try{

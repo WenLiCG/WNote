@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { scrypt } from "node:crypto";
 import { Failure, check, encoder, fail, fields, hex, id, isHash, isId, notFound, validName } from "./protocol";
 import { Store, ManifestMismatch, numberParam, randomSecret, type Actor, type Operation, type Registration } from "./store";
 
@@ -30,7 +31,15 @@ const empty: Reply = {status:204};
 const minute = 60_000;
 export const sessionSeconds = 12 * 3600;
 type Device = {id:string;label:string;expires:number};
-async function derive(attempt:string,salt:string) {
+// Unprefixed salts belong to existing PBKDF2 accounts. Never reinterpret them.
+const saltPrefix="scrypt-v1:";
+async function derive(attempt:string,salt:string):Promise<string> {
+  if (salt.startsWith(saltPrefix)) {
+    return new Promise((resolve,reject)=>scrypt(attempt,salt,32,{N:16384,r:8,p:5},(error,bytes)=>{
+      if (error) reject(error);
+      else resolve(bytes.toString("hex"));
+    }));
+  }
   const key=await crypto.subtle.importKey("raw",encoder.encode(attempt),"PBKDF2",false,["deriveBits"]);
   return hex(await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",iterations:600_000,
     salt:encoder.encode(salt)},key,256));
@@ -84,7 +93,7 @@ export class Library extends DurableObject<Env> {
       if (change) fail(403,"invalid_password","当前密码不正确");
       fail(401,"unauthorized","账户或密码不正确");
     }
-    const salt=change?randomSecret():"";
+    const salt=change?saltPrefix+randomSecret():"";
     let digest="";
     if (change) {
       check(isHash(body.replacement) && typeof body.reused==="boolean");
@@ -198,6 +207,19 @@ export class Library extends DurableObject<Env> {
   }
   async execute(c: Call): Promise<string> {
     try {
+      if (c.path==="/v2/account/check" && c.verb==="POST") {
+        ownerOnly(this.authenticate(c));
+        // A local runtime may implement algorithms that the deployed plan limits.
+        // Probe only random inputs. Never read or replace the stored credential.
+        const probe=async(prefix:string)=>{
+          try { return isHash(await derive(randomSecret(),prefix+randomSecret())) ? "ok" : "invalid"; }
+          catch (e) {
+            if (e instanceof Error && /iteration counts above/i.test(e.message)) return "iteration_limit";
+            return e instanceof RangeError ? "parameter_limit" : "unavailable";
+          }
+        };
+        return JSON.stringify(ok({scrypt:await probe(saltPrefix),pbkdf2:await probe("")}));
+      }
       const access=c.verb==="POST" && (c.path==="/v2/session" || c.path==="/v2/device/login")
         || c.verb==="PUT" && c.path==="/v2/account";
       return JSON.stringify(access ? await this.access(c) : this.dispatch(c));

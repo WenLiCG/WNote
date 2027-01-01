@@ -13,9 +13,9 @@ const { Miniflare, convertV4MiniflareOptions } = dep('miniflare')
 export async function service(web = false) {
   const key = randomBytes(32).toString('hex')
   const config = JSON.parse(await readFile('wrangler.jsonc','utf8'))
-  const bundle = await build({ entryPoints:[config.main], format:'esm', bundle:true, external:['cloudflare:*'], write:false })
+  const bundle = await build({ entryPoints:[config.main], format:'esm', bundle:true, external:['cloudflare:*','node:*'], write:false })
   const worker = {
-    modules:true, script:bundle.outputFiles[0].text, compatibilityDate:config.compatibility_date,
+    modules:true, script:bundle.outputFiles[0].text, compatibilityDate:config.compatibility_date, compatibilityFlags:config.compatibility_flags,
     bindings:{ OWNER_KEY:key }, r2Buckets:['BUCKET'], durableObjects:{ LIBRARY:{ className:'Library',useSQLite:true } }
   }
   if (web) worker.assets = { directory:config.assets.directory, binding:'ASSETS',

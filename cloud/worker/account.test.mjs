@@ -39,6 +39,10 @@ test('A single owner can rotate credentials without replacing the library',async
   assert.equal((await send('pair/request','POST',{name:'Windows'})).status,410)
   assert.equal((await web({key:credentials.password})).status,422)
   const update=(data,headers=owner.headers)=>send('account','PUT',data,headers)
+  const check=headers=>send('account/check','POST',{},headers)
+  assert.equal((await check(bearer)).status,403)
+  assert.equal((await check({...owner.headers,'X-WNote-CSRF':''})).status,403)
+  assert.deepEqual(await (await check(owner.headers)).json(),{scrypt:'ok',pbkdf2:'ok'})
   const next={username:'新账户',password:' '+randomBytes(20).toString('hex')+'  '}
   const change={...next,currentPassword:credentials.password}
   assert.equal((await update(change,bearer)).status,403)
