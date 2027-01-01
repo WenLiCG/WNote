@@ -21,7 +21,7 @@ def report(rev):
         text = raw.decode().replace("\r\n", "\n")
         if name.endswith(".rs"):
             # In this tree each cfg(test) item is a module, impl or function.
-            text = re.sub(r"(?ms)^([ \t]*)#\[cfg\(test\)\]\n\1(?:mod \w+;|[^\n]*\{.*?^\1\})\n?", "", text)
+            text = re.sub(r"(?ms)^([ \t]*)#\[cfg\(test\)\]\n(?:\1#\[test\]\n)?\1(?:mod \w+;|[^\n]*\{.*?^\1\})\n?", "", text)
             assert "#[cfg(test)]" not in text and "#[test]" not in text, name
         files.append(text)
     lines = [line for text in files for line in text.splitlines()]

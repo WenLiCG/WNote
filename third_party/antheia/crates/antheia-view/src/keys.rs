@@ -12,6 +12,8 @@ impl DocEditor {
     pub(crate) fn on_key(&mut self, s: Shortcut) -> bool {
         let ctrl = s.mods.ctrl || s.mods.cmd;
         let (shift, alt) = (s.mods.shift, s.mods.alt);
+        // Modified by WNote 2027-01-01. Omit the crop command when not exposed by the host.
+        #[cfg(feature = "image-crop")]
         if self.cropping() {
             match s.key {
                 KeyCode::Named(Key::Enter) => {

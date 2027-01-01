@@ -20,7 +20,7 @@ pub struct Summary {
     pub existing: bool,
 }
 
-fn local_dir(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn local_dir(dir: &Path) -> Result<PathBuf> {
     files::local(dir)?;
     let abs = std::path::absolute(dir).map_err(|e| e.to_string())?;
     #[cfg(windows)]
@@ -399,16 +399,13 @@ pub(crate) fn verify_link(stage: &Path, href: &str) -> Result<()> {
     Ok(())
 }
 
-/// Called with the frozen backup DB. Copy only safe, explicitly referenced
-/// local resources outside the managed layout. Ordinary broken links and non-file syntax
-/// shouldn't prevent a backup. Once a source has been accepted, verify the copy.
-pub(crate) fn copy_linked_files(
+/// Resolve ordinary local resources for backup sizing and copying alike.
+/// Broken links and non-file syntax shouldn't prevent a backup.
+pub(crate) fn linked_sources<'a>(
     store: &Store,
-    root: &Path,
-    stage: &Path,
-) -> Result<BTreeMap<String, String>> {
+    root: &'a Path,
+) -> Result<impl Iterator<Item = (PathBuf, PathBuf)> + 'a> {
     files::regular(root, true)?;
-    files::regular(stage, true)?;
     let mut paths = BTreeSet::new();
     store.visit_bodies(|body| {
         for url in files::assets::destinations(body) {
@@ -422,11 +419,20 @@ pub(crate) fn copy_linked_files(
             }
         }
     })?;
+    Ok(paths
+        .into_iter()
+        .filter_map(move |rel| checked_link(root, &rel).ok().map(|src| (rel, src))))
+}
+
+/// Once a source has been accepted, verify its copy against the frozen backup.
+pub(crate) fn copy_linked_files(
+    store: &Store,
+    root: &Path,
+    stage: &Path,
+) -> Result<BTreeMap<String, String>> {
+    files::regular(stage, true)?;
     let mut hashes = BTreeMap::new();
-    for rel in paths {
-        let Ok(src) = checked_link(root, &rel) else {
-            continue;
-        };
+    for (rel, src) in linked_sources(store, root)? {
         let mut parent = stage.to_path_buf();
         if let Some(dir) = rel.parent() {
             for part in dir.iter() {

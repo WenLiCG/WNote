@@ -221,8 +221,17 @@ pub fn begin(origin: &str) -> R<Pair> {
         body.as_bytes(),
         false,
     )?;
-    let pair: Pair = decode(&data)?;
-    if pair.user_code.len() > 32 || pair.user_code.is_empty() || pair.device_code.len() > 1024 {
+    decode_pair(&data)
+}
+fn decode_pair(data: &[u8]) -> R<Pair> {
+    let pair: Pair = decode(data)?;
+    // The only value shown and copied is the v2 short code. Reject arbitrary
+    // server-supplied clipboard text, including whitespace and control bytes.
+    if pair.user_code.len() != 10
+        || !pair.user_code.bytes().all(|b| b.is_ascii_hexdigit())
+        || pair.device_code.len() != 64
+        || !pair.device_code.bytes().all(|b| b.is_ascii_hexdigit())
+    {
         return Err("服务返回的配对信息无效".into());
     }
     Ok(pair)
@@ -430,5 +439,20 @@ mod tests {
         let mut encrypted = protect(&mut data, true).unwrap();
         assert_ne!(data, encrypted);
         assert_eq!(data, protect(&mut encrypted, false).unwrap());
+    }
+
+    #[test]
+    fn clipboard_accepts_only_a_short_pairing_code() {
+        let parse = |code: &str| {
+            let payload = json!({
+                "userCode": code, "deviceCode": "0".repeat(64),
+                "intervalSec": 2, "expiresAt": 0
+            });
+            decode_pair(payload.to_string().as_bytes())
+        };
+        assert!(parse("012345ABCD").is_ok());
+        for code in ["", "012345678", "0123456789A", "012345678\n", "01234x6789"] {
+            assert!(parse(code).is_err());
+        }
     }
 }

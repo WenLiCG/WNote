@@ -43,6 +43,8 @@ struct Page {
     id: String,
     title: String,
     pinned: bool,
+    #[serde(default)]
+    scratch: bool,
     path: Option<PathBuf>,
     file: Option<files::External>,
     #[serde(default)]
@@ -147,6 +149,7 @@ enum Panel {
     Remove(String),
     Trash(String),
     Close,
+    ExitScratch,
     Error(String),
     Info(String, String),
     Context,
@@ -271,6 +274,21 @@ impl Notebook {
         };
         session.zoom = session.zoom.clamp(12, 28);
         let (notes, tags) = store.catalog()?;
+        // The library and the local session use separate databases. A crash after
+        // publishing but before clearing the scratch flag must not publish twice.
+        for page in session.pages.iter_mut().filter(|p| p.scratch) {
+            if notes.iter().any(|n| n.id == page.id) {
+                if store
+                    .load_saved(&page.id)
+                    .is_ok_and(|n| Some(n.body) == page.draft)
+                {
+                    page.scratch = false;
+                    page.draft = None;
+                } else {
+                    page.id = crate::store::new_id();
+                }
+            }
+        }
         if stored.is_none()
             && let Some(n) = notes.iter().find(|n| !n.deleted)
         {
@@ -357,11 +375,11 @@ impl Notebook {
             self.editor = Editor::new("", None);
             return;
         };
-        let path = page
-            .path
-            .clone()
-            .or_else(|| self.store.document_path(&page.id).ok());
-        let result = if page.path.is_none() {
+        let mut path = page.path.clone();
+        let result = if page.scratch {
+            Ok(page.draft.clone().unwrap_or_default())
+        } else if page.path.is_none() {
+            path = self.store.document_path(&page.id).ok();
             self.store.load(&page.id).map(|mut note| {
                 page.title = note.title.clone();
                 self.readonly = note.deleted;
@@ -425,7 +443,7 @@ impl Notebook {
         }
         if let Some(page) = self.session.pages.get_mut(self.session.active) {
             (page.view.anchor, page.view.head, page.view.y) = self.editor.position();
-            if page.path.is_none() {
+            if page.path.is_none() && !page.scratch {
                 self.session
                     .history
                     .insert(page.id.clone(), page.view.clone());
@@ -448,7 +466,8 @@ impl Notebook {
                 n.body = String::new();
                 n.dirty = true;
             } else if let Some(p) = self.session.pages.get_mut(self.session.active) {
-                p.draft = Some(self.editor.text());
+                let text = self.editor.text();
+                p.draft = (!p.scratch || !text.is_empty()).then_some(text);
             }
         }
         self.session_write()?;
@@ -500,6 +519,9 @@ impl Notebook {
             return Ok(());
         }
         self.flush()?;
+        if self.page().is_some_and(|p| p.scratch) {
+            return self.save_scratch();
+        }
         if !self.dirty() {
             return Ok(());
         }
@@ -580,6 +602,76 @@ impl Notebook {
             ..Default::default()
         })
     }
+    fn new_scratch(&mut self) -> R {
+        let mut number = 1;
+        let title = loop {
+            let name = format!("未命名 {number}");
+            if !self.session.pages.iter().any(|p| p.title == name) {
+                break name;
+            }
+            number += 1;
+        };
+        self.open_page(Page {
+            id: crate::store::new_id(),
+            title,
+            pinned: true,
+            scratch: true,
+            ..Default::default()
+        })?;
+        self.toast = None;
+        Ok(())
+    }
+    fn save_scratch(&mut self) -> R {
+        let page = &mut self.session.pages[self.session.active];
+        let body = page.draft.as_deref().unwrap_or_default();
+        let title: String = body
+            .lines()
+            .map(|s| s.trim().trim_start_matches('#').trim())
+            .find(|s| !s.is_empty())
+            .unwrap_or(&page.title)
+            .chars()
+            .take(40)
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        self.store
+            .create_with_id(&page.id, title.trim(), body, &[])?;
+        page.scratch = false;
+        // Keep undo, selection and focus on Ctrl+S. Never attach a newer disk
+        // revision to different text if a writer changed the file after creation.
+        let saved = self.store.load(&page.id);
+        if let Ok(mut note) = saved
+            && note.body == body
+            && !note.deleted
+        {
+            page.title.clone_from(&note.title);
+            note.body = String::new();
+            self.note = Some(note);
+            self.note_eol = Eol::Lf;
+            self.editor
+                .set_path(self.store.document_path(&page.id).ok());
+            page.draft = None;
+        } else {
+            page.draft = None;
+            self.load_current();
+        }
+        self.session_write()?;
+        self.refresh()?;
+        self.cloud.soon();
+        self.notice("已保存到未分类");
+        Ok(())
+    }
+    fn prepare_quit(&mut self) -> R<bool> {
+        self.flush()?;
+        let unsaved = |p: &Page| p.scratch && p.draft.is_some();
+        if !self.page().is_some_and(unsaved) {
+            let Some(i) = self.session.pages.iter().position(unsaved) else {
+                return Ok(true);
+            };
+            self.activate(i)?;
+        }
+        self.panel = Some(Panel::ExitScratch);
+        Ok(false)
+    }
     fn close(&mut self, discard: bool) -> R {
         self.flush()?;
         if let Some(n) = &self.note
@@ -602,6 +694,10 @@ impl Notebook {
     fn request_close(&mut self, i: usize) -> R {
         self.activate(i)?;
         let prompt = match self.page() {
+            Some(p) if p.scratch => {
+                self.flush()?;
+                self.dirty()
+            }
             Some(p) if p.path.is_some() => self.dirty() || (!self.missing && p.plain_text()),
             _ => !self.readonly && self.dirty(),
         };

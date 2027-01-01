@@ -7,6 +7,11 @@ authors.workspace = true
 license.workspace = true
 description = "Local raster image decoding"
 
+# Modified by WNote 2027-01-01. Keep raster previews independent of image editing.
+[features]
+default = ["image-crop"]
+image-crop = []
+
 [dependencies]
 image = { workspace = true }
 

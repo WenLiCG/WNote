@@ -161,7 +161,7 @@ fn now() -> i64 {
         .as_millis() as i64
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     Ulid::new().to_string().to_ascii_lowercase()
 }
 

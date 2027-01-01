@@ -5,6 +5,8 @@ use crate::library;
 use std::io::Write;
 use std::thread::JoinHandle;
 
+mod automatic;
+
 pub(super) enum Operation {
     Merge,
     Copy,
@@ -24,6 +26,7 @@ pub(super) struct Directory {
     first_frame: Option<Duration>,
     focused: bool,
     monitor: Option<Monitor>,
+    automatic: automatic::Automatic,
     job: Option<JoinHandle<R<Completed>>>,
     pub(super) checking: bool,
 }
@@ -74,10 +77,15 @@ pub(super) fn selected_path(settings: &Path) -> R<PathBuf> {
 }
 
 fn remember_path(settings: &Path, root: &Path) -> R {
-    use sha2::{Digest, Sha256};
     let dir = settings.parent().ok_or("找不到配置目录")?;
     let path = root.strip_prefix(dir).unwrap_or(root);
-    let data = serde_json::to_vec(path).map_err(|e| e.to_string())?;
+    write_json(settings, path)
+}
+
+fn write_json(settings: &Path, value: &(impl Serialize + ?Sized)) -> R {
+    use sha2::{Digest, Sha256};
+    let dir = settings.parent().ok_or("找不到配置目录")?;
+    let data = serde_json::to_vec(value).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!(".qinote-{}.partial", ulid::Ulid::new()));
     let mut file = fs::File::create_new(&tmp).map_err(|e| format!("保存目录设置失败，{e}"))?;
     let written = file
@@ -171,6 +179,7 @@ impl Notebook {
             return Err("上一次目录操作尚未结束".into());
         }
         self.flush()?;
+        self.directory.automatic.pause()?;
         self.directory.monitor.take();
         self.directory.first_frame = None;
         self.directory.checking = false;
@@ -270,6 +279,9 @@ impl Notebook {
             m.scan(false)?;
         }
         self.directory.focused = focused;
+        if !cfg!(test) && self.directory.enabled {
+            self.directory.automatic.frame(&self.root, ui);
+        }
         if self.panel.is_some() || self.editor.composing() {
             return Ok(());
         }

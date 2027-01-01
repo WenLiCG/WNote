@@ -26,6 +26,7 @@ impl Notebook {
             Panel::Remove(_) => "移除标签",
             Panel::Trash(_) => "移到回收站",
             Panel::Close if self.page().is_some_and(|p| p.path.is_some()) => "关闭前复制到笔记库？",
+            Panel::ExitScratch => "退出前保存临时页吗？",
             Panel::Close => "保存修改吗？",
             Panel::OpenAs(_) => "选择打开方式",
             Panel::ChangeView(_) => "先保存当前修改？",
@@ -272,6 +273,9 @@ impl Notebook {
                 }
                 if choice(ui, "整库备份", I::Database, "含回收站与附件") {
                     ui.show_file_dialog("backup", FileDialog::open_folder());
+                }
+                if choice(ui, "自动备份", I::FolderOpen, self.automatic_status()) {
+                    self.open_automatic_folder()?;
                 }
                 if choice(ui, "查看本地库", I::HardDrive, "") {
                     reveal(&self.root.join(DB))?;
@@ -575,6 +579,20 @@ impl Notebook {
                 }
                 choice(ui, "取消", I::ArrowLeft, "Esc");
             }
+            Panel::ExitScratch | Panel::Close if self.page().is_some_and(|p| p.scratch) => {
+                caption(ui, &self.page().unwrap().title);
+                let save = choice(ui, "保存", I::Save, "存到未分类");
+                let discard = choice(ui, "不保存", I::Trash, "丢弃此页");
+                choice(ui, "取消", I::ArrowLeft, "Esc");
+                if save || discard {
+                    if save {
+                        self.save()?;
+                    }
+                    self.close(discard)?;
+                    self.quit = matches!(panel, Panel::ExitScratch);
+                }
+            }
+            Panel::ExitScratch => dismiss = true,
             Panel::Close => {
                 if let Some(p) = self.page() {
                     caption(ui, &p.title);
@@ -604,7 +622,7 @@ impl Notebook {
         let width = if menu { 248. } else { 416. };
         let rows = match &panel {
             Panel::Format => 9,
-            Panel::Menu => 8,
+            Panel::Menu => 9,
             Panel::Tag(_) => 4,
             Panel::Note(_) => 7,
             Panel::Switcher => self.session.pages.len().min(10),

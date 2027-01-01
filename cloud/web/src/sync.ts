@@ -21,9 +21,16 @@ export async function request<T>(url:string, method='GET', data?:unknown, csrf?:
     return await (response.headers.get('content-type')?.includes('application/json')?response.json():response.blob())
   }finally{clearTimeout(timeout)}
 }
+export const normalizePairCode=(value:string)=>value.trim().replace(/[ -]/g,'').toUpperCase()
 export async function connect(key?:string) {
+  if(key!==undefined&&key.length<32&&/^[0-9A-F]{10}$/.test(normalizePairCode(key)))
+    throw Error('这是桌面配对码。请先用网页访问密钥登录，再到「设备与配对」核对配对码。')
   const session=await request<Session>('/session',key===undefined?'GET':'POST',key===undefined?undefined:{key})
-  const info=await request<Info>('/libraries/'+session.libraryId+'/info')
+  const info=await request<Info>('/libraries/'+session.libraryId+'/info').catch(e=>{
+    if(key!==undefined&&e instanceof ApiError&&e.status===401)
+      throw Error('密钥已验证，但登录会话未生效。请检查浏览器是否允许本站使用 Cookie，然后重新登录。')
+    throw e
+  })
   validate(info)
   return {session,info}
 }

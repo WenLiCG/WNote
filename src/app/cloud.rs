@@ -13,8 +13,7 @@ use std::{
 
 enum Reply {
     Requested(Pair),
-    Waiting(Pair),
-    Approved(Client),
+    Polled(R<Option<Client>>),
     Synced(online::Round),
 }
 
@@ -22,6 +21,7 @@ pub(super) struct Cloud {
     client: Option<Client>,
     address: String,
     pair: Option<Pair>,
+    copied_until: Option<Instant>,
     approved: Option<Client>,
     job: Option<JoinHandle<R<Reply>>>,
     next: Instant,
@@ -48,6 +48,7 @@ impl Cloud {
             address,
             paused,
             pair: None,
+            copied_until: None,
             approved: None,
             job: None,
             next: Instant::now() + Duration::from_secs(3),
@@ -57,7 +58,9 @@ impl Cloud {
         }
     }
     pub(super) fn badge(&self) -> &str {
-        if self.job.is_some() {
+        if self.pair.is_some() {
+            "待批准"
+        } else if self.job.is_some() {
             "连接中"
         } else if self.error {
             "需处理"
@@ -98,10 +101,70 @@ impl Cloud {
         self.error = false;
         Ok(())
     }
-    fn wait(&mut self, pair: Pair) {
-        self.next = Instant::now() + Duration::from_secs(pair.interval_sec.clamp(1, 60));
-        self.pair = Some(pair);
-        self.status = "等待网页登录并批准配对…".into();
+    fn polled(&mut self, result: R<Option<Client>>) -> R {
+        // A cancelled poll can still finish on the network thread. Its handle
+        // stays occupied until joined, so a new request cannot inherit its reply.
+        let Some(pair) = &self.pair else {
+            return Ok(());
+        };
+        match result {
+            Ok(None) => {
+                self.next = Instant::now() + Duration::from_secs(pair.interval_sec.clamp(1, 60));
+                self.status = "等待网页批准配对…".into();
+            }
+            Ok(Some(client)) => {
+                self.pair = None;
+                self.approved = Some(client);
+                self.status = "设备已获授权，请核对笔记库后再开始同步。".into();
+            }
+            Err(err) if err.starts_with("HTTP 410 ") => {
+                self.pair = None;
+                return Err("配对申请已失效，请重新获取配对码。".into());
+            }
+            Err(err) => return Err(err),
+        }
+        Ok(())
+    }
+    fn pair_controls(&mut self, ui: &mut Ui<'_>) -> R {
+        let Some(pair) = &self.pair else {
+            return Ok(());
+        };
+        let t = colors(ui);
+        ui.row().h(40).w_fill().items_center().children(|ui| {
+            ui.text(&pair.user_code)
+                .text_size(26)
+                .font_semibold()
+                .text_color(t.text);
+            ui.spacer();
+            let copied = self
+                .copied_until
+                .is_some_and(|until| Instant::now() < until);
+            let (label, icon) = if copied {
+                ("已复制配对码", I::Check)
+            } else {
+                ("复制配对码", I::Copy)
+            };
+            if button(ui, label, icon, false) {
+                ui.copy_text(&pair.user_code);
+                let delay = Duration::from_secs(3);
+                self.copied_until = Some(Instant::now() + delay);
+                ui.request_repaint();
+                ui.request_repaint_after(delay);
+            }
+        });
+        ui.row().w_fill().items_center().children(|ui| {
+            if button(ui, "打开网页版", I::ExternalLink, true) {
+                self.browse(None)?;
+            }
+            ui.spacer();
+            if button(ui, "取消配对", I::Close, false) {
+                self.pair = None;
+                self.error = false;
+                self.status = "本机已取消配对，请勿批准原配对码。".into();
+                ui.request_repaint();
+            }
+            Ok(())
+        })
     }
     fn trouble(&mut self, err: String) {
         if self.client.is_some() && (err.starts_with("HTTP 401") || err.starts_with("HTTP 403")) {
@@ -164,16 +227,14 @@ impl Notebook {
             let job = self.cloud.job.take().unwrap();
             let reply = job.join().map_err(|_| "同步线程意外停止")??;
             match reply {
-                Reply::Requested(p) => self.cloud.wait(p),
-                Reply::Waiting(p) if self.cloud.pair.is_some() => self.cloud.wait(p),
-                Reply::Waiting(_) => {}
-                Reply::Approved(c) => {
-                    if self.cloud.pair.take().is_none() {
-                        return Ok(());
-                    }
-                    self.cloud.status = "设备已获授权，请核对笔记库后再开始同步。".into();
-                    self.cloud.approved = Some(c);
-                    if self.panel.is_none() {
+                Reply::Requested(p) => {
+                    self.cloud.copied_until = None;
+                    self.cloud.pair = Some(p);
+                    self.cloud.polled(Ok(None))?;
+                }
+                Reply::Polled(result) => {
+                    self.cloud.polled(result)?;
+                    if self.cloud.approved.is_some() && self.panel.is_none() {
                         self.notice("配对已获批准，请在在线同步中确认启用");
                     }
                 }
@@ -208,10 +269,8 @@ impl Notebook {
                 return Err("配对码已过期，请重新申请。".into());
             }
             let origin = self.cloud.address.clone();
-            self.cloud.start(move || match remote::poll(&origin, &p)? {
-                Some(c) => Ok(Reply::Approved(c)),
-                None => Ok(Reply::Waiting(p)),
-            })?;
+            self.cloud
+                .start(move || Ok(Reply::Polled(remote::poll(&origin, &p))))?;
         } else if !self.cloud.paused
             && !self.directory.checking
             && self.cloud.approved.is_none()
@@ -310,21 +369,14 @@ impl Notebook {
             {
                 c.browse(Some(&n.id))?;
             }
-        } else if let Some(p) = c.pair.as_ref() {
-            caption(ui, "打开网页，在设备管理中核对并批准下方配对码");
-            ui.text(&p.user_code)
-                .text_size(26)
-                .font_semibold()
-                .text_color(t.text);
-            if button(ui, "打开网页版", I::ExternalLink, true) {
-                c.browse(None)?;
-            }
-            if !c.syncing() && button(ui, "取消配对", I::Close, false) {
-                c.pair = None;
-                c.status.clear();
-            }
+        } else if c.pair.is_some() {
+            caption(ui, "请用部署时设置的网页访问密钥（OWNER_KEY）登录。");
+            caption(ui, "登录后，在「设备与配对」中核对并批准下方配对码。");
+            c.pair_controls(ui)?;
         } else if c.job.is_some() {
-            caption(ui, "正在连接服务…");
+            if c.status.is_empty() {
+                caption(ui, "正在连接服务…");
+            }
         } else {
             caption(ui, "填写自己部署的 WNote 网页地址");
             let enter = ui
@@ -345,3 +397,6 @@ impl Notebook {
         Ok(keep)
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,3 +1,4 @@
+//! Modified by WNote 2027-01-01. Optional crop pointer handlers.
 //! 鼠标：点击定位、多击选词选段、拖选、滚轮、滚动条、表格滚动条、中键自动滚动、链接与勾选框。
 
 use std::time::{Duration, Instant};
@@ -182,6 +183,7 @@ impl DocEditor {
         }
         self.want_focus = true;
         self.ime.forget();
+        #[cfg(feature = "image-crop")]
         if self.crop_down(cx, cy) {
             return;
         }
@@ -227,7 +229,7 @@ impl DocEditor {
         self.caret.poke();
     }
 
-    fn drag_to(&mut self, px: f32, py: f32, cx: f32, cy: f32) -> bool {
+    fn drag_to(&mut self, px: f32, py: f32, cx: f32, _cy: f32) -> bool {
         if let Some((y0, from)) = self.bar.drag {
             self.scroll_y = from + (py - y0) * Bar::drag_ratio(self.area, self.bar.content);
             self.visual += 1;
@@ -241,7 +243,8 @@ impl DocEditor {
             );
             return true;
         }
-        if self.crop_move(cx, cy) {
+        #[cfg(feature = "image-crop")]
+        if self.crop_move(cx, _cy) {
             return true;
         }
         let ((x0, y0), moved) = self.drag_from;
@@ -272,7 +275,10 @@ impl DocEditor {
         self.drag_anchor = None;
         dirty |= self.bar.drag.take().is_some();
         dirty |= std::mem::take(&mut self.engine.dragging);
-        dirty |= self.crop_up();
+        #[cfg(feature = "image-crop")]
+        {
+            dirty |= self.crop_up();
+        }
         dirty
     }
 

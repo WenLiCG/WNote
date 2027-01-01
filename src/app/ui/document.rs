@@ -144,7 +144,7 @@ impl Notebook {
                 Close(index) => *action = Some(Action::Close(index)),
                 Context(index) => self.panel = Some(Panel::TabActions(index)),
                 Move(from, to) => *action = Some(Action::Move(from, to)),
-                New => self.compose(),
+                New => *action = Some(Action::Scratch),
                 List => self.panel = Some(Panel::Switcher),
                 Back => *action = Some(Action::Navigate(true)),
                 Forward => *action = Some(Action::Navigate(false)),
@@ -470,6 +470,8 @@ impl Notebook {
                     "就绪"
                 } else if self.readonly {
                     "只读"
+                } else if self.page().is_some_and(|p| p.scratch) {
+                    "临时页 · 保存到未分类"
                 } else if self.editor.dirty() {
                     "正在编辑"
                 } else if self.dirty() {

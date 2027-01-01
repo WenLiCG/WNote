@@ -40,6 +40,13 @@ WNote 从 0.2 起的窗口布局、标签页与状态栏参考 [Winc 0.4.0 的�
 - `crates/antheia-view/src/view.rs` 和 `vendor/cpui/cpui/src/{input,app/view}.rs` 保持同一帧中输入、粘贴和编辑快捷键的顺序。Ctrl+F 移交焦点前先处理正文输入，后续查找词交给查找框。
 - `crates/antheia-engine/src/selection.rs` 和 `crates/antheia-view/src/view.rs` 按可见文字段批量绘制查找高亮，避免逐个命中重复计算整段选区。查找条的选区预填、计数和双向导航参考 [Quiet MD](https://github.com/s1dashu/quiet-md/blob/2ee19b333c3fb1d7f69876f74d6823eafbe85c14/src/editor/find.rs) 的交互，由 WNote 用 CPUI 独立实现，未引入 Quiet 的代码或依赖。
 
+### WNote 的修改 · 2027-01-01
+
+以下路径相对于 `third_party/antheia/`。改动处以 `Modified by WNote` 标识。
+
+- `crates/antheia-view` 和 `crates/antheia-media` 在各自的 `Cargo.toml` 与 `src/lib.rs` 添加默认开启的 `image-crop` 功能。前者的 `src/{editor,keys,mouse,view}.rs` 同步控制裁剪状态、输入和绘制。上游裁剪实现保留。WNote 没有裁剪命令，根项目关闭该默认功能，避免链接裁剪另存调用的通用图像编码器。PNG、JPEG、GIF、WebP、BMP 预览及 CPUI 的剪贴板 PNG 编码保持可用。
+- 桌面宿主 `src/editor.rs` 使用 Antheia 现有的 `body_width = 1.0`，正文随编辑区宽度换行，沿用组件左右内距。
+
 ## 发行包中的许可材料
 
 - `packages.tsv` 按包名和版本列出 Windows x64 GNU 目标默认功能的 Cargo 普通依赖，保留清单的许可表达式和对应文档位置。此范围包含普通依赖边引入的过程宏，排除仅用于构建、测试或其他平台的依赖。它描述依赖关系，不能证明链接器最终保留了哪些函数。

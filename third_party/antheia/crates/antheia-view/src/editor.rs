@@ -1,3 +1,4 @@
+//! Modified by WNote 2027-01-01. Keep crop state optional.
 //! [`DocEditor`]：持有一篇文档的引擎，以及视口、光标动画、指针等视图状态。
 
 use std::cell::RefCell;
@@ -82,6 +83,7 @@ pub struct DocEditor {
     /// 键入辅助（自动配对、智能标点）。
     pub typing: antheia_engine::Typing,
     /// 图片裁剪中。
+    #[cfg(feature = "image-crop")]
     pub(crate) crop: Option<crate::crop::Crop>,
     /// 正在拖动的表格滚动条。
     pub(crate) table_drag: Option<crate::pointer::TableDrag>,
@@ -151,6 +153,7 @@ impl DocEditor {
                 auto_pair: true,
                 smart_punct: false,
             },
+            #[cfg(feature = "image-crop")]
             crop: None,
             table_drag: None,
             table_hover: None,
@@ -166,6 +169,11 @@ impl DocEditor {
             painted: None,
             caret_drawn: None,
         }
+    }
+
+    #[cfg(not(feature = "image-crop"))]
+    pub fn cropping(&self) -> bool {
+        false
     }
 
     /// 让编辑器在下一帧获得焦点。

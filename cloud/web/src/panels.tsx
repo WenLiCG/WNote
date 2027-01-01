@@ -2,7 +2,7 @@ import {useCallback,useEffect,useMemo,useRef,useState,type ReactNode} from 'reac
 import {Check, Copy, Download, Monitor, RefreshCw, RotateCcw, Trash2, X} from 'lucide-react'
 import {diffLines} from 'diff'
 import {copyTitle,download,id,paths,stamp,type Entry,type Mirror,type Pending,type Restore,type Tag,type Version} from './model'
-import {reason,request,type Client} from './sync'
+import {normalizePairCode,reason,request,type Client} from './sync'
 
 type Base={client:Client;m:Mirror;close:()=>void;warn:(e:unknown)=>void}
 const date=(n:number)=>new Date(n).toLocaleString('zh-CN',{hour12:false})
@@ -47,17 +47,22 @@ type Device={id:string;name:string;status:'active'|'revoked'}
 type Pair={pairId:string;name:string;userCode:string;expiresAt:number}
 export function Devices({client,close,warn}:Base){
   const [requests,pending]=useState<Pair[]>([])
+  const [code,filter]=useState('')
+  const matches=code?requests.filter(p=>p.userCode===code):requests
+  const latest=useRef(0)
   const [devices,setDevices]=useState<Device[]>([])
   const [message,hint]=useState('')
   const [error,fail]=useState('')
   const [busy,setBusy]=useState(false)
   const refresh=useCallback(async()=>{
+    const current=++latest.current
     try{
       const [newPairs,known]=await Promise.all([
         request<{pending:Pair[]}>('/pair/pending'),client.api<{devices:Device[]}>('/devices')
       ])
+      if(current!==latest.current)return
       pending(newPairs.pending);setDevices(known.devices);fail('')
-    }catch(e){fail(reason(e))}
+    }catch(e){if(current===latest.current)fail(reason(e))}
   },[client])
   useEffect(()=>{
     void refresh()
@@ -70,6 +75,7 @@ export function Devices({client,close,warn}:Base){
     try{
       await request('/pair/approve','POST',{userCode:pair.userCode,libraryId:client.info.libraryId},client.session?.csrf)
       hint('已批准 '+pair.name+'，请返回桌面端完成配对。')
+      filter('')
       await refresh()
     }finally{setBusy(false)}
   }
@@ -82,7 +88,15 @@ export function Devices({client,close,warn}:Base){
     <label>同步服务器<input readOnly value={location.origin} onFocus={e=>e.target.select()}/></label>
     <div className="row"><h3>待批准的设备</h3><button title="刷新" className="icon" onClick={()=>void refresh()}><RefreshCw/></button></div>
     {error?<p role="alert">{error}</p>:!requests.length&&<p className="muted">在桌面端填入上方地址并申请配对，然后在这里核对设备名和配对码。</p>}
-    {requests.map(p=><div key={p.pairId} className="device row"><Monitor/><div><strong>{p.name}</strong><div className="code">{p.userCode}</div>
+    {!!requests.length&&<label>按配对码查找（可选）
+      <input autoComplete="off" placeholder="粘贴桌面显示的 10 位配对码" value={code} onChange={e=>{
+        const value=normalizePairCode(e.currentTarget.value)
+        if(/^[0-9A-F]{0,10}$/.test(value))filter(value)
+        else warn(Error('这里只能填写桌面显示的 10 位配对码。'))
+      }}/>
+    </label>}
+    {!!requests.length&&!matches.length&&<p className="muted">{code.length<10?'请输入完整的 10 位配对码。':'没有匹配的申请，请核对配对码或刷新列表。'}</p>}
+    {matches.map(p=><div key={p.pairId} className="device row"><Monitor/><div><strong>{p.name}</strong><div className="code">{p.userCode}</div>
       <small>有效至 {date(p.expiresAt)}</small></div><button className="primary" disabled={busy} onClick={()=>approve(p).catch(warn)}>批准配对</button></div>)}
     {message&&<p role="status">{message}</p>}
     <h3>已配对设备</h3>

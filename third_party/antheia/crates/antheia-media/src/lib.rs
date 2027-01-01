@@ -1,5 +1,7 @@
 //! Modified by QiNote 2026-12-30. No URL fetching, SVG or shell handlers.
 
+// Modified by WNote 2027-01-01. Keep the crop encoder optional.
+#[cfg(feature = "image-crop")]
 pub mod crop;
 mod decode;
 pub use decode::{Decoded, decode_bytes};

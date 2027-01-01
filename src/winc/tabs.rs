@@ -215,7 +215,7 @@ impl Strip {
                         ui.tooltip(&r, tab.hint);
                     }
                 });
-                if glyph_button(ui, I::Plus, "新建笔记  Ctrl+N", false, BUTTON).clicked() {
+                if glyph_button(ui, I::Plus, "新建临时页  Ctrl+T", false, BUTTON).clicked() {
                     action = Some(Intent::New);
                 }
                 if overflow

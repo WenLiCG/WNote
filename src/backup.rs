@@ -8,7 +8,22 @@ use std::path::Path;
 
 use crate::{files, store::Store};
 
+pub(crate) mod automatic;
+
 pub fn backup(store: &Store, root: &Path, dest: &Path) -> Result<(), String> {
+    publish(root, dest, |temp| {
+        store.backup(&temp.join("library.sqlite"))?;
+        snapshot(store, root, temp).map(Some)
+    })
+    .map(|_| ())
+}
+
+// A skipped automatic backup discards only this private staging directory.
+fn publish<T>(
+    root: &Path,
+    dest: &Path,
+    prepare: impl FnOnce(&Path) -> Result<Option<T>, String>,
+) -> Result<Option<T>, String> {
     files::local(root)?;
     files::local(dest)?;
     files::regular(root, true)?;
@@ -17,18 +32,22 @@ pub fn backup(store: &Store, root: &Path, dest: &Path) -> Result<(), String> {
     }
     let temp = dest.with_file_name(format!(".qinote-{}.partial", ulid::Ulid::new()));
     fs::create_dir(&temp).map_err(|e| format!("无法创建临时备份目录（{e}）"))?;
-    let result = snapshot(store, root, &temp)
-        .and_then(|_| files::move_new(&temp, dest).map_err(|e| format!("无法完成备份（{e}）")));
-    if let Err(reason) = result {
-        if let Err(e) = fs::remove_dir_all(&temp) {
-            return Err(format!(
-                "{reason}。未能清理临时备份 {}（{e}）",
-                temp.display()
-            ));
+    let result = prepare(&temp).and_then(|value| {
+        if value.is_some() {
+            files::move_new(&temp, dest).map_err(|e| format!("无法完成备份（{e}）"))?;
         }
-        return Err(reason);
+        Ok(value)
+    });
+    if !matches!(result, Ok(Some(_)))
+        && let Err(e) = fs::remove_dir_all(&temp)
+    {
+        let reason = result.err().unwrap_or_default();
+        return Err(format!(
+            "{reason} 未能清理临时备份 {}（{e}）",
+            temp.display()
+        ));
     }
-    Ok(())
+    result
 }
 
 fn checksum(path: &Path) -> Result<String, String> {
@@ -37,18 +56,16 @@ fn checksum(path: &Path) -> Result<String, String> {
 
 /// Accept only the legacy flat layout and the one-level note ID layout.
 /// Every child is checked before descending, even for unreferenced assets.
-fn copy_assets(
+fn visit_assets(
     root: &Path,
-    dest: &Path,
     owner: Option<&str>,
-    hashes: &mut BTreeMap<String, String>,
+    visit: &mut impl FnMut(&Path, &str, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let source = if let Some(id) = owner {
         files::asset_dir(root, id)?
     } else {
         root.join("assets")
     };
-    fs::create_dir(dest).map_err(|e| e.to_string())?;
     if !files::present(&source)? {
         return Ok(());
     }
@@ -60,7 +77,6 @@ fn copy_assets(
             .into_string()
             .map_err(|_| "附件名称编码有误")?;
         let path = entry.path();
-        let copy = dest.join(&name);
         if entry.file_type().map_err(|e| e.to_string())?.is_dir() {
             if owner.is_some() {
                 return Err(format!("发现多余的附件子目录，{}", path.display()));
@@ -71,7 +87,8 @@ fn copy_assets(
                 files::regular(&path, true)?;
                 continue;
             }
-            copy_assets(root, &copy, Some(&name), hashes)?;
+            visit(&path, &name, true)?;
+            visit_assets(root, Some(&name), visit)?;
             continue;
         }
         files::regular(&path, false)?;
@@ -80,8 +97,26 @@ fn copy_assets(
         {
             continue;
         }
+        let key = match owner {
+            Some(id) => format!("{id}/{name}"),
+            None => name,
+        };
+        visit(&path, &key, false)?;
+    }
+    Ok(())
+}
+
+fn copy_assets(root: &Path, dest: &Path) -> Result<BTreeMap<String, String>, String> {
+    fs::create_dir(dest).map_err(|e| e.to_string())?;
+    let mut hashes = BTreeMap::new();
+    visit_assets(root, None, &mut |path, key, directory| {
+        let copy = dest.join(key);
+        if directory {
+            return fs::create_dir(copy).map_err(|e| e.to_string());
+        }
+        let name = key.rsplit('/').next().unwrap_or(key);
         let mut out = File::create_new(&copy).map_err(|e| e.to_string())?;
-        let digest = files::transfer(files::open_managed(&path)?, &mut out)
+        let digest = files::transfer(files::open_managed(path)?, &mut out)
             .map_err(|e| format!("复制附件 {name} 失败（{e}）"))?;
         out.sync_all().map_err(|e| e.to_string())?;
         drop(out);
@@ -90,18 +125,14 @@ fn copy_assets(
         if (managed && !stem.eq_ignore_ascii_case(&digest)) || checksum(&copy)? != digest {
             return Err(format!("附件内容校验失败（{name}）"));
         }
-        let key = match owner {
-            Some(id) => format!("{id}/{name}"),
-            None => name,
-        };
-        hashes.insert(key, digest);
-    }
-    Ok(())
+        hashes.insert(key.to_owned(), digest);
+        Ok(())
+    })?;
+    Ok(hashes)
 }
 
 fn snapshot(store: &Store, root: &Path, temp: &Path) -> Result<(), String> {
     let db = temp.join("library.sqlite");
-    store.backup(&db)?;
     store.backup_documents(temp)?;
     let mut references = BTreeSet::new();
     let snapshot = Store::open_reader(&db)?;
@@ -111,8 +142,7 @@ fn snapshot(store: &Store, root: &Path, temp: &Path) -> Result<(), String> {
 
     // Attachments are published before their links. Preserve unlinked files too, but never
     // copy through reparse points, reach outside the library, or include session contents.
-    let mut hashes = BTreeMap::new();
-    copy_assets(root, &temp.join("assets"), None, &mut hashes)?;
+    let hashes = copy_assets(root, &temp.join("assets"))?;
     let linked = crate::library::copy_linked_files(&snapshot, root, temp)?;
     drop(snapshot);
     for href in references {

@@ -66,6 +66,7 @@ fn reveal(path: &Path) -> R {
     Ok(())
 }
 enum Action {
+    Scratch,
     FindStep(bool),
     Batch(Batch, Vec<String>),
     Open(String, bool),
@@ -80,6 +81,7 @@ enum Action {
 impl Notebook {
     fn perform(&mut self, a: Action) -> R {
         match a {
+            Action::Scratch => self.new_scratch(),
             Action::FindStep(back) => {
                 self.step_find(back);
                 Ok(())
@@ -96,6 +98,9 @@ impl Notebook {
                 if !insert {
                     self.queue.extend(paths);
                     return self.advance_queue();
+                }
+                if self.page().is_some_and(|p| p.scratch) {
+                    return Err("请先按 Ctrl+S 保存临时页，再拖入图片或附件。".into());
                 }
                 let note = self
                     .note
@@ -144,9 +149,14 @@ impl Notebook {
         if self.readonly {
             return Ok(());
         }
-        if let Some(note) = &self.note
-            && let Some(im) = ui.clipboard_image()
-        {
+        if let Some(im) = ui.clipboard_image() {
+            if self.page().is_some_and(|p| p.scratch) {
+                return Err("请先按 Ctrl+S 保存临时页，再粘贴图片。".into());
+            }
+            let Some(note) = &self.note else {
+                self.editor.paste();
+                return Ok(());
+            };
             let link = files::paste_png(&self.root, &note.id, &im.into_png())?;
             self.editor.insert(&format!("\n{link}\n"));
         } else {
@@ -254,6 +264,7 @@ impl Notebook {
                             self.panel = Some(Panel::HexJump);
                         }
                         'n' => self.compose(),
+                        't' => action = Some(Action::Scratch),
                         'f' if self.supports_outline() && ui.input().preedit.is_empty() => {
                             self.open_find();
                         }
@@ -329,8 +340,11 @@ impl Notebook {
         // CPUI calls App::update on platform wakes, not after every UI action.
         // A menu/keyboard quit must be returned in the frame that received it.
         if std::mem::take(&mut self.quit) {
-            self.flush()?;
-            ui.quit();
+            if self.prepare_quit()? {
+                ui.quit();
+            } else {
+                ui.request_repaint();
+            }
         } else if !self.busy() && !matches!(self.panel, Some(Panel::Error(_))) {
             self.autosave(ui)?;
         }
@@ -366,8 +380,9 @@ impl cpui::App for Notebook {
                 app.focus_window(cpui::Window::MAIN);
                 return;
             }
-            match self.flush() {
-                Ok(()) => app.quit(),
+            match self.prepare_quit() {
+                Ok(true) => app.quit(),
+                Ok(false) => app.focus_window(cpui::Window::MAIN),
                 Err(e) => {
                     self.fail(e);
                     app.focus_window(cpui::Window::MAIN);

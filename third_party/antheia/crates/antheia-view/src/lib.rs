@@ -10,6 +10,8 @@ pub mod api;
 mod blocks;
 pub use blocks::Stats;
 pub mod caret;
+// Modified by WNote 2027-01-01. Optional crop interaction.
+#[cfg(feature = "image-crop")]
 pub mod crop;
 pub mod editor;
 pub mod fonts;

@@ -1,3 +1,4 @@
+//! Modified by WNote 2027-01-01. Optional crop overlay.
 //! Modified by WNote 2026-12-31. Preserve input order and batch visible search highlights.
 //! 超过 500 行：DocEditor 的绘制、鼠标交互与视图更新共用完整帧布局数据。
 //! 在绘制时把可见块画到帧上。光标、选区和输入法候选窗读同一份排版结果。
@@ -120,7 +121,7 @@ impl DocEditor {
         if let Some((rev, scroll, area)) = self.painted
             && rev == self.revision
             && area == self.area
-            && self.crop.is_none()
+            && !self.cropping()
         {
             let dy = self.scroll_y - scroll;
             let fixed = self.fixed_rects();
@@ -429,6 +430,7 @@ impl DocEditor {
                 }
             }
         }
+        #[cfg(feature = "image-crop")]
         self.paint_crop(frame, clip);
         // 光标：2px、强调色、圆头；缓动追上目标，停下后呼吸；有选区或在组字时不画。
         if self.focused

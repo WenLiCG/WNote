@@ -1,11 +1,11 @@
 [package]
 name = "wnote"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 publish = false
 
 [dependencies]
-antheia-view = { path = "third_party/antheia/crates/antheia-view" }
+antheia-view = { path = "third_party/antheia/crates/antheia-view", default-features = false }
 antheia-engine = { path = "third_party/antheia/crates/antheia-engine" }
 antheia-theme = { path = "third_party/antheia/crates/antheia-theme" }
 antheia-io = { path = "third_party/antheia/crates/antheia-io" }
@@ -31,7 +31,27 @@ windows-sys = { version = "0.61", features = [
 debug = 0
 
 [profile.release]
-opt-level = 2
+opt-level = "z"
 strip = true
-lto = "thin"
-codegen-units = 4
+lto = "fat"
+codegen-units = 1
+
+# Keep the per-keystroke parser, layout and pixel loops optimized for speed.
+[profile.release.package.antheia-engine]
+opt-level = 2
+[profile.release.package.antheia-md]
+opt-level = 2
+[profile.release.package.antheia-text]
+opt-level = 2
+[profile.release.package.antheia-typeset]
+opt-level = 2
+[profile.release.package.cpui-render]
+opt-level = 2
+[profile.release.package.ropey]
+opt-level = 2
+[profile.release.package.str_indices]
+opt-level = 2
+[profile.release.package.memchr]
+opt-level = 2
+[profile.release.package.pulldown-cmark]
+opt-level = 2

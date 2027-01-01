@@ -6,10 +6,15 @@ authors.workspace = true
 license.workspace = true
 description = "视图：把 antheia-engine 的排版结果画到 cpui 的自绘区域上，并把键盘、鼠标、输入法接回引擎。"
 
+# Modified by WNote 2027-01-01. Hosts without a crop command can omit its UI and encoders.
+[features]
+default = ["image-crop"]
+image-crop = ["antheia-media/image-crop"]
+
 [dependencies]
 cpui = { workspace = true }
 antheia-engine = { path = "../antheia-engine" }
-antheia-media = { path = "../antheia-media" }
+antheia-media = { path = "../antheia-media", default-features = false }
 antheia-md = { path = "../antheia-md" }
 antheia-theme = { path = "../antheia-theme" }
 image = { workspace = true }

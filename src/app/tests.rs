@@ -1,4 +1,5 @@
 use super::*;
+mod scratch;
 
 #[test]
 fn stale_or_failed_search_cannot_enable_actions_on_previous_results() {
@@ -29,14 +30,14 @@ fn stale_or_failed_search_cannot_enable_actions_on_previous_results() {
     assert!(search.hits.is_none());
 }
 
-struct Sandbox(PathBuf);
+pub(super) struct Sandbox(PathBuf);
 impl Sandbox {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let root = env::temp_dir().join(format!("qinote-qa-{}", ulid::Ulid::new()));
         fs::create_dir(&root).unwrap();
         Self(root)
     }
-    fn open(&self) -> Notebook {
+    pub(super) fn open(&self) -> Notebook {
         Notebook::open(self.0.clone(), Platform::default()).unwrap()
     }
 }
@@ -133,7 +134,7 @@ fn do_not_persist_preedit() -> R {
     assert!(text.contains("中文") && !text.contains("zhongwen"));
     Ok(())
 }
-fn snapshot(target: &cpui::Offscreen, name: &str) {
+pub(super) fn snapshot(target: &cpui::Offscreen, name: &str) {
     let Some(dir) = env::var_os("WNOTE_QA") else {
         return;
     };
@@ -401,7 +402,7 @@ fn keyboard_and_menu_exit_flush_in_same_frame() {
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
     snapshot(&target, "menu.png");
-    ctx.input.pointer = Some((147., 276.));
+    ctx.input.pointer = Some((147., 306.));
     for _ in 0..3 {
         ctx.frame(&mut target, &mut nb);
     }
@@ -643,7 +644,7 @@ fn window_controls_theme_and_outline() {
     shortcut(&mut ctx, &mut target, &mut nb, "escape");
     click(&mut ctx, &mut target, &mut nb, 275., 26.);
     assert!(matches!(nb.panel, Some(Panel::Menu)));
-    click(&mut ctx, &mut target, &mut nb, 147., 216.);
+    click(&mut ctx, &mut target, &mut nb, 147., 246.);
     assert_eq!(nb.session.workspace.mode, crate::winc::Mode::Dark);
     click(&mut ctx, &mut target, &mut nb, 1132., 62.);
     assert!(nb.session.workspace.outline_open);

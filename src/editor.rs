@@ -42,6 +42,9 @@ macro_rules! commands {
 impl Editor {
     pub fn new(text: &str, path: Option<PathBuf>) -> Self {
         let mut doc = DocEditor::new(text, path);
+        // Fill the pane between Antheia's normal gutters. Wrapping, hit testing
+        // and the IME caret then share a fixed left edge as sidebars toggle.
+        doc.body_width = 1.0;
         // Otherwise Antheia interprets Ctrl+Shift+B as a request to bold the selection.
         doc.passthrough.push(cpui::Shortcut::command('b').shift());
         Self {
@@ -49,6 +52,11 @@ impl Editor {
             doc,
             appearance: None,
         }
+    }
+
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.doc.engine.set_doc_path(path.clone());
+        self.doc.path = path;
     }
 
     pub fn set_appearance(&mut self, dark: bool) {
@@ -192,6 +200,115 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Pane {
+        editor: Editor,
+        left: f32,
+        right: f32,
+        area: Rect,
+    }
+
+    impl cpui::App for Pane {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            ui.row()
+                .fill()
+                .pl(self.left)
+                .pr(self.right)
+                .children(|ui| self.area = self.editor.show(ui, false));
+        }
+
+        fn paint(&mut self, _: u32, frame: &mut Frame<'_>, rect: Rect) {
+            self.editor.paint(frame, rect);
+        }
+    }
+
+    #[test]
+    fn left_gutter_tracks_the_pane_for_typing_and_pointer_hits() {
+        let mut pane = Pane {
+            editor: Editor::new("中文测试", None),
+            left: 0.,
+            right: 0.,
+            area: Rect::default(),
+        };
+        let mut ctx = cpui::Context::new(crate::winc::theme(false));
+        for (left, right, size, scale, source) in [
+            (0., 0., 16., 1., false),
+            (280., 0., 12., 1., false),
+            (280., 280., 28., 1.5, true),
+            (0., 280., 16., 1.5, false),
+        ] {
+            let mut target =
+                cpui::Offscreen::with_fonts(1320., 300., scale, &fonts().font_set()).unwrap();
+            pane.left = left;
+            pane.right = right;
+            pane.editor.set_font_size(size);
+            pane.editor.set_source_mode(source);
+            pane.editor.restore(0, 0, 0.);
+            pane.editor.focus();
+            for _ in 0..3 {
+                ctx.frame(&mut target, &mut pane);
+            }
+            let caret = ctx.frame(&mut target, &mut pane).ime_area.unwrap();
+            assert!((pane.area.x - left).abs() <= 1.);
+            assert!((pane.area.w - (1320. - left - right)).abs() <= 1.);
+            let layout = pane.editor.doc.engine.laid().unwrap();
+            let x0 = layout.point_of(0).unwrap().0;
+            let x1 = layout.point_of("中".len()).unwrap().0;
+            let gutter = caret.x - pane.area.x - x0;
+            assert!((gutter - antheia_view::editor::PAD_X).abs() <= 1.);
+            ctx.input.pointer = Some((caret.x + x1 - x0, caret.y + caret.h / 2.));
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            ctx.frame(&mut target, &mut pane);
+            ctx.input.down = false;
+            ctx.input.released = true;
+            ctx.frame(&mut target, &mut pane);
+            assert_eq!(pane.editor.position().1, "中".len());
+            assert!(!pane.editor.dirty());
+        }
+    }
+
+    #[test]
+    fn clipboard_png_and_all_preview_formats_reach_the_editor() {
+        use std::time::{Duration, Instant};
+        struct Picture(PathBuf);
+        impl Drop for Picture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let mut target = cpui::Offscreen::with_fonts(1024., 300., 1., &fonts().font_set()).unwrap();
+        for ext in ["png", "jpg", "gif", "webp", "bmp"] {
+            let name = format!("wnote-preview-{}.{ext}", ulid::Ulid::new());
+            let pic = Picture(std::env::temp_dir().join(&name));
+            if ext == "png" {
+                let bitmap = cpui::Bitmap::from_rgba(48, 24, vec![255; 48 * 24 * 4]).unwrap();
+                let clip = cpui::ClipboardImage::from_bitmap(&bitmap).unwrap();
+                std::fs::write(&pic.0, clip.into_png()).unwrap();
+            } else {
+                image::DynamicImage::new_rgb8(48, 24).save(&pic.0).unwrap();
+            }
+            let mut pane = Pane {
+                editor: Editor::new(&format!("![图]({name})"), Some(pic.0.with_extension("md"))),
+                left: 0.,
+                right: 0.,
+                area: Rect::default(),
+            };
+            pane.editor.set_readonly(true);
+            let mut ctx = cpui::Context::new(crate::winc::theme(false));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while pane.editor.doc.engine.image_pixels(&pic.0).is_none() {
+                ctx.frame(&mut target, &mut pane);
+                assert!(!pane.editor.doc.engine.image_failed(&pic.0), "{ext}");
+                assert!(Instant::now() < deadline, "{ext} preview timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            ctx.frame(&mut target, &mut pane);
+            assert_eq!(pane.editor.doc.engine.image_pixels(&pic.0), Some((48, 24)));
+            assert!(!pane.editor.dirty());
+        }
+    }
 
     #[test]
     fn ime_cancel_restores_selection_and_redo_commit_becomes_one_step() {

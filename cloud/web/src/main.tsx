@@ -29,14 +29,15 @@ function Login({start,initial}:{start:(c:Client)=>void;initial:string}) {
       else localStorage.removeItem(pointer)
       start(new Client(info,session))
     }catch(e){
-      setMessage(e instanceof ApiError&&e.status===401?'密钥不正确，请重新输入':reason(e))
+      setMessage(e instanceof ApiError&&e.status===401?'网页访问密钥不正确，请核对部署时设置的 OWNER_KEY。':reason(e))
     }finally{setBusy(false)}
   }
   return <main className="login">
     <form onSubmit={e=>{e.preventDefault();void enter(String(new FormData(e.currentTarget).get('key')||''))}}>
       <div className="brand"><img src="/icon-192.png" alt=""/> WNote</div>
       <h1>打开我的笔记库</h1>
-      <label htmlFor="key">访问密钥</label>
+      {location.hash==='#devices'&&<p>请使用部署时设置的访问密钥（OWNER_KEY）登录。登录后再核对桌面显示的 10 位配对码。</p>}
+      <label htmlFor="key">网页访问密钥</label>
       <input id="key" type="password" placeholder="输入部署时设置的密钥" name="key" required autoFocus autoComplete="current-password"/>
       <label className="row"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)}/>允许在本机离线打开</label>
       <button className="primary" disabled={busy}>{busy?'正在连接…':'登录'}<ArrowRight/></button>
