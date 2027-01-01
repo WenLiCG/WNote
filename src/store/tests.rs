@@ -6,6 +6,17 @@ fn memory() -> Store {
 }
 
 #[test]
+fn search_folds_title_and_body_before_and_after_caching() -> Result<()> {
+    let db = memory();
+    let id = db.create("WNote 测试", "Über GitHub %", &[])?;
+    for q in ["wnOTE", "üBER", "GITHUB %", "WNote"] {
+        assert_eq!(db.search(q)?, [id.as_str()]);
+    }
+    assert!(db.search("试über")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn search_streams_beyond_the_text_cache_and_never_crosses_field_boundaries() -> Result<()> {
     let store = memory();
     let id = store.create("标题", "正文", &[])?;
@@ -118,7 +129,7 @@ fn benchmark_library() -> Result<()> {
     let text = "## 设备点检 & 巡检\n\n检查开关，记录结果和 **温度**。\n\n".repeat(16384);
     sample("scan_plain_markdown", |_| {
         let mut assets = BTreeSet::new();
-        crate::files::links(black_box(&text), &mut assets);
+        crate::files::links(black_box(&text), &mut assets).unwrap();
         assert!(assets.is_empty());
     });
     let d = Sandbox::new();

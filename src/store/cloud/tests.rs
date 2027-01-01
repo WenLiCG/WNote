@@ -45,6 +45,201 @@ fn queue(store: &Store) -> Result<Vec<(String, String)>> {
         .sql()
 }
 
+fn tree_event(store: &Store, tree: &Tree, rev: u64) -> Result<()> {
+    store
+        .library
+        .execute(
+            "INSERT OR REPLACE INTO cloud_inbox VALUES('tags',?1,?1,?2,0)",
+            params![rev, encode(tree)?],
+        )
+        .sql()?;
+    Ok(())
+}
+
+#[test]
+fn draft_follows_a_remote_rename_and_move_but_blocks_deleting_its_tag() -> Result<()> {
+    let store = enabled_store()?;
+    let id = new_id();
+    let mut tree = Tree::new();
+    tree.insert(
+        id.clone(),
+        Node {
+            id: id.clone(),
+            name: "旧名".into(),
+            parent_id: None,
+        },
+    );
+    tree_event(&store, &tree, 1)?;
+    store.apply_sync(round())?;
+    let note = store.create("本机", "正文", &[])?;
+    let mut draft = store.load(&note)?;
+    draft.tags = vec!["旧名".into()];
+    draft.body = "仅本机".into();
+    store.draft(&draft)?;
+    let parent = new_id();
+    tree.insert(
+        parent.clone(),
+        Node {
+            id: parent.clone(),
+            name: "工作".into(),
+            parent_id: None,
+        },
+    );
+    tree.insert(
+        id.clone(),
+        Node {
+            id: id.clone(),
+            name: "新名".into(),
+            parent_id: Some(parent),
+        },
+    );
+    tree_event(&store, &tree, 2)?;
+    store.apply_sync(round())?;
+    assert_eq!(store.load(&note)?.tags, ["工作/新名"]);
+    tree.remove(&id);
+    tree_event(&store, &tree, 3)?;
+    assert!(store.apply_sync(round()).is_err());
+    assert_eq!(store.load(&note)?.tags, ["工作/新名"]);
+    assert_eq!(store.load(&note)?.body, "仅本机");
+    assert_eq!(revision(&store.library, TREE)?, 2);
+    Ok(())
+}
+
+#[test]
+fn local_tag_names_obey_the_shared_wire_limits() -> Result<()> {
+    let store = enabled_store()?;
+    let tag = store.create_tag(&"签".repeat(256))?;
+    assert!(store.create_tag(&"签".repeat(257)).is_err());
+    assert!(store.move_tag(&tag, "方向\u{202e}").is_err());
+    assert_eq!(store.tags()?.len(), 1);
+    let id = store.create("原件", "已保存", &[])?;
+    let mut note = store.load(&id)?;
+    note.title = "题".repeat(1025);
+    store.draft(&note)?;
+    assert!(store.save_current(&mut note).is_err());
+    assert!(store.load(&id)?.dirty);
+    assert_eq!(store.load_saved(&id)?.title, "原件");
+    Ok(())
+}
+
+#[test]
+fn simultaneous_renames_require_a_choice_and_keep_other_local_tags() -> Result<()> {
+    for prefer_local in [false, true] {
+        let store = enabled_store()?;
+        let id = new_id();
+        let mut tree = Tree::new();
+        tree.insert(
+            id.clone(),
+            Node {
+                id: id.clone(),
+                name: "原名".into(),
+                parent_id: None,
+            },
+        );
+        tree_event(&store, &tree, 1)?;
+        store.apply_sync(round())?;
+        store.move_tag(&id, "本机名称")?;
+        store.create_tag("单独新增")?;
+        store.library.execute("UPDATE cloud_queue SET wire='unknown' WHERE generation=(SELECT min(generation) FROM cloud_queue)", []).sql()?;
+        tree.get_mut(&id).unwrap().name = "云名称".into();
+        tree_event(&store, &tree, 2)?;
+        assert!(store.resolve_sync_tags(prefer_local).is_err());
+        store
+            .library
+            .execute(
+                "UPDATE cloud_queue SET rejected='stale_rev' WHERE wire IS NOT NULL",
+                [],
+            )
+            .sql()?;
+        assert!(store.apply_sync(round()).is_err());
+        assert!(store.has_tag_conflict()?);
+        store.resolve_sync_tags(prefer_local)?;
+        assert!(!store.has_tag_conflict()?);
+        assert_eq!(revision(&store.library, TREE)?, 2);
+        let tags = store.tags()?;
+        assert!(tags.iter().any(|t| t.path == "单独新增"));
+        assert!(tags.iter().any(|t| t.id == id
+            && t.path
+                == if prefer_local {
+                    "本机名称"
+                } else {
+                    "云名称"
+                }));
+        assert_eq!(store.sync_pending()?, if prefer_local { 2 } else { 1 });
+    }
+    Ok(())
+}
+
+#[test]
+fn skipping_a_declined_version_keeps_its_original_and_resumes_on_next_edit() -> Result<()> {
+    let store = enabled_store()?;
+    let id = store.create("异常附件", "本机原稿", &[])?;
+    store
+        .library
+        .execute("DROP INDEX cloud_rejected", [])
+        .sql()?;
+    let (generation, op): (i64, String) = store
+        .library
+        .query_row(
+            "SELECT generation,op FROM cloud_queue WHERE entity=?1",
+            [&id],
+            |r| r.try_into(),
+        )
+        .sql()?;
+    assert!(!refuse(
+        &store.library,
+        &id,
+        generation,
+        &op,
+        "附件超过 64 MiB"
+    )?);
+    let (generation, entity, reason) = store.refused_save()?.unwrap();
+    assert_eq!(entity, id);
+    assert!(reason.contains("异常附件") && reason.contains("64 MiB"));
+    store.skip_refused_save(generation)?;
+    assert!(store.skip_refused_save(generation).is_err());
+    assert_eq!(store.sync_pending()?, 0);
+    assert!(store.apply_sync(round())?.contains("仅在本机"));
+    inbox(&store, &id, 1, "新远端版本", false)?;
+    assert!(store.apply_sync(round()).is_err());
+    let mut note = store.load(&id)?;
+    assert_eq!(note.body, "本机原稿");
+    note.body = "已修正".into();
+    store.save_current(&mut note)?;
+    assert!(queue(&store)?[0].1.contains("本机原稿"));
+    assert_eq!(store.sync_pending()?, 2);
+    assert!(store.apply_sync(round()).is_err());
+    assert_eq!(store.load(&id)?.body, "已修正");
+    Ok(())
+}
+
+#[test]
+fn applying_in_slices_rechecks_a_draft_added_between_frames() -> Result<()> {
+    let store = enabled_store()?;
+    let mut ids = Vec::new();
+    for rev in 1..=65 {
+        let id = new_id();
+        inbox(&store, &id, rev, "首版", false)?;
+        ids.push(id);
+    }
+    store.apply_sync(round())?;
+    for (i, id) in ids.iter().enumerate() {
+        inbox(&store, id, 100 + i as i64, "更新", false)?;
+    }
+    let mut applying = store.start_apply(round())?;
+    assert!(!store.apply_slice(&mut applying, None)?.0);
+    let mut note = store.load(&ids[64])?;
+    assert_eq!(note.body, "首版");
+    note.body = "刚写的草稿".into();
+    store.draft(&note)?;
+    while !store.apply_slice(&mut applying, None)?.0 {}
+    assert!(store.finish_apply(applying).is_err());
+    assert_eq!(store.load(&ids[63])?.body, "更新");
+    assert_eq!(store.load(&ids[64])?.body, "刚写的草稿");
+    assert_eq!(store.sync_pending()?, 1);
+    Ok(())
+}
+
 #[test]
 fn starts_with_saved_only_and_excludes_sample_and_draft_tags() -> Result<()> {
     let store = Store::open(Path::new(":memory:"))?;
@@ -235,6 +430,77 @@ fn on_disk() -> Result<(Temp, Store)> {
         .execute("UPDATE cloud_binding SET epoch='test'", [])
         .sql()?;
     Ok((dir, store))
+}
+
+#[test]
+fn corrected_save_passes_a_refused_predecessor_and_503_ends_the_round() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+    };
+    let (dir, store) = on_disk()?;
+    let id = store.create("未修正", "本地历史正文", &[])?;
+    store
+        .library
+        .execute(
+            "UPDATE cloud_queue SET state=json_set(state,'$.title',?1)",
+            ["长".repeat(1025)],
+        )
+        .sql()?;
+    let mut note = store.load(&id)?;
+    note.title = "已修正".into();
+    store.save_current(&mut note)?;
+    let address = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = serde_json::from_value(json!({
+        "origin":format!("http://{}", address.local_addr().unwrap()),
+        "library":LIB, "token":"a".repeat(64)
+    }))
+    .unwrap();
+    let info = json!({"protocol":2,"readSchema":2,"libraryId":LIB,"historyPolicy":"append_only",
+        "epoch":"test","head":0,"minCursor":0,"writable":true,"minWriterSchema":2})
+    .to_string();
+    let server = std::thread::spawn(move || {
+        for (status, body) in [("200 OK", info.as_str()), ("503 Unavailable", "{}")] {
+            let (mut stream, _) = address.accept().unwrap();
+            let mut request = Vec::new();
+            loop {
+                let mut input = [0; 4096];
+                let len = stream.read(&mut input).unwrap();
+                assert!(len > 0);
+                request.extend_from_slice(&input[..len]);
+                if let Some(index) = request.windows(4).position(|s| s == b"\r\n\r\n") {
+                    let bytes = String::from_utf8_lossy(&request[..index])
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|s| {
+                            s.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= index + 4 + bytes {
+                        break;
+                    }
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let result = online::run(&dir.0.join("library.sqlite"), &client);
+    assert!(
+        matches!(result, Err(ref e) if e.starts_with("HTTP 503 ")),
+        "{:?}",
+        result.err()
+    );
+    server.join().unwrap();
+    assert_eq!(store.load(&id)?.title, "已修正");
+    assert_eq!(store.sync_pending()?, 1);
+    assert!(queue(&store)?[0].1.contains("本地历史正文"));
+    Ok(())
 }
 
 #[test]

@@ -3,7 +3,6 @@ use super::*;
 use crate::editor::Mark;
 use crate::winc::{self, colors, controls::*, generated::*, tabs};
 use cpui::{FileDialog, IconName as I, Key, KeyCode, Place, Ui};
-use std::process::Command;
 
 mod batch;
 mod document;
@@ -46,6 +45,7 @@ pub(super) struct Workspace {
     pub(super) note_selection: sidebar::NoteSelection,
     pub(super) find: find::Find,
     pending_export: Option<std::rc::Rc<[Summary]>>,
+    restore_source: Option<PathBuf>,
     pane: Pane,
     pub(super) hex_grid: bool,
     strip: tabs::Strip,
@@ -59,7 +59,7 @@ pub(super) struct Workspace {
 }
 
 fn reveal(path: &Path) -> R {
-    Command::new("explorer.exe")
+    explorer()?
         .arg(format!("/select,{}", path.display()))
         .spawn()
         .map_err(|e| e.to_string())?;
@@ -107,12 +107,7 @@ impl Notebook {
                     .as_ref()
                     .filter(|_| !self.readonly)
                     .ok_or("请打开一篇可编辑的库内笔记后再插入附件。")?;
-                for p in paths {
-                    let link = files::attach(&self.root, &note.id, &p)?;
-                    self.editor.insert(&format!("\n{link}\n"));
-                    self.editor.focus();
-                }
-                Ok(())
+                self.attach_files(note.id.clone(), paths)
             }
         }
     }
@@ -149,7 +144,9 @@ impl Notebook {
         if self.readonly {
             return Ok(());
         }
-        if let Some(im) = ui.clipboard_image() {
+        if let Some(text) = ui.clipboard_text().filter(|s| !s.is_empty()) {
+            self.editor.insert(&text.replace("\r\n", "\n"));
+        } else if let Some(im) = ui.clipboard_image() {
             if self.page().is_some_and(|p| p.scratch) {
                 return Err("请先按 Ctrl+S 保存临时页，再粘贴图片。".into());
             }
@@ -157,7 +154,12 @@ impl Notebook {
                 self.editor.paste();
                 return Ok(());
             };
-            let link = files::paste_png(&self.root, &note.id, &im.into_png())?;
+            let paste = if self.store.sync_enabled()? {
+                files::assets::paste_png_for_sync
+            } else {
+                files::paste_png
+            };
+            let link = paste(&self.root, &note.id, &im.into_png())?;
             self.editor.insert(&format!("\n{link}\n"));
         } else {
             self.editor.paste();
@@ -183,12 +185,29 @@ impl Notebook {
         let panel = self.panel.clone();
         let has_panel = panel.is_some();
         if panel.is_none() {
+            if let Some(path) = ui.file_dialog_result("rescue").and_then(|v| v.first()) {
+                let dest = self.rescue_copy(path)?;
+                self.panel = Some(Panel::Rescue(format!(
+                    "当前正文已导出到 {}。原草稿仍待保存。",
+                    dest.display()
+                )));
+                ui.request_repaint();
+                return Ok(());
+            }
             if let Some(path) = ui
                 .file_dialog_result("library")
                 .and_then(|list| list.first())
             {
-                self.panel = Some(Panel::Directory(crate::library::inspect(&self.root, path)?));
+                self.choose_directory(path)?;
                 ui.request_repaint();
+            }
+            if let Some(outcome) = ui.file_dialog_outcome("restore-export")
+                && let Some(source) = self.chrome.restore_source.take()
+                && let cpui::FileDialogOutcome::Chosen([parent]) = outcome
+            {
+                self.restore_package(source, parent)?;
+                ui.request_repaint();
+                return Ok(());
             }
             if let Some(path) = ui
                 .file_dialog_result("recover")

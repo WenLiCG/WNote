@@ -9,14 +9,14 @@ export function randomSecret() {
 }
 
 export interface Actor { id: string; label: string; owner: boolean; expires: number }
-export interface Operation { opId: string; hash: string; data: unknown; error?: Problem; recheckedPaths?: string[] }
+export interface Operation { opId: string; hash: string; data: unknown; error?: Problem; recheckedPaths?: string[]; ordinary?: boolean }
 export class ManifestMismatch extends Failure {
   constructor(readonly body:FileRef) {
     super(422,{code:"invalid_manifest",message:"附件清单与正文链接不一致"});
   }
 }
 export interface Registration {
-  lease: string; bytes: number; paths?: string[]; excerpt?: string;
+  lease: string; bytes: number; paths?: string[]; excerpt?: string; ordinary?: boolean;
 }
 type Entry = { event: string; seq: number; entity: string };
 type Page = { through: number; last_key: string; expires: number };
@@ -40,6 +40,8 @@ export class Store {
       "CREATE TABLE IF NOT EXISTS retired(id TEXT PRIMARY KEY);" +
       "CREATE TABLE IF NOT EXISTS receipts(op TEXT PRIMARY KEY,actor TEXT,hash TEXT,receipt TEXT NOT NULL);" +
       "CREATE TABLE IF NOT EXISTS objects(hash TEXT PRIMARY KEY,bytes INTEGER NOT NULL,paths TEXT,excerpt TEXT,published INTEGER DEFAULT 0);" +
+      "CREATE TABLE IF NOT EXISTS ordinary_links(hash TEXT PRIMARY KEY,committed INTEGER NOT NULL DEFAULT 0);" +
+      "CREATE INDEX IF NOT EXISTS ordinary_committed ON ordinary_links(committed);" +
       "CREATE TABLE IF NOT EXISTS staging(hash TEXT,actor TEXT,expires INTEGER,PRIMARY KEY(hash,actor));" +
       "CREATE TABLE IF NOT EXISTS leases(id TEXT PRIMARY KEY,hash TEXT,actor TEXT,bytes INTEGER,expires INTEGER);" +
       "CREATE TABLE IF NOT EXISTS pages(id TEXT PRIMARY KEY,scope TEXT,through INTEGER,last_key TEXT,expires INTEGER);" +
@@ -72,7 +74,7 @@ export class Store {
     return {
       libraryId: this.meta.library, epoch:this.meta.epoch, head:this.head(), treeRev:this.treeRev(),
       protocol:2, minCursor:0, writable, maxBodyBytes:maxBody, maxAttachmentBytes:maxAsset,
-      minWriterSchema:2, readSchema:2, historyPolicy:"append_only",
+      minWriterSchema:2, readSchema:this.one("SELECT 1 FROM ordinary_links WHERE committed=1 LIMIT 1") ? 3 : 2, historyPolicy:"append_only",
       features:["history","restore","devices","objects","tags","snapshot","changes"],
     };
   }
@@ -183,6 +185,7 @@ export class Store {
       hash,reg.bytes,reg.paths ? JSON.stringify(reg.paths) : null,reg.excerpt ?? null);
     const row = this.one<{bytes:number}>("SELECT bytes FROM objects WHERE hash=?",hash);
     check(row?.bytes === reg.bytes,"invalid_manifest","对象长度不符");
+    if (reg.ordinary) this.sql.exec("INSERT OR IGNORE INTO ordinary_links(hash) VALUES(?)",hash);
     this.sql.exec("INSERT OR REPLACE INTO staging VALUES (?,?,?)",hash,actor.id,now+24*3600_000);
     return {sha256:hash,bytes:reg.bytes};
   }
@@ -205,10 +208,10 @@ export class Store {
   receipt(opId:string, actor:Actor, hash?: string) {
     const row = this.one<{hash:string;actor:string;receipt:string}>("SELECT * FROM receipts WHERE op=?",opId);
     if (!row) return;
-    if (row.actor !== actor.id || (hash && row.hash !== hash)) {
-      if (!hash) notFound();
-      fail(409,"op_reused","操作编号已绑定到另一设备或不同内容");
-    }
+    // A new session of this single-owner library may replay the identical
+    // operation. A lookup by ID alone remains private to the original actor.
+    if (hash === undefined && row.actor !== actor.id) notFound();
+    if (hash !== undefined && row.hash !== hash) fail(409,"op_reused","操作编号已绑定到不同内容");
     const receipt = JSON.parse(row.receipt);
     this.checkEpoch(receipt.epoch);
     return receipt;
@@ -253,6 +256,10 @@ export class Store {
         validateRestore(op,current,source,tree,index);
       }
       const excerpt = this.verifyObjects(op,actor,current,item.recheckedPaths);
+      // Older readers count ordinary assets/ links as managed. Raise the read
+      // floor atomically with the first such event, never on a staged upload.
+      if (item.ordinary) this.sql.exec("INSERT OR IGNORE INTO ordinary_links(hash) VALUES(?)",state.body.sha256);
+      this.sql.exec("UPDATE ordinary_links SET committed=1 WHERE hash=? AND committed=0",state.body.sha256);
       const edited = !current || current.state.body.sha256 !== state.body.sha256 || current.state.title !== state.title;
       const action = src ? (src.mode === "copy" ? "copy" : "restore") : !current ? "create" :
         state.trashed !== current.state.trashed ? (state.trashed ? "trash" : "untrash") : edited ? "save" : "metadata";

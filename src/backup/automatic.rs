@@ -90,6 +90,10 @@ fn seal(entries: &Contents) -> String {
     format!("{:x}", hash.finalize())
 }
 
+pub(super) fn fingerprint(path: &Path) -> R<String> {
+    Ok(seal(&contents(path)?))
+}
+
 /// Compare the stable SQLite snapshot (including drafts and trash), ordinary
 /// Markdown, managed assets and linked resources before rewriting any large files.
 fn sources(root: &Path, db: &Path) -> R<BTreeSet<PathBuf>> {
@@ -173,7 +177,7 @@ pub(crate) fn create(
         if let Some(old) = &old
             && unchanged(old, &paths, root, &db)?
         {
-            return Ok(None);
+            return Ok(Prepared::Unchanged);
         }
         let mut bytes = size(&db)?; // Also budget for recoverable missing bodies.
         for path in paths {
@@ -182,12 +186,15 @@ pub(crate) fn create(
                 .saturating_add(4096);
         }
         require_space(temp, bytes)?;
-        snapshot(&store, root, temp)?;
+        let missing = snapshot(&store, root, temp)?;
+        if missing > 0 {
+            return Ok(Prepared::Incomplete(missing));
+        }
         // Recovery copies under missing/ have no live source for the quick check.
         if let Some(old) = old
             && old.get(Path::new("manifest.json")) == Some(&checksum(&temp.join("manifest.json"))?)
         {
-            return Ok(None);
+            return Ok(Prepared::Unchanged);
         }
         let name = dest.file_name().ok_or("缺少备份目录名")?;
         let mut file = File::create_new(temp.join(MARKER)).map_err(|e| e.to_string())?;
@@ -195,7 +202,7 @@ pub(crate) fn create(
             .and_then(|_| file.sync_all())
             .map_err(|e| e.to_string())?;
         drop(file);
-        Ok(Some(seal(&contents(temp)?)))
+        Ok(Prepared::Complete(fingerprint(temp)?))
     })
 }
 

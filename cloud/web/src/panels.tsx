@@ -80,7 +80,7 @@ export function Devices({client,close,warn}:Base){
     const password=String(data.get('password'))
     if(!validName(username,64)||/[\u2028\u2029]/u.test(username))
       return invalid('账号须为 1 至 64 个字符，不能换行或含控制字符。')
-    if(!validNewPassword(password))return invalid('新密码须为 '+passwordRange+'，不能全为空格。')
+    if(!validNewPassword(password))return invalid('新密码须为 '+passwordRange+'，请避开纯空白、重复字符和常见弱密码。')
     if(password!==data.get('confirmPassword'))return invalid('两次输入的新密码不一致。')
     if(password===currentPassword)return invalid('新密码不能与原密码相同。')
     invalid('')
@@ -260,6 +260,14 @@ export function History({client,m,noteId,open,close,warn}:Base&{noteId:string;op
 export function Queue({client,m,problem,sync,busy,open,close,warn}:Base&{problem:string;sync:()=>Promise<void>;busy:boolean;open:(key:string)=>void}){
   const {db}=client
   const [comparison,show]=useState<{opId:string;remote:Entry;cloud:string;local:string}>()
+  async function retry(op:Pending){
+    await db.transaction('rw',db.queue,async()=>{
+      const current=await db.queue.get(op.key!)
+      if(!current?.issue||current.opId!==op.opId||current.wire!==op.wire)throw Error('队列已变化，请重试')
+      await db.queue.update(op.key!,{issue:undefined})
+    })
+    await sync()
+  }
   async function compare(op:Pending){
     if(op.kind!=='note')return
     const remote=await db.mirror.get(op.entity)??op.issue?.serverHead
@@ -307,6 +315,7 @@ export function Queue({client,m,problem,sync,busy,open,close,warn}:Base&{problem
           else download(new Blob([JSON.stringify(o.state)]),'标签.json')
         }}><Download/></button>
         {o.issue&&<>
+          <button disabled={busy} onClick={()=>retry(o).catch(warn)}><RefreshCw/>重试</button>
           {o.kind==='note'&&<button onClick={()=>compare(o).catch(warn)}>对比云端</button>}
           {o.kind==='note'&&<button onClick={()=>resolve(o,true).catch(warn)}><Copy/>保留为副本</button>}
           <button className="danger" onClick={()=>resolve(o,false).catch(warn)}>放弃本机版本</button>

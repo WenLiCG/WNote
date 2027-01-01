@@ -38,6 +38,25 @@ async function browser({origin,key,send=fetch}) {
   return {api,upload,commit,epoch,q}
 }
 
+test('Only a committed ordinary assets link upgrades the reading requirement',async t=>{
+  const local=await service()
+  t.after(local.close)
+  const {api,upload,commit,epoch}=await browser(local)
+  const make=(body,n,baseRev)=>({
+    epoch,kind:'note',writeSchema:2,noteId:id(1),opId:id(n),baseRev,
+    state:{title:'示例',body,assets:[],tagIds:[],trashed:false}
+  })
+  const plain=await upload('plain')
+  const linked=await upload('![logo](assets/logo.png)')
+  assert.ok((await commit(make(plain,2,0))).ok)
+  assert.equal((await commit(make(linked,3,0))).problem.code,'stale_rev')
+  assert.equal((await api('info')).readSchema,2)
+  assert.ok((await commit(make(linked,4,1))).ok)
+  assert.equal((await api('info')).readSchema,3)
+  assert.ok((await commit(make(plain,5,2))).ok)
+  assert.equal((await api('info')).readSchema,3)
+})
+
 test('Chunked JSON respects byte limits and UTF-8 boundaries without Content-Length',async t=>{
   const {origin,key,close}=await service()
   t.after(close)
@@ -58,7 +77,7 @@ test('Sequential failed uploads do not reserve concurrent upload slots',async t=
   const local=await service()
   t.after(local.close)
   const {upload,api,q}=await browser(local)
-  const broken='![失效的本机附件](assets/invalid.png)'
+  const broken='![失效的本机附件](assets/../invalid.png)'
   for(let i=0;i<64;i++){
     const issue=i%2===0?await upload(broken,'body',422)
       :await upload('invalid','asset',422,file('another'))
@@ -89,7 +108,8 @@ test('Independent sessions, duplicate commits and concurrent edits preserve a si
   const retries=await Promise.all(Array.from({length:8},()=>a.commit(initial)))
   assert.equal(retries[0].receipt.seq,1)
   for(const result of retries)assert.deepEqual(result,retries[0])
-  assert.equal((await b.commit(initial)).problem.code,'op_reused')
+  assert.deepEqual(await b.commit(initial),retries[0])
+  assert.equal((await b.commit({...initial,state:{...initial.state,title:'changed'}})).problem.code,'op_reused')
   assert.deepEqual(await b.api(object),Buffer.from(text))
   const race=await Promise.all([a.commit(save(3,1,'A 的修改')),b.commit(save(4,1,'B 的修改'))])
   assert.equal(race.filter(r=>r.ok).length,1)
@@ -229,6 +249,22 @@ test('Markdown managed attachments agree with desktop metadata and entity rules'
       state:{title:'Markdown '+i,body,assets:managed?[{...asset,path}]:[],tagIds:[],trashed:false}
     })
     assert.equal(result.ok,true,'desktop fixture '+i+': '+result.problem?.code)
+  }
+  const fixtures=createRequire(import.meta.url)('./asset-paths.json')
+  const expand=s=>s.replaceAll('$hash',asset.sha256).replaceAll('$owner',id(7))
+  for(const [i,[input,expected]] of fixtures.entries()){
+    const text=expand(input)
+    if(expected===null){
+      assert.equal((await upload(text,'body',422)).code,'invalid_path',input)
+      continue
+    }
+    const body=await upload(text)
+    const assets=expected.map(expand).sort().map(path=>({...asset,path}))
+    const result=await commit({
+      epoch,kind:'note',writeSchema:2,noteId:id(200+i),opId:id(300+i),baseRev:0,
+      state:{title:'Shared '+i,body,assets,tagIds:[],trashed:false}
+    })
+    assert.equal(result.ok,true,input+': '+result.problem?.code)
   }
 })
 

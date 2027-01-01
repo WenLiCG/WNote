@@ -50,6 +50,7 @@ function ownerOnly(actor:Actor) {
 
 export class Library extends DurableObject<Env> {
   private readonly store: Store;
+  private activeLogins=0;
   constructor(ctx: DurableObjectState, env:Env) {
     super(ctx,env);
     this.store = new Store(ctx.storage);
@@ -69,6 +70,12 @@ export class Library extends DurableObject<Env> {
       "SELECT username,salt,digest FROM account WHERE k=1 AND owner=?",owner);
   }
   private async access(c:Call):Promise<Reply> {
+    if (this.activeLogins>=2) fail(429,"rate_limited","登录繁忙，请稍后重试",{retryable:true});
+    this.activeLogins++;
+    try { return await this.verifyLogin(c); }
+    finally { this.activeLogins--; }
+  }
+  private async verifyLogin(c:Call):Promise<Reply> {
     const {sql,meta}=this.store;
     const device=c.path==="/v2/device/login", change=c.path==="/v2/account";
     const body=c.body;
@@ -79,13 +86,20 @@ export class Library extends DurableObject<Env> {
     const account=this.account(c.owner);
     // Share the failure budget across both clients and count in-flight work.
     // Charge before the expensive derivation, outside any rollback on failure.
-    const now=Date.now(), window=Math.floor(now/minute), bucket=c.ip+":login";
-    const {hits}=sql.exec<{hits:number}>(
+    const now=Date.now(), bucket=c.ip+":login";
+    const limit=()=>fail(429,"rate_limited","登录尝试过多，请稍后重试",{retryable:true});
+    const total=this.store.one<{hits:number}>("SELECT hits FROM rates WHERE ip='global' AND window>?",now-minute);
+    if (total && total.hits>=32) limit();
+    // Anchor each minute at its first attempt. An arbitrary wall-clock minute
+    // boundary must not reset both budgets in the middle of a burst.
+    const charge=(key:string)=>sql.exec<{hits:number;window:number}>(
       "INSERT INTO rates VALUES(?,?,1) ON CONFLICT(ip) DO UPDATE SET " +
-      "window=excluded.window,hits=CASE WHEN window=excluded.window THEN hits+1 ELSE 1 END RETURNING hits",
-      bucket,window).one();
-    if (hits>8) fail(429,"rate_limited","登录尝试过多，请稍后重试",{retryable:true});
-    if (hits===1) sql.exec("DELETE FROM rates WHERE window<?",window-2);
+      "window=CASE WHEN window<=? THEN excluded.window ELSE window END,"+
+      "hits=CASE WHEN window<=? THEN 1 ELSE hits+1 END RETURNING hits,window",
+      key,now,now-minute,now-minute).one();
+    const {hits,window}=charge(bucket);
+    if (hits>8) limit();
+    if (charge("global").hits===1) sql.exec("DELETE FROM rates WHERE window<=?",now-minute);
     const verified=account ? crypto.subtle.timingSafeEqual(
       encoder.encode(account.digest),encoder.encode(await derive(body.attempt,account.salt))
     ) : body.initial;

@@ -3,7 +3,7 @@
 use super::*;
 
 fn tag_conflict() -> String {
-    "标签树有冲突或标签仍被草稿引用，请核对两端标签。未覆盖本地修改".into()
+    "标签有冲突，请核对两端变更。未覆盖本地修改".into()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -20,15 +20,17 @@ fn rebase_tags(
     previous: &Tree,
     incoming: &Tree,
     changed: &BTreeSet<String>,
-) -> Result<()> {
+    prefer_local: Option<bool>,
+) -> Result<BTreeSet<String>> {
     let mut pending = tx
         .prepare(
             "SELECT generation,state,wire IS NOT NULL,rejected IS 'stale_rev'
-         FROM cloud_queue WHERE entity='tags' AND generation>?1 ORDER BY generation LIMIT 1",
+         FROM cloud_queue WHERE entity='tags' AND generation>?1 AND rejected IS NOT 'history' ORDER BY generation LIMIT 1",
         )
         .sql()?;
     let mut last = 0;
     let mut names = BTreeSet::new();
+    let mut local = BTreeSet::new();
     while let Some((generation, state, sent, rejected)) = pending
         .query_row([last], |r| {
             Ok((
@@ -43,18 +45,48 @@ fn rebase_tags(
     {
         last = generation;
         let mut delta: Delta = parse(&state)?;
-        if sent && !rejected
-            || delta.upsert.iter().any(|tag| changed.contains(&tag.id))
-            || delta.remove_ids.iter().any(|id| changed.contains(id))
-        {
-            return Err(tag_conflict());
+        if sent && !rejected {
+            return Err("标签同步结果尚未确认，请先重试，未覆盖本地修改。".into());
+        }
+        let overlap: BTreeSet<_> = delta
+            .upsert
+            .iter()
+            .map(|n| &n.id)
+            .chain(&delta.remove_ids)
+            .filter(|id| changed.contains(*id))
+            .cloned()
+            .collect();
+        if !overlap.is_empty() {
+            match prefer_local {
+                None => return Err(tag_conflict()),
+                Some(true) => {
+                    if overlap.iter().any(|id| !incoming.contains_key(id)) {
+                        return Err(
+                            "云端已删除这个标签。请先处理相关草稿，再选择采用云端标签。".into()
+                        );
+                    }
+                    local.extend(overlap);
+                }
+                Some(false) => {
+                    delta.upsert.retain(|tag| !changed.contains(&tag.id));
+                    delta.remove_ids.retain(|id| !changed.contains(id));
+                    if delta.upsert.is_empty() && delta.remove_ids.is_empty() {
+                        tx.execute(
+                            "UPDATE cloud_queue SET rejected='history' WHERE generation=?1",
+                            [generation],
+                        )
+                        .sql()?;
+                        continue;
+                    }
+                }
+            }
         }
         if names.is_empty() {
             for node in incoming.values() {
                 names.insert((node.parent_id.clone(), segment_key(&node.name)?));
             }
         }
-        let mut modified = sent;
+        let mut modified = sent || prefer_local == Some(false);
         for node in &mut delta.upsert {
             let key = segment_key(&node.name)?;
             if previous.contains_key(&node.id)
@@ -86,10 +118,10 @@ fn rebase_tags(
             .sql()?;
         }
     }
-    Ok(())
+    Ok(local)
 }
 
-fn apply_tree(tx: &Connection) -> Result<bool> {
+fn apply_tree(tx: &Connection, prefer_local: Option<bool>) -> Result<bool> {
     let Some((rev, seq, data)): Option<(u64, u64, String)> = tx
         .query_row(
             "SELECT rev,seq,payload FROM cloud_inbox WHERE id='tags'",
@@ -103,25 +135,24 @@ fn apply_tree(tx: &Connection) -> Result<bool> {
     };
     let previous = remote_tree(tx)?;
     let incoming: Tree = parse(&data)?;
-    let changed: BTreeSet<_> = incoming
+    let mut changed: BTreeSet<_> = incoming
         .keys()
         .chain(previous.keys())
         .filter(|id| incoming.get(*id) != previous.get(*id))
         .cloned()
         .collect();
-    if !changed.is_empty() {
-        let drafts = query_ids(
-            tx,
-            "WITH RECURSIVE protected(id) AS (
-               SELECT tag_id FROM links WHERE draft=1
-               UNION SELECT parent FROM tags JOIN protected USING(id) WHERE parent IS NOT NULL)
-             SELECT id FROM protected",
-        )?;
-        if drafts.iter().any(|id| changed.contains(id)) {
-            return Err(tag_conflict());
+    // Drafts reference stable IDs, so renames and moves preserve their links.
+    for id in changed.iter().filter(|id| !incoming.contains_key(*id)) {
+        if exists(tx, "SELECT 1 FROM links WHERE tag_id=?1 AND draft=1", [id])? {
+            let name = &previous[id].name;
+            return Err(format!(
+                "云端已删除标签「{name}」，本机草稿仍在使用。请先保存草稿或修改标签。"
+            ));
         }
     }
-    rebase_tags(tx, &previous, &incoming, &changed)?;
+    for id in rebase_tags(tx, &previous, &incoming, &changed, prefer_local)? {
+        changed.remove(&id);
+    }
     // Temporarily release sibling keys so a legal rename/swap is atomic.
     for id in &changed {
         if previous.contains_key(id) {
@@ -232,12 +263,13 @@ fn apply_note(
     tx: &Connection,
     root: Option<&Path>,
     id: &str,
-    tree: Option<&Tree>,
+    tree: &Tree,
+    tree_ready: bool,
 ) -> Result<Option<markdown::OldFile>> {
     crate::files::validate_id(id)?;
     if exists(
         tx,
-        "SELECT 1 FROM cloud_queue WHERE entity=?1 UNION ALL SELECT 1 FROM cloud_dirty WHERE id=?1",
+        "SELECT 1 FROM cloud_queue WHERE entity=?1 AND rejected IS NOT 'history' UNION ALL SELECT 1 FROM cloud_dirty WHERE id=?1",
         [id],
     )? {
         return Err("保存版本有冲突，两端内容均已保留，可选择保留两份".into());
@@ -258,9 +290,9 @@ fn apply_note(
         .sql()?;
     let mut incoming: Saved = parse(&data)?;
     // A later tag retirement projects the earlier note onto the active tree.
-    if let Some(tree) = tree {
+    if tree_ready {
         incoming.tag_ids.retain(|tag| tree.contains_key(tag));
-    } else if !incoming.tag_ids.is_empty() {
+    } else if incoming.tag_ids.iter().any(|tag| !tree.contains_key(tag)) {
         return Err(tag_conflict());
     }
     let prior: Option<String> = scalar(
@@ -304,8 +336,31 @@ fn apply_note(
     Ok(None)
 }
 
+pub(crate) struct Applying {
+    round: online::Round,
+    tree: Tree,
+    tree_ready: bool,
+    ids: std::vec::IntoIter<String>,
+    count: usize,
+    refresh_now: bool,
+}
+
 impl Store {
-    pub fn apply_sync(&self, round: online::Round) -> Result<String> {
+    pub fn has_tag_conflict(&self) -> Result<bool> {
+        Ok(self.sync_enabled()?
+            && exists(
+                &self.library,
+                "SELECT 1 FROM cloud_inbox WHERE id='tags'
+           AND EXISTS(SELECT 1 FROM cloud_queue WHERE entity='tags' AND rejected IS NOT 'history')",
+                [],
+            )?)
+    }
+
+    pub fn resolve_sync_tags(&self, prefer_local: bool) -> Result<()> {
+        transaction(&self.library, |tx| apply_tree(tx, Some(prefer_local))).map(|_| ())
+    }
+
+    pub(crate) fn start_apply(&self, mut round: online::Round) -> Result<Applying> {
         self.sync_changed.set(false);
         let db = &self.library;
         if !exists(
@@ -315,53 +370,119 @@ impl Store {
         )? {
             return Err("同步目标已变化，本次未应用".into());
         }
-        let mut count = 0;
-        let mut warning = round.warning;
+        let mut tree = Tree::new();
+        let mut tree_ready = true;
+        let mut ids = Vec::new();
         if exists(db, "SELECT 1 FROM cloud_inbox", [])? {
-            let tree = match transaction(db, apply_tree) {
+            match transaction(db, |tx| apply_tree(tx, None)) {
                 Ok(changed) => {
                     self.sync_changed.set(changed);
-                    Some(remote_tree(db)?)
+                    tree = remote_tree(db)?;
                 }
                 Err(reason) => {
-                    warning = Some(reason);
-                    None
+                    round.warning = Some(reason);
+                    // A conflict elsewhere in the tree needn't delay a note
+                    // whose labels all survive in both verified trees.
+                    tree_ready = false;
+                    let staged: Tree = parse(
+                        &scalar::<String>(
+                            db,
+                            "SELECT payload FROM cloud_inbox WHERE id='tags'",
+                            [],
+                        )
+                        .sql()?,
+                    )?;
+                    tree = remote_tree(db)?;
+                    tree.retain(|id, _| staged.contains_key(id));
                 }
             };
-            for id in query_ids(
+            ids = query_ids(
                 db,
                 "SELECT id FROM cloud_inbox WHERE id<>'tags' ORDER BY seq",
-            )? {
-                match transaction(db, |tx| {
-                    apply_note(tx, self.root.as_deref(), &id, tree.as_ref())
-                }) {
-                    Ok(old) => {
-                        if let Some(old) = old {
-                            old.remove()
-                        }
-                        self.sync_changed.set(true);
-                        count += 1;
+            )?;
+        }
+        Ok(Applying {
+            round,
+            tree,
+            tree_ready,
+            ids: ids.into_iter(),
+            count: 0,
+            refresh_now: self.sync_changed(),
+        })
+    }
+
+    // Never retain a SQLite statement or transaction across a frame. Individual
+    // notes recheck their local drafts and identities immediately before publish.
+    pub(crate) fn apply_slice(
+        &self,
+        state: &mut Applying,
+        active: Option<&str>,
+    ) -> Result<(bool, bool)> {
+        if !exists(
+            &self.library,
+            "SELECT 1 FROM cloud_binding WHERE library=?1 AND epoch=?2",
+            params![state.round.library, state.round.epoch],
+        )? {
+            return Err("同步目标已变化，本次未应用".into());
+        }
+        let start = std::time::Instant::now();
+        let mut refresh = std::mem::take(&mut state.refresh_now);
+        for id in state.ids.by_ref().take(32) {
+            match transaction(&self.library, |tx| {
+                apply_note(tx, self.root.as_deref(), &id, &state.tree, state.tree_ready)
+            }) {
+                Ok(old) => {
+                    if let Some(old) = old {
+                        old.remove()
                     }
-                    Err(e) => {
-                        warning.get_or_insert(e);
-                    }
+                    self.sync_changed.set(true);
+                    state.count += 1;
+                    refresh |= active == Some(&id);
+                }
+                Err(e) => {
+                    state.round.warning.get_or_insert(e);
                 }
             }
+            if start.elapsed() >= std::time::Duration::from_millis(8) {
+                break;
+            }
         }
+        Ok((state.ids.len() == 0, refresh))
+    }
+
+    pub(crate) fn finish_apply(&self, state: Applying) -> Result<String> {
+        let Applying { round, count, .. } = state;
         let pending = self.sync_pending()?;
-        if let Some(message) = warning {
+        if let Some(message) = round.warning {
             return Err(format!("{message}（{pending} 项待同步）"));
         }
         if pending > 0 {
+            if let Some((_, _, reason)) = self.refused_save()? {
+                return Err(format!("{reason}。请修正后保存，另有 {pending} 项待同步。"));
+            }
             return Ok(format!(
                 "已上传 {} 版，已接收 {count} 篇，另有 {pending} 项待同步",
                 round.sent
             ));
         }
+        if exists(
+            &self.library,
+            "SELECT 1 FROM cloud_queue WHERE rejected='local'",
+            [],
+        )? {
+            return Ok("已同步其余内容。跳过的版本仅在本机，修改并保存后继续上传。".into());
+        }
         if count == 0 && round.sent == 0 {
             return Ok("已同步，草稿仅保存在本机".into());
         }
         Ok(format!("已同步，上传 {} 版，接收 {count} 篇", round.sent))
+    }
+
+    #[cfg(test)]
+    pub fn apply_sync(&self, round: online::Round) -> Result<String> {
+        let mut state = self.start_apply(round)?;
+        while !self.apply_slice(&mut state, None)?.0 {}
+        self.finish_apply(state)
     }
 
     pub fn keep_sync_copies(&self) -> Result<usize> {
@@ -391,7 +512,7 @@ impl Store {
                 // Moving the head removes it from the old branch's index.
                 // Keep only one saved body at a time, in generation order.
                 let mut head = tx.prepare(
-                    "SELECT generation,state FROM cloud_queue WHERE entity=?1 ORDER BY generation LIMIT 1",
+                    "SELECT generation,state FROM cloud_queue WHERE entity=?1 AND rejected IS NOT 'history' ORDER BY generation LIMIT 1",
                 ).sql()?;
                 let mut fork = tx
                     .prepare(

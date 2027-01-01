@@ -36,7 +36,10 @@ const {assetPaths}=await import('data:text/javascript;base64,'+code)
 const plain='Plans & records for Tuesday.\n\n'.repeat(40000).slice(0,1048576)
 const path='assets/'+'a'.repeat(64), image='![img]('+path+')\n\n'
 const linked=plain.slice(0,-image.length)+image
+const url='[website](https://example.org/?a=1&b=2)\n\n'
+const external=plain.slice(0,-url.length)+url
 await time('1 MiB no links',2,()=>{for(let i=0;i<2;i++)assert.deepEqual(assetPaths(plain),[])})
+await time('1 MiB external link',1,()=>assert.deepEqual(assetPaths(external),[]))
 await time('1 MiB one link',1,()=>assert.deepEqual(assetPaths(linked),[path]))
 
 const entry=`

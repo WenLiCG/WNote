@@ -79,7 +79,10 @@ export const passwordRange = `${minPassword} 至 ${maxPassword} 个字符`;
 export function validNewPassword(value: unknown): value is string {
   if (typeof value !== "string" || !value.trim() || /[\p{Cs}\0\r\n]/u.test(value)) return false;
   const length = [...value].length;
-  return length >= minPassword && length <= maxPassword;
+  if (length < minPassword || length > maxPassword) return false;
+  const token = value.trim().toLowerCase();
+  return !/^(.)\1*$/u.test(token) && !/^(?:1234567890|0987654321)\d{1,2}$/.test(token)
+    && !["password123","qwertyuiop1","12345678910","abcdefghijk","abcdefghijkl"].includes(token);
 }
 
 export function validName(name: unknown, max: number): name is string {

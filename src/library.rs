@@ -9,6 +9,9 @@ use std::path::{Component, Path, PathBuf};
 use ulid::Ulid;
 use unicode_normalization::UnicodeNormalization;
 
+mod export;
+pub use export::{is_export, restore_export};
+
 type Result<T> = std::result::Result<T, String>;
 const DB: &str = "library.sqlite";
 
@@ -56,6 +59,7 @@ fn entries(dir: &Path) -> Result<Vec<PathBuf>> {
 pub fn inspect(root: &Path, dir: &Path) -> Result<Summary> {
     let root = local_dir(root)?;
     let path = local_dir(dir)?;
+    backup::check_library(&path)?;
     let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
     if key(&root).starts_with(key(&path)) || key(&path).starts_with(key(&root)) {
         return Err("请另选目录，两个笔记库不能相同或互相包含。".into());
@@ -147,21 +151,7 @@ fn relative(url: &str) -> Result<Option<PathBuf>> {
     if url.is_empty() || url.starts_with(['#', '/', '?']) || url.contains(':') {
         return Ok(None);
     }
-    let mut bytes = url.as_bytes();
-    let mut plain = Vec::new();
-    while let Some((&head, tail)) = bytes.split_first() {
-        if head == b'%'
-            && let Some([a, b, ..]) = tail.get(..2)
-            && let (Some(a), Some(b)) = ((*a as char).to_digit(16), (*b as char).to_digit(16))
-        {
-            plain.push((a * 16 + b) as u8);
-            bytes = &tail[2..];
-        } else {
-            plain.push(head);
-            bytes = tail;
-        }
-    }
-    let decoded = String::from_utf8(plain).map_err(|_| "附件地址编码无效")?;
+    let decoded = files::assets::decode_path(url)?;
     let path = PathBuf::from(decoded.strip_prefix("./").unwrap_or(&decoded));
     if path.as_os_str().is_empty()
         || path
@@ -205,6 +195,10 @@ impl Plan {
         let mut urls = BTreeMap::new();
         let mut resources = HashMap::new();
         for dest in files::assets::destinations(&body) {
+            let url = dest.strip_prefix("./").unwrap_or(&dest);
+            if url.starts_with("assets/") {
+                files::assets::classify(url)?;
+            }
             let Some(rel) = relative(&dest)? else {
                 continue;
             };
@@ -389,16 +383,6 @@ pub(crate) fn ensure_included(root: &Path, stage: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn verify_link(stage: &Path, href: &str) -> Result<()> {
-    if files::assets::managed_link(href) {
-        files::asset_path(stage, href)?;
-    } else {
-        let rel = relative(href)?.ok_or("附件路径无效")?;
-        checked_link(stage, &rel)?;
-    }
-    Ok(())
-}
-
 /// Resolve ordinary local resources for backup sizing and copying alike.
 /// Broken links and non-file syntax shouldn't prevent a backup.
 pub(crate) fn linked_sources<'a>(
@@ -407,7 +391,7 @@ pub(crate) fn linked_sources<'a>(
 ) -> Result<impl Iterator<Item = (PathBuf, PathBuf)> + 'a> {
     files::regular(root, true)?;
     let mut paths = BTreeSet::new();
-    store.visit_bodies(|body| {
+    store.visit_bodies(|_, _, body, _| {
         for url in files::assets::destinations(body) {
             if let Ok(Some(rel)) = relative(&url)
                 && !files::assets::managed_link(&url)
@@ -418,6 +402,7 @@ pub(crate) fn linked_sources<'a>(
                 paths.insert(rel);
             }
         }
+        Ok(())
     })?;
     Ok(paths
         .into_iter()
@@ -430,9 +415,33 @@ pub(crate) fn copy_linked_files(
     root: &Path,
     stage: &Path,
 ) -> Result<BTreeMap<String, String>> {
+    copy_sources(stage, linked_sources(store, root)?)
+}
+
+/// Only carry ordinary assets named in the selected Markdown. Never enumerate
+/// all local links or unrelated resources for a portable export.
+pub(crate) fn export_resources(
+    root: &Path,
+    stage: &Path,
+    hrefs: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>> {
+    files::regular(root, true)?;
+    copy_sources(
+        stage,
+        hrefs.iter().filter_map(|href| {
+            let rel = relative(href).ok()??;
+            checked_link(root, &rel).ok().map(|src| (rel, src))
+        }),
+    )
+}
+
+fn copy_sources(
+    stage: &Path,
+    sources: impl Iterator<Item = (PathBuf, PathBuf)>,
+) -> Result<BTreeMap<String, String>> {
     files::regular(stage, true)?;
     let mut hashes = BTreeMap::new();
-    for (rel, src) in linked_sources(store, root)? {
+    for (rel, src) in sources {
         let mut parent = stage.to_path_buf();
         if let Some(dir) = rel.parent() {
             for part in dir.iter() {
@@ -469,7 +478,7 @@ pub fn relocate(store: &Store, root: &Path, empty_dest: &Path) -> Result<()> {
         return Err("整库迁移需要一个空目录。".into());
     }
     let stage = info.path.join(format!(".qinote-{}.partial", Ulid::new()));
-    backup::backup(store, root, &stage)?;
+    backup::strict_copy(store, root, &stage)?;
     let result = (|| {
         prepare_copy(store, root, &stage)?;
         if entries(&info.path)?.as_slice() != std::slice::from_ref(&stage) {
@@ -518,6 +527,105 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn portable_restore_preserves_original_text_identity_and_only_included_resources() -> Result<()>
+    {
+        let d = Sandbox::new();
+        let root = d.folder("源库");
+        let source = d.0.join("导出包");
+        let dest = d.0.join("新库");
+        let owner = crate::store::new_id();
+        let link = files::attach_bytes(&root, &owner, Path::new("截图.png"), b"managed")?;
+        fs::write(root.join("assets/logo.png"), b"ordinary").unwrap();
+        let note = |text: String, draft| files::ExportNote {
+            id: crate::store::new_id(),
+            title: "同名 / 测试".into(),
+            tags: vec!["工作/设备".into(), "个人".into()],
+            text,
+            draft,
+        };
+        let notes = [
+            note(format!("草稿\r\n{link}\r\n![图](assets/logo.png)"), true),
+            note("---\n自定义: 1\n---\n正文\n".into(), false),
+        ];
+        files::export(&root, &source, &notes)?;
+        assert!(is_export(&source)?);
+        restore_export(&source, &dest)?;
+        assert!(!source.join(DB).exists());
+        assert!(restore_export(&source, &dest).is_err());
+        assert!(restore_export(&source, &source.join("不能覆盖")).is_err());
+        let store = Store::open(&dest.join(DB))?;
+        assert_eq!(store.notes()?.len(), notes.len());
+        for note in &notes {
+            let loaded = store.load(&note.id)?;
+            assert_eq!(loaded.title, note.title);
+            assert_eq!(loaded.body, note.text);
+            assert_eq!(loaded.tags, note.tags);
+            assert!(!loaded.dirty && !loaded.deleted);
+        }
+        let href = files::assets::asset_links(&link).next().unwrap();
+        assert_eq!(fs::read(dest.join(&href)).unwrap(), b"managed");
+        assert_eq!(fs::read(dest.join("assets/logo.png")).unwrap(), b"ordinary");
+        let reject = d.0.join("失败目标");
+        fs::remove_file(source.join("assets/logo.png")).unwrap();
+        assert!(restore_export(&source, &reject).is_err());
+        fs::write(source.join("assets/logo.png"), b"ordinary").unwrap();
+        fs::write(source.join(&href), b"damaged").unwrap();
+        assert!(restore_export(&source, &reject).is_err());
+        fs::remove_file(source.join(&href)).unwrap();
+        assert!(restore_export(&source, &reject).is_err());
+        assert!(!reject.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_export_restores_but_unsafe_or_tampered_packages_never_publish() -> Result<()> {
+        let d = Sandbox::new();
+        let root = d.folder("输入");
+        let source = d.0.join("导出");
+        let dest = d.0.join("恢复");
+        let notes = [files::ExportNote {
+            id: crate::store::new_id(),
+            title: "原文".into(),
+            tags: vec!["上级/子标签".into()],
+            text: "汉字开头".into(),
+            draft: false,
+        }];
+        files::export(&root, &source, &notes)?;
+        let path = source.join("manifest.json");
+        let mut original: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        original
+            .as_object_mut()
+            .unwrap()
+            .remove("linked_files_sha256");
+        let write = |value: &serde_json::Value| {
+            fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap()
+        };
+        write(&original);
+        restore_export(&source, &d.0.join("旧版"))?;
+        for (field, value) in [
+            ("file", serde_json::json!("../原文.md")),
+            ("id", serde_json::json!("bad")),
+            ("tags", serde_json::json!(["伪造"])),
+            ("added_header_bytes", serde_json::json!(1)),
+            ("added_header_bytes", serde_json::json!(99999)),
+            ("sha256", serde_json::json!("0".repeat(64))),
+        ] {
+            let mut invalid = original.clone();
+            invalid["notes"][0][field] = value;
+            write(&invalid);
+            assert!(restore_export(&source, &dest).is_err(), "{field}");
+            assert!(!dest.exists());
+        }
+        assert!(
+            !entries(&d.0)?
+                .iter()
+                .any(|p| p.extension().is_some_and(|e| e == "partial"))
+        );
+        Ok(())
     }
 
     #[test]

@@ -10,6 +10,11 @@ let browser
 async function profile(){
   const context=await browser.newContext({locale:'zh-CN',serviceWorkers:'block'})
   context.setDefaultTimeout(15000)
+  await context.addInitScript(()=>{
+    if(location.protocol==='about:')return
+    window.storageRequests=0
+    navigator.storage.persist=async()=>{window.storageRequests++;return false}
+  })
   context.on('page',p=>p.on('pageerror',e=>errors.push(e.message)))
   const page=await context.newPage()
   await page.goto(origin+'/#devices')
@@ -55,11 +60,20 @@ try {
   assert.equal(await login(page,'admin',key),200)
   const dialog=page.getByRole('dialog',{name:'账户与设备'})
   await dialog.getByText('测试电脑').waitFor()
+  assert.equal(await page.evaluate(()=>window.storageRequests),1)
   assert.equal(await dialog.getByLabel('服务地址').inputValue(),origin)
   assert.equal(await dialog.locator('form').count(),0)
   assert.equal(await page.getByText(/配对/).count(),0)
   const peer=await profile()
+  await peer.locator('.login input[type=checkbox]').uncheck()
   assert.equal(await login(peer,'admin',key),200)
+  await peer.getByRole('dialog',{name:'账户与设备'}).waitFor()
+  assert.equal(await peer.evaluate(()=>window.storageRequests),0)
+  assert.equal(await peer.evaluate(()=>localStorage.getItem('wnote:local-library')),null)
+  await peer.route('**/v2/session',route=>route.fulfill({status:503,json:{code:'test',message:'模拟异常'}}),{times:1})
+  await peer.reload()
+  await peer.locator('#username').waitFor()
+  await peer.reload()
   await peer.getByRole('dialog',{name:'账户与设备'}).waitFor()
   const tab=await page.context().newPage()
   await tab.goto(origin+'/#devices')
@@ -92,6 +106,9 @@ try {
   await input('username').fill(' '+username+' ')
   await save()
   await alert.filter({hasText:'11 至 256'}).waitFor()
+  await input('password').fill('📝'.repeat(11))
+  await save()
+  await alert.filter({hasText:'弱密码'}).waitFor()
   await input('password').fill(password)
   await save()
   await alert.filter({hasText:'不一致'}).waitFor()

@@ -13,6 +13,8 @@ impl Notebook {
             Panel::Cloud => "在线同步",
             Panel::KeepCloudCopies => "将冲突笔记保留为两份？",
             Panel::Directory(_) => "更换笔记库目录",
+            Panel::Portable(_) => "从 Markdown 导出包恢复",
+            Panel::WebLink(_) => "打开网页链接？",
             Panel::Busy => "正在处理笔记库",
             Panel::Conflict(_) => "磁盘和草稿都有修改",
             Panel::Recover(_) => "找回笔记文件",
@@ -34,6 +36,8 @@ impl Notebook {
             Panel::About => concat!("WNote  ", env!("CARGO_PKG_VERSION")),
             Panel::Info(s, _) => s.as_str(),
             Panel::Error(_) => "操作未完成",
+            Panel::Rescue(_) => "草稿写入失败，自动保存已暂停",
+            Panel::ConfirmQuit => "放弃未写入的修改并退出？",
             Panel::Context => "编辑",
         };
         if !floating(&panel) {
@@ -151,6 +155,33 @@ impl Notebook {
                     .text_color(t.text)
                     .line_clamp(3);
                 dismiss = false;
+            }
+            Panel::Portable(source) => {
+                ui.text(source.display().to_string())
+                    .text_size(14)
+                    .text_color(t.text)
+                    .line_clamp(3);
+                ui.text("将在所选位置新建笔记库，恢复正文、标题、标签和附件。导出时包含的草稿将成为保存版。当前库和原导出包保持不变。")
+                    .text_size(14).text_color(t.text).line_clamp(6);
+                if choice(ui, "选择恢复位置", I::FolderOpen, "新建子目录") {
+                    self.chrome.restore_source = Some(source.clone());
+                    ui.show_file_dialog("restore-export", FileDialog::open_folder());
+                }
+                choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::WebLink(href) => {
+                ui.text(href)
+                    .text_size(14)
+                    .text_color(t.text)
+                    .line_clamp(7)
+                    .tooltip(href);
+                if choice(ui, "在浏览器打开", I::ExternalLink, "") {
+                    crate::remote::open_http_link(href)?;
+                }
+                if choice(ui, "复制链接", I::Copy, "") {
+                    ui.copy_text(href);
+                }
+                choice(ui, "取消", I::Close, "Esc");
             }
             Panel::Directory(dir) => {
                 caption(ui, "当前目录");
@@ -358,10 +389,7 @@ impl Notebook {
                 if choice(ui, "打开附件文件夹", I::FolderOpen, "") {
                     if self.root.join("assets").join(id).exists() {
                         let dir = files::asset_dir(&self.root, id)?;
-                        Command::new("explorer.exe")
-                            .arg(dir)
-                            .spawn()
-                            .map_err(|e| e.to_string())?;
+                        explorer()?.arg(dir).spawn().map_err(|e| e.to_string())?;
                     } else {
                         next = Some(Panel::Info(
                             "附件".into(),
@@ -599,6 +627,38 @@ impl Notebook {
                     self.close(true)?;
                 }
                 choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::Rescue(s) => {
+                ui.text(s).text_size(14).text_color(t.text).line_clamp(5);
+                if choice(ui, "重试保存草稿", I::Save, "") {
+                    self.flush()?;
+                    self.notice("草稿已写入，自动保存已恢复");
+                }
+                if choice(ui, "复制当前正文", I::Copy, "") {
+                    ui.copy_text(self.editor.text());
+                    next = Some(Panel::Rescue(
+                        "已请求复制，请粘贴到其他位置确认内容完整。".into(),
+                    ));
+                }
+                if choice(ui, "导出当前正文副本", I::FolderOpen, "Markdown") {
+                    ui.show_file_dialog("rescue", FileDialog::open_folder());
+                }
+                choice(ui, "继续编辑", I::Close, "Esc");
+                if choice(ui, "仍要退出…", I::LogOut, "") {
+                    next = Some(Panel::ConfirmQuit);
+                }
+            }
+            Panel::ConfirmQuit => {
+                ui.text("退出会丢失尚未写入磁盘的修改。请确认已复制或导出需要的内容。")
+                    .text_size(14)
+                    .text_color(t.text)
+                    .line_clamp(4);
+                if choice(ui, "返回抢救草稿", I::Undo, "") {
+                    next = Some(Panel::Rescue("请先复制正文或导出副本。".into()));
+                }
+                if choice(ui, "放弃未写入的修改并退出", I::LogOut, "") {
+                    ui.quit();
+                }
             }
             Panel::About => {
                 ui.text("本地 Markdown 笔记")

@@ -34,7 +34,7 @@ async function credentials(env:Env, body:unknown, change:boolean, device:boolean
   const initial=same(attempt,await proof(env.OWNER_KEY));
   if (!change) return {username,attempt,initial,...(device?{name:body.name}:{})};
   const next=body.password;
-  check(validNewPassword(next),"invalid_password","新密码须为 "+passwordRange+"，不能全为空格");
+  check(validNewPassword(next),"invalid_password","新密码须为 "+passwordRange+"，请避免重复字符或常见弱密码");
   return {username,attempt,initial,replacement:await proof(next),reused:next===current || next===env.OWNER_KEY};
 }
 function respond(reply: Reply, cookies: string[] = []) {
@@ -141,7 +141,7 @@ async function storeUpload(req:Request, env:Env, key:string, lease:string, sha:s
     check(bytes.length===length && await hash(bytes)===sha,"invalid_manifest","正文摘要或长度不符");
     const text = decode(bytes,true);
     check(!text.includes("\0"),"invalid_text","正文含空字符，无法作为文本打开");
-    try { registration.paths=assetPaths(text); }
+    try { registration.paths=assetPaths(text,()=>{registration.ordinary=true;}); }
     catch { fail(422,"invalid_path","正文中含无效的本地附件链接"); }
     check(registration.paths.length<=512,"invalid_manifest","正文引用的附件数过多");
     const end = (text.codePointAt(511) ?? 0) > 0xffff ? 513 : 512;
@@ -219,7 +219,7 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
   const c: Call = {
     verb,path,query,web:!auth,
     token:await hash(auth ? "device:"+auth.slice(7) : sessionScope+(session ?? "")),
-    ip:await hash("source:"+(req.headers.get("CF-Connecting-IP") ?? "local")),
+    ip:await hash("source:"+loginSource(req.headers.get("CF-Connecting-IP"))),
     owner:await hash("owner:"+env.OWNER_KEY),
   };
   const library=env.LIBRARY.getByName("personal-v2");
@@ -264,10 +264,11 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
     checkStored(object,sha256,bytes);
     const text=decode(new Uint8Array(await object.arrayBuffer()),true);
     let recheckedPaths:string[];
-    try { recheckedPaths=assetPaths(text); }
+    let ordinary=false;
+    try { recheckedPaths=assetPaths(text,()=>{ordinary=true;}); }
     catch { return respond(reply); }
     if (recheckedPaths.length<=512) {
-      return respond(await stub.execute({...c,batch:[{...c.batch[0]!,recheckedPaths}]}));
+      return respond(await stub.execute({...c,batch:[{...c.batch[0]!,recheckedPaths,ordinary}]}));
     }
   }
   if (path==="/v2/session") {
@@ -275,6 +276,23 @@ async function api(req:Request, env:Env, url:URL):Promise<Response> {
     if (verb==="DELETE" && reply.status===204) return respond(reply,[cookie("wnote","",0)]);
   }
   return respond(reply);
+}
+
+// CF supplies the client address. Normalize compressed and expanded IPv6
+// before grouping privacy addresses, without retaining raw IPs in storage.
+function loginSource(ip:string|null) {
+  if (!ip?.includes(":")) return ip || "local";
+  try {
+    const host=new URL("http://["+ip+"]/").hostname.slice(1,-1);
+    const [front,back]=host.split("::");
+    const left=front ? front.split(":") : [], right=back ? back.split(":") : [];
+    const words=[...left,...Array(8-left.length-right.length).fill("0"),...right];
+    if (words.slice(0,6).join(":")==="0:0:0:0:0:ffff") {
+      const n=parseInt(words[6]+words[7].padStart(4,"0"),16);
+      return [n>>>24,n>>>16&255,n>>>8&255,n&255].join(".");
+    }
+    return words.slice(0,4).join(":")+"::/64";
+  } catch { return "local"; }
 }
 
 export default {
@@ -285,7 +303,9 @@ export default {
     catch (error) {
       if (error instanceof Failure) return respond({status:error.status,data:error.problem});
       // Keep request bodies, credentials, paths and runtime exception details out of logs.
-      console.error(JSON.stringify({event:"sync_failed",method:req.method}));
+      const category=error instanceof TypeError ? "type" : error instanceof RangeError ? "range"
+        : error instanceof SyntaxError ? "syntax" : error instanceof DOMException ? "runtime" : "internal";
+      console.error(JSON.stringify({event:"sync_failed",method:req.method,category}));
       return respond({status:503,data:{code:"unavailable",message:"服务暂时不可用，请保留原操作后重试",retryable:true}});
     }
   },

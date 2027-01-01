@@ -1,5 +1,5 @@
-//! A portable, non-destructive Markdown snapshot. Only managed files linked
-//! from exported documents are included, never unrelated or trashed assets.
+//! A portable Markdown snapshot. Copy only files under assets/ referenced by
+//! exported notes. Ordinary relative files never enter the managed manifest.
 
 use super::*;
 use serde_json::json;
@@ -14,7 +14,7 @@ pub struct ExportNote {
     pub draft: bool,
 }
 
-fn filename(index: usize, title: &str) -> String {
+pub(crate) fn filename(index: usize, title: &str) -> String {
     // The numeric prefix also prevents Windows device names (CON, AUX, …)
     // and collisions between identically titled or case-differing notes.
     let name: String = title
@@ -34,13 +34,13 @@ fn filename(index: usize, title: &str) -> String {
 /// Do not reserialize user-authored YAML. If metadata already exists, preserve
 /// it byte-for-byte and keep the complete tag list in the manifest. Otherwise
 /// JSON strings in a YAML sequence can represent arbitrary Unicode tag paths.
-fn front_matter(note: &ExportNote) -> String {
-    let body = note.text.trim_start_matches('\u{feff}');
+pub(crate) fn front_matter(text: &str, tags: &[String]) -> String {
+    let body = text.trim_start_matches('\u{feff}');
     let first = body.lines().next().unwrap_or_default().trim();
-    if note.tags.is_empty() || matches!(first, "---" | "+++") {
+    if tags.is_empty() || matches!(first, "---" | "+++") {
         return String::new();
     }
-    format!("---\ntags: {}\n---\n", json!(note.tags))
+    format!("---\ntags: {}\n---\n", json!(tags))
 }
 
 fn snapshot<T: Borrow<ExportNote>>(
@@ -49,18 +49,25 @@ fn snapshot<T: Borrow<ExportNote>>(
     notes: impl Iterator<Item = Result<T, String>>,
 ) -> Result<(), String> {
     let mut files = BTreeSet::new();
+    let mut ordinary = BTreeSet::new();
     let mut entries = Vec::with_capacity(notes.size_hint().0);
     for (i, note) in notes.enumerate() {
         let item = note?;
         let note = item.borrow();
         let name = filename(i + 1, &note.title);
-        let header = front_matter(note);
+        let header = front_matter(&note.text, &note.tags);
         let mut out = String::with_capacity(header.len() + note.text.len());
         out.push_str(&header);
         out.push_str(&note.text);
         write_new(&directory.join(&name), out.as_bytes())
             .map_err(|e| format!("无法导出 {name}，{e}"))?;
-        links(&note.text, &mut files);
+        for href in assets::asset_links(&note.text) {
+            if assets::classify(&href)? {
+                files.insert(href);
+            } else {
+                ordinary.insert(href);
+            }
+        }
         entries.push(json!({
             "id": note.id, "title": note.title, "file": name, "tags": note.tags,
             "draft": note.draft, "added_header_bytes": header.len(),
@@ -70,13 +77,15 @@ fn snapshot<T: Borrow<ExportNote>>(
     for href in &files {
         assets::export_asset(root, directory, href)?;
     }
-    let data = json!({"format":"qinote-markdown","version":2,"notes":entries,"assets":files});
+    let linked = crate::library::export_resources(root, directory, &ordinary)?;
+    let data = json!({"format":"qinote-markdown","version":2,"notes":entries,"assets":files,"linked_files_sha256":linked});
     let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
     write_new(&directory.join("manifest.json"), &bytes).map_err(|e| e.to_string())
 }
 
 /// Destination must be a new child of an existing directory. Publish only
 /// after every note, asset and the manifest have been written successfully.
+#[cfg(test)]
 pub fn export(root: &Path, dest: &Path, notes: &[ExportNote]) -> Result<(), String> {
     export_iter(root, dest, notes.iter().map(Ok))
 }

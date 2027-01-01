@@ -1,4 +1,5 @@
 use super::*;
+mod recovery;
 mod scratch;
 
 #[test]

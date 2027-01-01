@@ -300,6 +300,8 @@ fn reindex_before_a_watch_event_preserves_pending_edits_and_refreshes_clean_page
     for (full, text) in [(true, "备份前的变动"), (false, "导出前的变动")] {
         fs::write(&path, text).unwrap();
         nb.archive(&dest.0, full)?;
+        assert!(nb.busy());
+        nb.finish_work()?;
         assert_eq!(nb.editor.text(), text);
         nb.panel = None;
     }

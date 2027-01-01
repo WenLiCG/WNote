@@ -70,8 +70,240 @@ async function spec(name,run){
     process.exitCode=1
   } finally {await context.close()}
 }
+// Change the reply only for the next navigation. Keep the cached shell and
+// all IndexedDB operations real, including edits while authentication waits.
+async function bootFault(page){
+  await page.addInitScript(()=>{
+    const status=sessionStorage.getItem('fault')
+    const send=window.fetch
+    window.fetch=(url,options)=>{
+      const match=status==='info'?url.endsWith('/info'):url==='/v2/session'
+      if(!status||!match||options?.method!=='GET')return send(url,options)
+      const problem=code=>new Response(JSON.stringify({code:'test',message:'模拟服务异常'}),{status:code})
+      if(status!=='slow')return Promise.resolve(problem(status==='info'?503:Number(status)))
+      return new Promise((resolve,reject)=>{
+        options.signal.addEventListener('abort',()=>reject(options.signal.reason))
+        window.refuse=()=>resolve(problem(401))
+      })
+    }
+  })
+}
 try{
   browser=await chromium.launch({channel:process.env.WNOTE_BROWSER||'chrome',headless:true})
+  await spec('trusted cache opens on 429, 503 and timeout, closes on a delayed 401',async page=>{
+    await create(page,'离线打开')
+    await bootFault(page)
+    for(const status of ['429','503','info','slow']){
+      await page.evaluate(s=>sessionStorage.setItem('fault',s),status)
+      await page.reload()
+      await seeTitle(page,'离线打开')
+    }
+    await title(page).fill('等待鉴权时修改')
+    await local(page)
+    await page.evaluate(()=>window.refuse())
+    await page.locator('#username').waitFor()
+    assert.equal(await page.evaluate(()=>localStorage.getItem('wnote:local-library')),null)
+    assert.equal((await countRecords(page)).drafts,1)
+    await page.reload()
+    await page.waitForFunction(()=>!!window.refuse)
+    await page.evaluate(()=>window.refuse())
+    await page.locator('#username').waitFor()
+  })
+  await spec('explicit 403 cannot unlock the local library',async page=>{
+    await bootFault(page)
+    await page.evaluate(()=>sessionStorage.setItem('fault','403'))
+    await page.reload()
+    await page.locator('#username').waitFor()
+    assert.equal(await page.locator('.workspace').count(),0)
+    assert.equal(await page.evaluate(()=>localStorage.getItem('wnote:local-library')),null)
+  })
+  await spec('reader 2 and 3 work offline, future readers and writers keep unsent saves',async(page,context)=>{
+    await page.addInitScript(()=>{
+      const send=window.fetch
+      window.fetch=async(url,options)=>{
+        const reply=await send(url,options)
+        if(!url.endsWith('/info')||!reply.ok)return reply
+        return Response.json({...await reply.json(),...JSON.parse(sessionStorage.getItem('schema'))})
+      }
+    })
+    const schema=(readSchema,minWriterSchema=2)=>page.evaluate(
+      value=>sessionStorage.setItem('schema',JSON.stringify(value)),{readSchema,minWriterSchema})
+    const cached=()=>page.evaluate(()=>JSON.parse(localStorage.getItem('wnote:local-library')).readSchema)
+    await schema(2)
+    await page.reload()
+    await create(page,'读取旧版')
+    assert.equal(await cached(),2)
+    await schema(3)
+    await page.reload()
+    await seeTitle(page,'读取旧版')
+    await page.locator('.side footer').getByText('已同步',{exact:true}).waitFor()
+    assert.equal(await cached(),3)
+    await context.setOffline(true)
+    await page.reload()
+    await seeTitle(page,'读取旧版')
+    await title(page).fill('保留离线版本')
+    await local(page)
+    await page.locator('.tools .primary').click()
+    await page.locator('.tools').getByText(/1 版待发送/).waitFor()
+    let sends=0
+    page.on('request',r=>{if(r.url().endsWith('/commit'))sends++})
+    await schema(4)
+    await context.setOffline(false)
+    await page.locator('.notice').getByText(/网页版本过旧/).waitFor()
+    await schema(3,3)
+    await page.getByTitle('立即同步').click()
+    await page.locator('.notice').getByText(/只读或需要升级/).waitFor()
+    assert.equal(sends,0)
+    assert.equal((await countRecords(page)).queue,1)
+    await schema(3)
+    await page.getByTitle('立即同步').click()
+    await saved(page,2)
+    assert.equal(sends,1)
+    await schema(4)
+    await page.reload()
+    await page.locator('.login [role=alert]').filter({hasText:'网页版本过旧'}).waitFor()
+    assert.equal(await cached(),3)
+  })
+  await spec('closed tab hands off its draft once and Save does not resurrect it',async(page,context)=>{
+    await create(page,'原始标题')
+    await title(page).fill('关闭前的草稿')
+    await local(page)
+    await page.close()
+    const next=await tab(context)
+    await seeTitle(next,'关闭前的草稿')
+    await title(next).fill('接手修改并保存')
+    await local(next)
+    assert.equal((await countRecords(next)).drafts,1)
+    await next.locator('.tools .primary').click()
+    await saved(next,2)
+    assert.equal((await countRecords(next)).drafts,0)
+    await next.close()
+    const reopened=await tab(context)
+    await seeTitle(reopened,'接手修改并保存')
+    await saved(reopened,2)
+  })
+  await spec('only confirmed retired tags are removed, all generations replay in order',async(page,context)=>{
+    const synced=()=>page.locator('.side footer').getByText('已同步',{exact:true}).waitFor()
+    await create(page,'带标签的笔记')
+    const labels=['将要移除','继续保留']
+    for(const tag of labels){
+      await page.getByTitle('新建标签',{exact:true}).click()
+      await page.locator('dialog input').fill(tag)
+      await page.locator('dialog .primary').click()
+      await page.getByTitle('编辑标签 '+tag).waitFor()
+      await synced()
+    }
+    await page.getByRole('button',{name:'添加标签'}).click()
+    for(const tag of labels)await page.locator('dialog').getByText(tag,{exact:true}).click()
+    await page.locator('dialog .primary').click()
+    await local(page)
+    await page.locator('.tools .primary').click()
+    await saved(page,2)
+    await context.setOffline(true)
+    for(const index of [1,2]){
+      await title(page).fill('带标签的离线版本 '+index)
+      await local(page)
+      await page.locator('.tools .primary').click()
+      await page.locator('.tools').getByText(new RegExp(index+' 版待发送')).waitFor()
+    }
+    const remote=await browser.newContext({locale:'zh-CN'})
+    try{
+      const peer=await tab(remote,true)
+      await peer.getByTitle('编辑标签 将要移除').click()
+      await peer.getByRole('button',{name:'删除标签'}).click()
+      await peer.getByTitle('编辑标签 将要移除').waitFor({state:'hidden'})
+      await peer.locator('.side footer').getByText('已同步',{exact:true}).waitFor()
+    }finally{await remote.close()}
+    const ops=[]
+    page.on('request',r=>{
+      if(r.url().endsWith('/commit'))ops.push(JSON.parse(r.postDataJSON().ops[0]))
+    })
+    await context.setOffline(false)
+    await saved(page,4)
+    assert.deepEqual(ops.map(o=>o.baseRev),[2,2,3,3])
+    assert.deepEqual(ops.map(o=>o.state.tagIds.length),[2,1,2,1])
+    assert.equal(new Set(ops.map(o=>o.opId)).size,4)
+    await page.locator('.labels').getByText('继续保留').waitFor()
+    assert.equal(await page.locator('.labels').getByText('将要移除').count(),0)
+
+    // A contradictory rejection must never strip a tag that is still live.
+    await page.evaluate(()=>{
+      const send=window.fetch
+      window.fetch=(url,options)=>{
+        if(!url.endsWith('/commit'))return send(url,options)
+        window.fetch=send
+        const {opId,state}=JSON.parse(JSON.parse(options.body).ops[0])
+        const problem={code:'stale_tag',invalidTags:state.tagIds,currentRev:1,message:'模拟标签拒绝'}
+        return Promise.resolve(Response.json({results:[{opId,ok:false,problem}]}))
+      }
+    })
+    await title(page).fill('手动重试并保留标签')
+    await local(page)
+    await page.locator('.tools .primary').click()
+    await page.locator('.notice').getByText(/需要处理/).click()
+    await page.locator('dialog').getByRole('button',{name:'重试',exact:true}).click()
+    await saved(page,5)
+    await page.locator('dialog').getByLabel('关闭').click()
+    await page.locator('.labels').getByText('继续保留').waitFor()
+  })
+  await spec('interrupted upload does not block unrelated saves or lose pasted table text',async(page,context)=>{
+    await context.setOffline(true)
+    await page.locator('.create').click()
+    await seeTitle(page,'')
+    await title(page).fill('等待重传')
+    await page.locator('.cm-content').evaluate(el=>{
+      const clipboardData=new DataTransfer()
+      clipboardData.items.add(new File(['image'],'clipboard.png',{type:'image/png'}))
+      clipboardData.setData('text/plain','表格甲\t表格乙')
+      el.dispatchEvent(new ClipboardEvent('paste',{clipboardData,bubbles:true,cancelable:true}))
+    })
+    await page.locator('.cm-content').getByText(/表格甲/).waitFor()
+    const blobs=(await countRecords(page)).blobs
+    await page.locator('input[type=file]').evaluate(input=>{
+      const transfer=new DataTransfer()
+      const file=new File(['small'],'模拟过大附件.txt')
+      Object.defineProperty(file,'size',{value:65*1024*1024})
+      transfer.items.add(new File(['valid'],'先选的文件.txt'))
+      transfer.items.add(file)
+      input.files=transfer.files
+      input.dispatchEvent(new Event('change',{bubbles:true}))
+    })
+    await page.getByRole('alert').filter({hasText:'附件过大'}).waitFor()
+    assert.equal((await countRecords(page)).blobs,blobs)
+    await page.getByLabel('关闭提示').click()
+    await page.locator('input[type=file]').setInputFiles({name:'上传.txt',mimeType:'text/plain',buffer:Buffer.alloc(128*1024)})
+    await page.locator('.cm-content').getByText(/上传.txt/).first().waitFor()
+    await local(page)
+    assert.equal(await page.locator('.cm-content').getByText(/clipboard.png/).count(),0)
+    await page.locator('.tools .primary').click()
+    await page.locator('.tools').getByText(/1 版待发送/).waitFor()
+    await page.locator('.create').click()
+    await seeTitle(page,'')
+    await title(page).fill('独立笔记')
+    await local(page)
+    await page.locator('.tools .primary').click()
+    await page.locator('.tools').getByText(/1 版待发送/).waitFor()
+    await page.evaluate(()=>{
+      const send=window.fetch,schedule=window.setTimeout
+      window.setTimeout=(fn,delay,...args)=>{
+        if(delay>120000)window.uploadWait=delay
+        return schedule(fn,delay,...args)
+      }
+      window.fetch=(url,options)=>url.includes('purpose=asset')&&options.method==='PUT'
+        ? Promise.resolve(Response.json({code:'test',message:'模拟上传中断'},{status:503}))
+        : send(url,options)
+      window.recover=()=>{window.fetch=send;window.setTimeout=schedule}
+    })
+    await context.setOffline(false)
+    await saved(page,1)
+    await page.locator('.notice').getByText(/文件上传中断/).waitFor()
+    assert.equal((await countRecords(page)).queue,1)
+    assert(await page.evaluate(()=>window.uploadWait>120000&&window.uploadWait<=14*60000))
+    await page.evaluate(()=>window.recover())
+    await page.getByTitle('立即同步').click()
+    await page.locator('.side footer').getByText('已同步',{exact:true}).waitFor()
+    assert.equal((await countRecords(page)).queue,0)
+  })
   await spec('long Unicode titles keep whole characters and room for copy suffixes',async page=>{
     const name='A'+'📝'.repeat(1023)
     await create(page,name)
@@ -221,11 +453,21 @@ try{
     if(queue){
       await peer.locator('.tools .primary').click()
       await peer.locator('.tools').getByText('1 版待发送',{exact:false}).waitFor()
+      // Force this tab's automatic sync to queue behind its pending DELETE.
+      await page.locator('.side footer').getByText(/同步中/).waitFor()
     }
+    let resumed=0
+    page.on('request',r=>{if(r.url().endsWith('/session')&&r.method()==='GET')resumed++})
     await page.evaluate(()=>window.finishLogout())
     await page.locator('dialog [role=alert]').filter({hasText:'已保留缓存'}).waitFor()
+    await peer.locator('#username').waitFor()
+    assert.equal(resumed,0)
+    assert.equal(await page.locator('.workspace').count(),0)
+    assert.equal(await page.evaluate(()=>localStorage.getItem('wnote:local-library')),null)
     assert.equal((await countRecords(page))[queue?'queue':'drafts'],1)
     await peer.close()
+    await page.getByRole('button',{name:'重新登录'}).click()
+    await page.locator('#username').waitFor()
     await page.reload()
     await page.locator('#username').fill('admin')
     await page.locator('#password').fill(key)

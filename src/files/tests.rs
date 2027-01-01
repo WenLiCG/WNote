@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn sync_manifest_matches_worker_fixtures() {
+    let samples = include_str!("../../cloud/worker/asset-paths.json")
+        .replace("$hash", &format!("{:x}", Sha256::digest(b"attachment")))
+        .replace("$owner", "00000000000000000000000007");
+    let fixtures: Vec<(String, Option<std::collections::BTreeSet<String>>)> =
+        serde_json::from_str(&samples).unwrap();
+    for (body, expected) in fixtures {
+        let mut paths = std::collections::BTreeSet::new();
+        let result = links(&body, &mut paths);
+        assert_eq!(result.map(|_| paths).ok(), expected, "{body}");
+    }
+}
+
+#[test]
 fn asset_filter_preserves_entity_and_reference_destinations() {
     for input in [
         "正文含 assets/ 和 &，无链接",
@@ -320,4 +334,29 @@ fn export_never_publishes_incomplete_assets() {
     let dest = dir.0.join("bad");
     assert!(export(&dir.0, &dest, &[doc]).is_err());
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 0);
+}
+
+#[test]
+fn ordinary_asset_exports_only_the_linked_resource_and_missing_managed_links_stay_strict() {
+    let dir = TestDir::new();
+    let media = dir.0.join("assets");
+    fs::create_dir(&media).unwrap();
+    fs::write(media.join("logo.png"), b"logo").unwrap();
+    fs::write(media.join("private.png"), b"private").unwrap();
+    let doc = note(
+        "![图](assets/logo.png) [普通](assets/unavailable.jpg)",
+        "id",
+    );
+    let dest = dir.0.join("导出");
+    export(&dir.0, &dest, &[doc]).unwrap();
+    assert_eq!(fs::read(dest.join("assets/logo.png")).unwrap(), b"logo");
+    assert!(!dest.join("assets/private.png").exists());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(dest.join("manifest.json")).unwrap()).unwrap();
+    assert!(manifest["assets"].as_array().unwrap().is_empty());
+    assert!(manifest["linked_files_sha256"]["assets/logo.png"].is_string());
+    let missing = note(&format!("[托管](assets/{}.jpg)", "f".repeat(64)), "id");
+    let invalid = dir.0.join("缺件导出");
+    assert!(export(&dir.0, &invalid, &[missing]).is_err());
+    assert!(!invalid.exists());
 }

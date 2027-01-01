@@ -161,7 +161,85 @@ fn desktop_worker_roundtrip() -> R<()> {
             assert_eq!(fs::read(root.join(path)).unwrap(), b"sample");
         }
     }
+    // A legacy oversized attachment is still present in the local journal.
+    // The corrected save must reach the other device without uploading it.
+    let oversized = format!("assets/{}.txt", "a".repeat(64));
+    let oversized_file = a.join(&oversized);
+    fs::File::create_new(&oversized_file)
+        .unwrap()
+        .set_len(70 * 1024 * 1024)
+        .unwrap();
+    let fixed = s.create("超限后修正", &format!("[旧附件]({oversized})"), &[])?;
+    let mut edited = s.load(&fixed)?;
+    edited.body = "修正内容".into();
+    s.save_current(&mut edited)?;
+    sync(&a, &s, &c)?;
+    sync(&b, &other, &c)?;
+    assert_eq!(other.load(&fixed)?.body, "修正内容");
+    assert_eq!(
+        fs::metadata(&oversized_file).unwrap().len(),
+        70 * 1024 * 1024
+    );
+    let history = c.json("GET", &format!("/history/{fixed}?epoch={epoch}"), None)?;
+    assert_eq!(history["events"].as_array().unwrap().len(), 1);
+    // A copied README link has no object in either library. Upgrade the
+    // reader floor with the first committed version, then sync both ways.
+    assert_eq!(c.json("GET", "/info", None)?["readSchema"], 2);
+    let text = "![logo](assets/logo.png)";
+    let linked = s.create("外部资源链接", text, &[])?;
+    sync(&a, &s, &c)?;
+    assert_eq!(c.json("GET", "/info", None)?["readSchema"], 3);
+    sync(&b, &other, &c)?;
+    let mut note = other.load(&linked)?;
+    assert_eq!(note.body, text);
+    note.title = "同步后修改标题".into();
+    other.save_current(&mut note)?;
+    sync(&b, &other, &c)?;
+    sync(&a, &s, &c)?;
+    let back = s.load(&linked)?;
+    assert_eq!(back.title, note.title);
+    assert_eq!(back.body, text);
     c.revoke()?;
     assert!(matches!(c.json("GET", "/info", None), Err(e) if e.starts_with("HTTP 401 ")));
+    Ok(())
+}
+
+#[test]
+#[ignore = "local upload throttled to about 2 Mbit/s for 36 seconds"]
+fn slow_upload_survives_a_thirty_second_transfer() -> R<()> {
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        time::{Duration, Instant},
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let len = 10 * 1024 * 1024;
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            header.push(byte[0]);
+        }
+        let mut data = [0; 65536];
+        for _ in 0..len / data.len() {
+            stream.read_exact(&mut data).unwrap();
+            assert!(data.iter().all(|&b| b == 42));
+            std::thread::sleep(Duration::from_millis(225));
+        }
+        stream
+            .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+            .unwrap();
+    });
+    let start = Instant::now();
+    let (status, _) = request(&origin, "PUT", "/v2/local", None, &vec![42; len], true)?;
+    server.join().unwrap();
+    assert_eq!(status, 204);
+    assert!(start.elapsed() > Duration::from_secs(30));
     Ok(())
 }

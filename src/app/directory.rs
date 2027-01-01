@@ -13,9 +13,11 @@ pub(super) enum Operation {
     Switch,
 }
 
-enum Completed {
+pub(super) enum Completed {
     Merged(String),
     Switch(PathBuf),
+    Info(String, String),
+    Attached(String, String, Option<String>),
 }
 
 #[derive(Default)]
@@ -27,6 +29,7 @@ pub(super) struct Directory {
     focused: bool,
     monitor: Option<Monitor>,
     automatic: automatic::Automatic,
+    backup_warning: Option<String>,
     job: Option<JoinHandle<R<Completed>>>,
     pub(super) checking: bool,
 }
@@ -108,15 +111,31 @@ fn write_json(settings: &Path, value: &(impl Serialize + ?Sized)) -> R {
     result
 }
 
-pub(super) fn startup(bin: &Path) -> R<(PathBuf, Option<PathBuf>)> {
-    let mut args = env::args_os().skip(1);
+pub(super) fn startup(
+    bin: &Path,
+    files: &mut std::collections::VecDeque<PathBuf>,
+) -> R<(PathBuf, Option<PathBuf>)> {
+    let mut args = env::args_os().skip(1).peekable();
+    let library = if args.peek().is_some_and(|s| s == "--library") {
+        args.next();
+        Some(PathBuf::from(args.next().ok_or("请指定本地库目录")?))
+    } else {
+        None
+    };
+    for arg in args {
+        let path = PathBuf::from(arg);
+        if !path.is_file() {
+            return Err(format!(
+                "找不到文件 {}。用法为 WNote.exe [--library 本地目录] [文件…]",
+                path.display()
+            ));
+        }
+        files.push_back(path);
+    }
     // The public name changed in 0.4.1. Preserve library and settings
     // paths so upgrading QiNote never silently opens an empty notebook.
-    let (default, config) = match args.next() {
-        Some(s) if s == "--library" => {
-            (PathBuf::from(args.next().ok_or("请指定本地库目录")?), None)
-        }
-        Some(_) => return Err("启动参数为 --library 本地目录".into()),
+    let (default, config) = match library {
+        Some(path) => (path, None),
         _ if bin.join("portable").is_file() => (
             bin.join("notes-data"),
             Some(bin.join("qinote.library.json")),
@@ -167,8 +186,77 @@ pub(super) fn startup(bin: &Path) -> R<(PathBuf, Option<PathBuf>)> {
 }
 
 impl Notebook {
+    pub(super) fn choose_directory(&mut self, path: &Path) -> R {
+        self.panel = Some(
+            if !files::present(&path.join(DB))? && library::is_export(path)? {
+                Panel::Portable(path.to_owned())
+            } else {
+                Panel::Directory(library::inspect(&self.root, path)?)
+            },
+        );
+        Ok(())
+    }
+    pub(super) fn restore_package(&mut self, source: PathBuf, parent: &Path) -> R {
+        let parent = library::local_dir(parent)?;
+        let root = library::local_dir(&self.root)?;
+        let key = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        if key(&parent).starts_with(key(&root)) {
+            return Err("请在当前库以外选择恢复位置。".into());
+        }
+        let dest = parent.join(format!("WNote-恢复-{}", ulid::Ulid::new()));
+        self.background(move || {
+            library::restore_export(&source, &dest)?;
+            Ok(Completed::Info(
+                "已恢复到新笔记库".into(),
+                format!(
+                    "{}\n\n当前库未切换。可从「更换笔记库目录」打开这个新库。",
+                    dest.display()
+                ),
+            ))
+        })
+    }
     pub(super) fn busy(&self) -> bool {
         self.directory.job.is_some()
+    }
+
+    pub(super) fn background(&mut self, work: impl FnOnce() -> R<Completed> + Send + 'static) -> R {
+        if self.busy() {
+            return Err("正在处理上一项任务，请稍后再试。".into());
+        }
+        self.directory.job = Some(
+            std::thread::Builder::new()
+                .name("notebook-files".into())
+                .spawn(work)
+                .map_err(|e| e.to_string())?,
+        );
+        self.panel = Some(Panel::Busy);
+        Ok(())
+    }
+
+    pub(super) fn attach_files(&mut self, id: String, paths: Vec<PathBuf>) -> R {
+        let attach = if self.store.sync_enabled()? {
+            files::assets::attach_for_sync
+        } else {
+            files::attach
+        };
+        let root = self.root.clone();
+        self.background(move || {
+            let mut links = String::new();
+            let mut failed = None;
+            for path in paths {
+                match attach(&root, &id, &path) {
+                    Ok(link) => links.push_str(&format!("\n{link}\n")),
+                    Err(e) => {
+                        failed = Some(format!(
+                            "{} 未添加，后续文件已停止处理。{e}",
+                            path.display()
+                        ));
+                        break;
+                    }
+                }
+            }
+            Ok(Completed::Attached(id, links, failed))
+        })
     }
 
     pub(super) fn change_directory(&mut self, summary: &library::Summary, op: Operation) -> R {
@@ -241,24 +329,47 @@ impl Notebook {
         Ok(())
     }
 
+    pub(super) fn finish_work(&mut self) -> R {
+        self.panel = None;
+        let job = self.directory.job.take().ok_or("没有待完成的任务")?;
+        let done = job.join().map_err(|_| "后台任务中断，当前目录未切换。")?;
+        // Export and backup may have reindexed an outside edit before failing.
+        self.refresh()?;
+        if !self.dirty()
+            && let Some(n) = &self.note
+            && self.store.saved_changed(n)?
+        {
+            self.remember();
+            self.load_current();
+        }
+        match done? {
+            Completed::Merged(msg) => self.panel = Some(Panel::Info("合并结果".into(), msg)),
+            Completed::Switch(path) => self.switch_directory(path)?,
+            Completed::Info(title, msg) => self.panel = Some(Panel::Info(title, msg)),
+            Completed::Attached(id, links, error) => {
+                if self.readonly || self.note.as_ref().is_none_or(|n| n.id != id) {
+                    return Err("当前页面已改变，未插入附件链接。".into());
+                }
+                if !links.is_empty() {
+                    self.editor.insert(&links);
+                    self.editor.focus();
+                }
+                if let Some(e) = error {
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn directory_frame(&mut self, ui: &mut cpui::Ui<'_>) -> R {
         if let Some(job) = &self.directory.job {
             if !job.is_finished() {
                 ui.request_repaint_after(Duration::from_millis(80));
                 return Ok(());
             }
-            self.panel = None;
-            let job = self.directory.job.take().unwrap();
-            let done = job.join().map_err(|_| "目录操作中断，当前目录未切换。")?;
-            // A partial, explicitly reported import is still visible immediately.
-            self.refresh()?;
-            match done? {
-                Completed::Merged(msg) => self.panel = Some(Panel::Info("合并结果".into(), msg)),
-                Completed::Switch(path) => {
-                    self.switch_directory(path)?;
-                    ui.set_appearance(self.session.workspace.mode.cpui());
-                }
-            }
+            self.finish_work()?;
+            ui.set_appearance(self.session.workspace.mode.cpui());
             ui.request_repaint();
         }
         let focused = ui.window_focused();
@@ -279,10 +390,18 @@ impl Notebook {
             m.scan(false)?;
         }
         self.directory.focused = focused;
-        if !cfg!(test) && self.directory.enabled {
-            self.directory.automatic.frame(&self.root, ui);
+        if !cfg!(test)
+            && self.directory.enabled
+            && let Some(warning) = self.directory.automatic.frame(&self.root, ui)
+        {
+            self.directory.backup_warning = Some(warning);
         }
         if self.panel.is_some() || self.editor.composing() {
+            return Ok(());
+        }
+        if focused && let Some(warning) = self.directory.backup_warning.take() {
+            self.panel = Some(Panel::Info("自动备份未完整完成".into(), warning));
+            ui.request_repaint();
             return Ok(());
         }
         while let Some(m) = &self.directory.monitor {

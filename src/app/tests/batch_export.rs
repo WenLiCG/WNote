@@ -23,6 +23,8 @@ fn selected_export_preserves_order_and_omits_draft_and_unselected_content() -> R
     nb.editor.insert("未选中的活动页");
     let before = nb.editor.text();
     nb.export_selected(&output.0, &targets)?;
+    assert!(nb.busy());
+    nb.finish_work()?;
     assert_eq!(nb.editor.text(), before);
     assert!(nb.editor.dirty());
     assert_eq!(nb.store.load(&b)?.body, draft);
@@ -89,26 +91,30 @@ fn selected_export_refuses_invalid_or_stale_batches_without_partial_files() -> R
     ] {
         assert!(nb.export_selected(&output.0, &[invalid]).is_err());
     }
+    let export = |nb: &mut Notebook, notes: &[Summary]| -> R {
+        nb.export_selected(&output.0, notes)?;
+        nb.finish_work()
+    };
     let path = nb.store.document_path(&id)?;
     fs::write(&path, "尚未扫描的外部内容").unwrap();
-    assert!(nb.export_selected(&output.0, &targets).is_err());
+    assert!(export(&mut nb, &targets).is_err());
     fs::remove_file(&path).unwrap();
-    assert!(nb.export_selected(&output.0, &targets).is_err());
+    assert!(export(&mut nb, &targets).is_err());
     fs::write(&path, "保存版").unwrap();
     let mut changed = nb.store.load(&id)?;
     changed.body = "新的保存版".into();
     nb.store.save_current(&mut changed)?;
-    assert!(nb.export_selected(&output.0, &targets).is_err());
+    assert!(export(&mut nb, &targets).is_err());
     let mut current = targets;
     nb.store.trash(&id)?;
     current[1].rev = changed.rev + 1;
-    assert!(nb.export_selected(&output.0, &current).is_err());
+    assert!(export(&mut nb, &current).is_err());
     nb.store.restore(&id)?;
     let mut changed = nb.store.load(&id)?;
     changed.body = format!("[缺失](assets/{}.txt)", "0".repeat(64));
     nb.store.save_current(&mut changed)?;
     current[1].rev = changed.rev;
-    assert!(nb.export_selected(&output.0, &current).is_err());
+    assert!(export(&mut nb, &current).is_err());
     assert_eq!(fs::read_dir(&output.0).unwrap().count(), 0);
     Ok(())
 }

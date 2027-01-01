@@ -64,6 +64,8 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   const {db}=client
   const [d,setD]=useState<Draft|undefined>(draft)
   const latest=useRef(d)
+  const draftWrite=useRef(Promise.resolve())
+  const source=useRef<Draft|undefined>(undefined)
   const [dirty,setDirty]=useState(!!draft)
   const [safe,setSafe]=useState(true)
   const [writeError,writeFailed]=useState('')
@@ -123,7 +125,13 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     const next={...old,...patch,editorId,generation:Math.max(old.generation+1,Date.now()),updated:Date.now()}
     latest.current=next
     setD(next);setDirty(true);setSafe(false);protect(next.noteId);writeFailed('')
-    db.draft(next).then(()=>{if(latest.current?.generation===next.generation)durable()}).catch(e=>{
+    // The first edit may be claiming a closed tab's draft under a Web Lock.
+    // Keep later keystrokes and Save behind that hand-off.
+    if(old.editorId!==editorId)source.current=old
+    draftWrite.current=draftWrite.current.then(()=>db.draft(next,source.current)).then(()=>{
+      source.current=undefined
+      if(latest.current?.generation===next.generation)durable()
+    }).catch(e=>{
       if(latest.current?.generation===next.generation)writeFailed(reason(e))
     })
   }
@@ -132,6 +140,8 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
     if(!captured||busy||!dirty||!canEdit||outdated)return
     setBusy(true)
     try{
+      await draftWrite.current
+      if(source.current)throw Error('请先重试写入本机草稿，再保存')
       const next=await db.save(captured,editorId)
       if(!latest.current)return
       const same=latest.current.generation===captured.generation
@@ -163,9 +173,10 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
   }
   async function insert(files:File[]){
     if(!d||!files.length||!canEdit)return
+    if(files.some(item=>item.size>client.info.maxAttachmentBytes))
+      throw Error('附件过大，当前上限 '+Math.floor(client.info.maxAttachmentBytes/1048576)+' MB')
     const added:Asset[]=[],links:string[]=[]
     for(const item of files){
-      if(item.size>client.info.maxAttachmentBytes)throw Error('附件过大，当前上限 '+Math.floor(client.info.maxAttachmentBytes/1048576)+' MB')
       const sha256=await digest(item)
       const ext=/\.[A-Za-z0-9]{1,24}$/.exec(item.name)?.[0]??''
       const path='assets/'+d.noteId+'/'+sha256+ext
@@ -222,7 +233,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
         <button onClick={()=>duplicate().catch(warn)}>另存副本</button></div>}
       {!stale&&outdated&&<div className="notice">已保存的版本已变化，草稿仍在本机。
         {state&&<button onClick={compare}>比较</button>}<button onClick={()=>duplicate().catch(warn)}>另存副本</button></div>}
-      {!stale&&dirty&&d.editorId!==editorId&&<div className="notice">这是另一个窗口留下的草稿。继续编辑会在本窗口保留独立草稿。</div>}
+      {!stale&&dirty&&d.editorId!==editorId&&<div className="notice">这是另一个窗口的草稿。如果原窗口仍打开，继续编辑会保留独立草稿。</div>}
       <div className="sheet">
         <input className="title" aria-label="笔记标题" placeholder="无标题笔记" autoFocus={!current&&!d.title} value={d.title} readOnly={!canEdit} onChange={e=>modify({title:e.target.value})}
           onKeyDown={e=>{if(!e.nativeEvent.isComposing&&e.key==='Enter')editor.current?.view?.focus()}}/>
@@ -231,6 +242,7 @@ export function Editor({client,m,current,draft,editorId,readonly,open,warn,back,
           <button disabled={!canEdit} onClick={()=>show('tags')}><Tag/>添加标签<ChevronDown/></button>
         </div>
         <div hidden={preview} className="editor" onPasteCapture={e=>{
+          if(e.clipboardData.getData('text/plain'))return
           const files=Array.from(e.clipboardData.files)
           if(files.length&&canEdit){e.preventDefault();e.stopPropagation();void insert(files).catch(warn)}
         }}>

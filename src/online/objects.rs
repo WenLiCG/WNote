@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{Read, Write};
 
 const BODY: u64 = 32 * 1024 * 1024;
-const ASSET: u64 = 64 * 1024 * 1024;
+const ASSET: u64 = files::assets::SYNC_ASSET_LIMIT;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,10 +51,10 @@ fn verify(data: &[u8], hash: &str, len: u64) -> Result<()> {
     Ok(())
 }
 
-fn source(root: &Path, path: &str) -> Result<File> {
+fn source(root: &Path, path: &str) -> Transfer<File> {
     let f = files::open_managed(&files::asset_path(root, path)?)?;
     if f.metadata().map_err(|e| e.to_string())?.len() > ASSET {
-        return Err("附件超过 64 MiB，已保留本地版本".into());
+        return Err(Issue::Refused("附件超过 64 MiB，已保留本地版本".into()));
     }
     Ok(f)
 }
@@ -75,23 +75,25 @@ impl Sync<'_> {
         Ok(hashes)
     }
 
-    pub(super) fn upload(&self, note: Saved) -> Result<Value> {
-        files::validate_body(&note.body)?;
+    pub(super) fn upload(&self, note: Saved) -> Transfer<Value> {
+        files::validate_body(&note.body).map_err(Issue::Refused)?;
         if note.title.chars().count() > 1024 || note.title.contains('\0') {
-            return Err("笔记标题超过 1024 字符或含空字符，已保留本地版本".into());
+            return Err(Issue::Refused(
+                "笔记标题超过 1024 字符或含空字符，已保留本地版本".into(),
+            ));
         }
         let bytes = note.body.as_bytes();
         if bytes.len() as u64 > BODY {
-            return Err("正文超过 32 MiB，已保留本地版本".into());
+            return Err(Issue::Refused("正文超过 32 MiB，已保留本地版本".into()));
         }
         let body = Object {
             sha256: digest(bytes),
             bytes: bytes.len() as u64,
         };
         let mut paths = BTreeSet::new();
-        files::links(&note.body, &mut paths);
+        files::links(&note.body, &mut paths).map_err(Issue::Refused)?;
         if paths.len() > 512 || note.tag_ids.len() > 256 {
-            return Err("附件或标签数量超过同步限制".into());
+            return Err(Issue::Refused("附件或标签数量超过同步限制".into()));
         }
         let mut manifest = Vec::new();
         let mut objects = Vec::new();
@@ -107,7 +109,7 @@ impl Sync<'_> {
                 bytes: len,
             });
         }
-        let mut missing = self.missing(&objects, "asset")?;
+        let mut missing = self.missing(&objects, "asset").map_err(Issue::Stop)?;
         for (path, obj) in paths.iter().zip(objects) {
             if missing.remove(&obj.sha256) {
                 let mut data = Vec::with_capacity(obj.bytes as usize);
@@ -116,10 +118,12 @@ impl Sync<'_> {
                     .read_to_end(&mut data)
                     .map_err(|e| e.to_string())?;
                 verify(&data, &obj.sha256, obj.bytes)?;
-                self.client.put(
-                    &format!("/objects/{}?epoch={}&purpose=asset", obj.sha256, self.epoch),
-                    &data,
-                )?;
+                self.client
+                    .put(
+                        &format!("/objects/{}?epoch={}&purpose=asset", obj.sha256, self.epoch),
+                        &data,
+                    )
+                    .map_err(Issue::Stop)?;
             } else if files::transfer(source(self.root, path)?, std::io::sink())
                 .map_err(|e| e.to_string())?
                 != obj.sha256
@@ -128,31 +132,35 @@ impl Sync<'_> {
             }
         }
         if !self
-            .missing(std::slice::from_ref(&body), "body")?
+            .missing(std::slice::from_ref(&body), "body")
+            .map_err(Issue::Stop)?
             .is_empty()
         {
-            self.client.put(
-                &format!("/objects/{}?epoch={}&purpose=body", body.sha256, self.epoch),
-                bytes,
-            )?;
+            self.client
+                .put(
+                    &format!("/objects/{}?epoch={}&purpose=body", body.sha256, self.epoch),
+                    bytes,
+                )
+                .map_err(Issue::Stop)?;
         }
         Ok(
             json!({"body":body,"assets":manifest,"title":note.title,"trashed":note.trashed,"tagIds":note.tag_ids}),
         )
     }
 
-    fn download(&self, hash: &str, len: u64) -> Result<Vec<u8>> {
+    fn download(&self, hash: &str, len: u64) -> Transfer<Vec<u8>> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("对象摘要不正确".into());
         }
         let data = self
             .client
-            .get(&format!("/objects/{hash}?epoch={}", self.epoch))?;
+            .get(&format!("/objects/{hash}?epoch={}", self.epoch))
+            .map_err(Issue::Stop)?;
         verify(&data, hash, len)?;
         Ok(data)
     }
 
-    pub(super) fn receive(&self, value: &Value) -> Result<Saved> {
+    pub(super) fn receive(&self, value: &Value) -> Transfer<Saved> {
         let state: State =
             serde_json::from_value(value.clone()).map_err(|_| "云端笔记格式不兼容")?;
         if state.body.bytes > BODY
@@ -171,7 +179,7 @@ impl Sync<'_> {
         files::validate_body(&body)
             .map_err(|_| "云端正文含空字符，未覆盖本机。请在网页修正正文后重新同步")?;
         let mut paths = BTreeSet::new();
-        files::links(&body, &mut paths);
+        files::links(&body, &mut paths)?;
         if !paths.iter().eq(state.assets.iter().map(|a| &a.path)) {
             return Err("云端附件清单与正文不一致，未采用该版本".into());
         }
@@ -208,7 +216,7 @@ impl Sync<'_> {
             drop(out);
             if let Err(e) = result.and_then(|_| files::move_new(&tmp, &dest)) {
                 let _ = fs::remove_file(tmp);
-                return Err(format!("无法发布附件，{e}"));
+                return Err(format!("无法发布附件，{e}").into());
             }
         }
         Ok(Saved {

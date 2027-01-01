@@ -18,6 +18,25 @@ mod pull;
 
 type Result<T> = std::result::Result<T, String>;
 
+// Only a proven local limit or a definitive refusal of this exact op may
+// retire a generation. A failed HTTP exchange leaves its wire untouched.
+enum Issue {
+    Retry(String),
+    Refused(String),
+    Stop(String),
+}
+type Transfer<T> = std::result::Result<T, Issue>;
+impl From<String> for Issue {
+    fn from(s: String) -> Self {
+        Self::Retry(s)
+    }
+}
+impl From<&str> for Issue {
+    fn from(s: &str) -> Self {
+        Self::Retry(s.to_owned())
+    }
+}
+
 pub(crate) fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -53,45 +72,51 @@ struct Sync<'a> {
     epoch: &'a str,
 }
 
+fn compatible(info: &Value, library: &str) -> bool {
+    info["protocol"] == 2
+        && matches!(info["readSchema"].as_u64(), Some(2 | 3))
+        && info["libraryId"] == library
+        && info["historyPolicy"] == "append_only"
+}
+
 pub fn run(db_path: &Path, client: &Client) -> Result<Round> {
     let db = open_worker(db_path)?;
     let root = db_path.parent().ok_or("找不到本地库目录")?;
     files::local(root)?;
     files::regular(root, true)?;
+    if !exists(
+        &db,
+        "SELECT 1 FROM cloud_binding WHERE library=?1 AND (origin IS NULL OR origin=?2)",
+        params![client.library, client.origin],
+    )? {
+        return Err("同步目标不符，已保留本地修改。".into());
+    }
     let info = client.json("GET", "/info", None)?;
-    if info["protocol"] != 2
-        || info["readSchema"] != 2
-        || info["libraryId"] != client.library
-        || info["historyPolicy"] != "append_only"
-    {
+    if !compatible(&info, &client.library) {
         return Err("服务端协议或库不兼容，已暂停同步，请核对后更新客户端".into());
     }
     let epoch = component(&info["epoch"])?;
     let head = number(&info["head"])?;
-    let cursor = transaction(&db, |tx| {
-        if tx
+    let (cursor, high, unbound): (u64, u64, bool) = db.query_row(
+        "SELECT cursor,coalesce((SELECT max(seq) FROM cloud_base),0),epoch IS NULL OR origin IS NULL
+         FROM cloud_binding WHERE library=?3 AND (epoch IS NULL OR epoch=?1) AND (origin IS NULL OR origin=?2)",
+        params![epoch,client.origin,client.library], |r| r.try_into()
+    ).optional().sql()?.ok_or("服务地址或笔记库世代已变化，已保留本地修改，请重新核对")?;
+    if high.max(cursor) > head || cursor < number(&info["minCursor"])? {
+        return Err("本地与云端版本水位不一致，已保留本地修改，请重新核对".into());
+    }
+    if unbound
+        && db
             .execute(
                 "UPDATE cloud_binding SET epoch=?1,origin=?2 WHERE library=?3
-            AND (epoch IS NULL OR epoch=?1) AND (origin IS NULL OR origin=?2)",
+         AND (epoch IS NULL OR epoch=?1) AND (origin IS NULL OR origin=?2)",
                 params![epoch, client.origin, client.library],
             )
             .sql()?
             != 1
-        {
-            return Err("服务地址或笔记库世代已变化，已保留本地修改，请重新核对".into());
-        }
-        let (cursor, high): (u64, u64) = tx
-            .query_row(
-                "SELECT cursor,coalesce((SELECT max(seq) FROM cloud_base),0) FROM cloud_binding",
-                [],
-                |r| r.try_into(),
-            )
-            .sql()?;
-        if high.max(cursor) > head || cursor < number(&info["minCursor"])? {
-            return Err("本地与云端版本水位不一致，已保留本地修改，请重新核对".into());
-        }
-        Ok(cursor)
-    })?;
+    {
+        return Err("同步目标已变化，请重新核对".into());
+    }
     let mut result = Round {
         library: client.library.clone(),
         epoch: epoch.to_owned(),
@@ -121,12 +146,14 @@ struct Intent {
     op: String,
     state: String,
     wire: Option<String>,
+    rejected: Option<String>,
 }
 
 fn next_intent(db: &Connection, after: i64, through: i64) -> Result<Option<Intent>> {
     db.prepare_cached(
-        "SELECT generation,entity,op,state,wire FROM cloud_queue
-         WHERE generation>?1 AND generation<=?2 ORDER BY generation LIMIT 1",
+        "SELECT generation,entity,op,state,wire,rejected FROM cloud_queue
+         WHERE generation>?1 AND generation<=?2 AND rejected IS NOT 'history' AND rejected IS NOT 'local'
+         ORDER BY generation LIMIT 1",
     )
     .sql()?
     .query_row([after, through], |r| {
@@ -136,6 +163,7 @@ fn next_intent(db: &Connection, after: i64, through: i64) -> Result<Option<Inten
             op: r.get(2)?,
             state: r.get(3)?,
             wire: r.get(4)?,
+            rejected: r.get(5)?,
         })
     })
     .optional()
@@ -172,13 +200,20 @@ impl Sync<'_> {
                     continue;
                 }
             }
-            if !blocked.contains(entity) {
+            if !blocked.contains(entity) && intent.rejected.is_none() {
                 match self.send(&intent, blocked.contains(TREE)) {
                     Ok(()) => {
                         result.sent += 1;
                         continue;
                     }
-                    Err(reason) => {
+                    Err(Issue::Stop(reason)) => return Err(reason),
+                    Err(Issue::Refused(reason)) => {
+                        if refuse(self.db, entity, intent.generation, &intent.op, &reason)? {
+                            continue;
+                        }
+                        result.warning.get_or_insert(reason);
+                    }
+                    Err(Issue::Retry(reason)) => {
                         result.warning.get_or_insert(reason);
                     }
                 }
@@ -191,7 +226,7 @@ impl Sync<'_> {
         Ok(())
     }
 
-    fn send(&self, intent: &Intent, tree_blocked: bool) -> Result<()> {
+    fn send(&self, intent: &Intent, tree_blocked: bool) -> Transfer<()> {
         let id = &intent.entity;
         let rev = revision(self.db, id)?;
         let wire = if let Some(wire) = intent.wire.as_ref() {
@@ -226,7 +261,8 @@ impl Sync<'_> {
         };
         let response = self
             .client
-            .json("POST", "/commit", Some(&json!({"ops":[wire]})))?;
+            .json("POST", "/commit", Some(&json!({"ops":[wire]})))
+            .map_err(Issue::Stop)?;
         let result = &response["results"][0];
         if result["ok"] == false && result["opId"] == intent.op {
             let reason = result["problem"]["code"]
@@ -254,6 +290,27 @@ impl Sync<'_> {
                 }
                 .into());
             }
+            if result["problem"]["retryable"] != true
+                && matches!(
+                    reason,
+                    "too_large"
+                        | "invalid_tag"
+                        | "invalid_path"
+                        | "invalid_manifest"
+                        | "invalid_request"
+                        | "duplicate_tag"
+                )
+            {
+                return Err(Issue::Refused(
+                    match reason {
+                        "too_large" => "内容超出同步大小限制",
+                        "invalid_tag" | "duplicate_tag" => "标签无效或同名，请修改标签",
+                        "invalid_path" | "invalid_manifest" => "附件路径或清单不符",
+                        _ => "保存内容不符合云端要求",
+                    }
+                    .into(),
+                ));
+            }
             return Err(match reason {
                 "duplicate_tag" => "标签同名，请核对两端的标签",
                 "stale_tag" => "标签已移动或删除，请核对标签",
@@ -262,8 +319,8 @@ impl Sync<'_> {
             }
             .into());
         }
-        validate_receipt(result, self.epoch, intent, rev, &wire)?;
-        acknowledge(self.db, intent, &result["receipt"])
+        validate_receipt(result, self.epoch, intent, rev, &wire).map_err(Issue::Stop)?;
+        acknowledge(self.db, intent, &result["receipt"]).map_err(Issue::Stop)
     }
 }
 
@@ -338,12 +395,26 @@ fn acknowledge(db: &Connection, intent: &Intent, receipt: &Value) -> Result<()> 
 mod tests {
     use super::*;
     #[test]
+    fn read_schema_supports_only_the_two_known_manifest_formats() {
+        let mut info = json!({"protocol":2,"libraryId":"lib","historyPolicy":"append_only"});
+        for schema in [json!(2), json!(3)] {
+            info["readSchema"] = schema;
+            assert!(compatible(&info, "lib"));
+            assert!(!compatible(&info, "other"));
+        }
+        for schema in [json!(1), json!(4), json!("3"), json!(null), json!(2.5)] {
+            info["readSchema"] = schema;
+            assert!(!compatible(&info, "lib"));
+        }
+    }
+    #[test]
     fn receipt_matches_the_exact_frozen_write_and_entity() {
         let intent = Intent {
             generation: 3,
             op: "operation".into(),
             entity: "note".into(),
             wire: None,
+            rejected: None,
             state: String::new(),
         };
         let wire = r#"{"保存":"中文原文"}"#;

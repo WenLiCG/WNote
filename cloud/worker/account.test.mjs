@@ -48,7 +48,7 @@ test('A single owner can rotate credentials without replacing the library',async
   assert.equal((await update(change,bearer)).status,403)
   assert.equal((await update(change,{...owner.headers,'X-WNote-CSRF':''})).status,403)
   assert.equal((await update({...change,currentPassword:'wrong'})).status,403)
-  for(const password of ['📝'.repeat(10),' '.repeat(11),'x'.repeat(257)]){
+  for(const password of ['📝'.repeat(10),' '.repeat(11),'x'.repeat(257),'1'.repeat(11),'📝'.repeat(11),'123456789012','Password123']){
     assert.equal((await update({...change,password})).status,422)
   }
   assert.equal((await update({...change,password:credentials.password})).status,422)
@@ -107,4 +107,13 @@ test('Two simultaneous account changes cannot both succeed',async t=>{
   assert.equal(results.filter(r=>r.ok).length,1)
   const winner=candidates[results.findIndex(r=>r.ok)]
   assert.equal((await session(winner)).libraryId,libraryId)
+})
+
+test('Login limits share an IPv6 /64, and cap work across unrelated sources',async t=>{
+  const {device,credentials}=await setup(t)
+  const attempt=ip=>device({...credentials,password:'incorrect'},{'CF-Connecting-IP':ip})
+  for(let i=1;i<=8;i++) assert.equal((await attempt('2001:db8:0:1::'+i)).status,401)
+  assert.equal((await attempt('2001:0db8:0000:0001:0:0:0:ab')).status,429)
+  for(let i=2;i<=25;i++) assert.equal((await attempt('2001:db8:0:'+i+'::1')).status,401)
+  assert.equal((await attempt('192.0.2.1')).status,429)
 })

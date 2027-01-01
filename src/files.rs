@@ -9,13 +9,15 @@ use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 pub(crate) mod assets;
-mod export;
+pub(crate) mod export;
 mod external;
 mod hex;
 pub use assets::{asset_dir, asset_path, attach, attach_bytes, migrate_assets};
 pub(crate) use assets::{links, validate_id};
+pub use export::ExportNote;
+#[cfg(test)]
+pub use export::export;
 pub(crate) use export::export_iter;
-pub use export::{ExportNote, export};
 pub(crate) use external::replace_checked;
 pub use external::{
     External, open_external, open_hex, open_text_view, save_external, suggest_text,
@@ -211,7 +213,7 @@ fn open_file(path: &Path, managed: bool) -> Result<File, String> {
     Ok(file)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = File::create_new(path)?;
     file.write_all(bytes)?;
     file.sync_all()

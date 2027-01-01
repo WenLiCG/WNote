@@ -10,6 +10,7 @@ use std::thread::JoinHandle;
 
 enum Reply {
     Login,
+    Enabled(Client, Option<String>),
     Synced(online::Round),
 }
 
@@ -30,6 +31,7 @@ pub(super) struct Cloud {
     login: Option<Login>,
     account_job: bool,
     job: Option<JoinHandle<R<Reply>>>,
+    applying: Option<crate::store::cloud::Applying>,
     next: Instant,
     paused: bool,
     error: bool,
@@ -70,6 +72,7 @@ impl Cloud {
             login: None,
             account_job: false,
             job: None,
+            applying: None,
             next: Instant::now() + Duration::from_secs(3),
             pending: 0,
             error: err.is_some(),
@@ -79,6 +82,8 @@ impl Cloud {
     pub(super) fn badge(&self) -> &str {
         if self.grant().is_some() {
             "待确认"
+        } else if self.applying.is_some() {
+            "接收中"
         } else if self.job.is_some() {
             "连接中"
         } else if self.error {
@@ -94,7 +99,7 @@ impl Cloud {
         }
     }
     pub(super) fn syncing(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.applying.is_some()
     }
     pub(super) fn connected(&self) -> bool {
         self.client.is_some()
@@ -144,7 +149,7 @@ impl Cloud {
         }
     }
 
-    fn sign_in(&mut self) -> R {
+    fn sign_in(&mut self, root: PathBuf) -> R {
         let password = std::mem::take(&mut self.password);
         self.address = self
             .address
@@ -167,8 +172,24 @@ impl Cloud {
                 grant.revoke()?;
             } else {
                 match decision.recv() {
-                    Ok(Some(old)) if !grant.same_device(&old) => old.revoke()?,
-                    Ok(_) => {}
+                    Ok(previous) => {
+                        // Initial indexing and queue construction can cover the
+                        // whole library. The old grant remains active until both
+                        // the binding and this device's credentials are durable.
+                        let file = root.join(DB);
+                        if let Err(e) = files::regular(&file, false)
+                            .and_then(|_| Store::open_deferred(&file))
+                            .and_then(|db| db.enable_sync(&grant.library))
+                            .and_then(|_| remote::remember(&root, &grant, false))
+                        {
+                            let _ = grant.revoke();
+                            return Err(e);
+                        }
+                        let warning = previous
+                            .filter(|old| !grant.same_device(old))
+                            .and_then(|old| old.revoke().err());
+                        return Ok(Reply::Enabled(grant, warning));
+                    }
                     Err(_) => grant.revoke()?,
                 }
             }
@@ -203,7 +224,7 @@ impl Cloud {
         Ok(())
     }
 
-    fn login_form(&mut self, ui: &mut Ui<'_>) {
+    fn login_form(&mut self, ui: &mut Ui<'_>, root: &Path) {
         caption(ui, "网址");
         ui.text_input(&mut self.address)
             .placeholder("https://wnote.example.com")
@@ -222,7 +243,7 @@ impl Cloud {
             .submitted();
         ui.row().w_fill().items_center().children(|ui| {
             if button(ui, "登录", I::Cloud, true) || enter {
-                if let Err(e) = self.sign_in() {
+                if let Err(e) = self.sign_in(root.to_owned()) {
                     self.trouble(e);
                 }
                 ui.request_repaint();
@@ -255,6 +276,7 @@ impl Notebook {
         // A form edits the state the user saw when it opened. Do not apply a
         // newer cloud snapshot behind it, even if the network job has finished.
         if self.busy()
+            || self.save_failed
             || self.editor.composing()
             || matches!(
                 self.panel,
@@ -280,7 +302,9 @@ impl Notebook {
             }
         }
         let c = &self.cloud;
-        if c.job.is_some() && c.grant().is_none() {
+        if c.applying.is_some() {
+            ui.request_repaint();
+        } else if c.job.is_some() && c.grant().is_none() {
             ui.request_repaint_after(Duration::from_millis(180));
         } else if c.connected() && !c.paused {
             ui.request_repaint_after(
@@ -293,6 +317,26 @@ impl Notebook {
 
     fn cloud_step(&mut self) -> R {
         self.cloud.receive_login()?;
+        if let Some(mut pending) = self.cloud.applying.take() {
+            self.before_switch()?;
+            let active = self.note.as_ref().map(|n| n.id.as_str());
+            let (done, refresh) = self.store.apply_slice(&mut pending, active)?;
+            if self.store.sync_changed() && (done || refresh) {
+                self.refresh()?;
+                if !self.dirty() && self.note.is_some() {
+                    self.load_page(false);
+                }
+            }
+            if done {
+                self.cloud.pending = self.store.sync_pending()?;
+                self.cloud.status = self.store.finish_apply(pending)?;
+                self.cloud.next = Instant::now()
+                    + Duration::from_secs(if self.cloud.pending > 0 { 4 } else { 30 });
+            } else {
+                self.cloud.applying = Some(pending);
+            }
+            return Ok(());
+        }
         if let Some(job) = &self.cloud.job {
             if !job.is_finished() {
                 return Ok(());
@@ -300,23 +344,30 @@ impl Notebook {
             let job = self.cloud.job.take().unwrap();
             self.cloud.account_job = false;
             self.cloud.login.take();
-            let reply = job.join().map_err(|_| "同步线程意外停止")??;
+            let reply = job.join().map_err(|_| "同步线程意外停止")?;
+            if self.cloud.paused && reply.as_ref().err().is_some_and(|e| e == remote::PAUSED) {
+                self.cloud.status = remote::PAUSED.into();
+                return Ok(());
+            }
+            let reply = reply?;
             match reply {
                 Reply::Login => {}
+                Reply::Enabled(client, warning) => {
+                    self.cloud.client = Some(client);
+                    self.cloud.paused = false;
+                    self.cloud.next = Instant::now();
+                    self.cloud.status = "正在核对笔记…".into();
+                    self.refresh()?;
+                    if let Some(reason) = warning {
+                        return Err(reason);
+                    }
+                }
                 Reply::Synced(round) => {
                     self.before_switch()?;
-                    let result = self.store.apply_sync(round);
+                    self.cloud.applying = Some(self.store.start_apply(round)?);
                     if self.store.sync_changed() {
                         self.refresh()?;
-                        if !self.dirty() && self.note.is_some() {
-                            self.load_page(false);
-                        }
                     }
-                    self.cloud.pending = self.store.sync_pending()?;
-                    let message = result?;
-                    self.cloud.status = message;
-                    self.cloud.next = Instant::now()
-                        + Duration::from_secs(if self.cloud.pending > 0 { 4 } else { 30 });
                 }
             }
             return Ok(());
@@ -349,17 +400,19 @@ impl Notebook {
 
     fn enable_login(&mut self) -> R {
         self.flush()?;
-        let grant = self.cloud.grant().ok_or("请先登录")?;
-        self.store.enable_sync(&grant.library)?;
-        remote::remember(&self.root, grant, false)?;
-        let login = self.cloud.login.take().unwrap();
-        let previous = self.cloud.client.replace(login.grant.unwrap());
-        let _ = login.confirm.send(previous);
+        let login = self
+            .cloud
+            .login
+            .take()
+            .filter(|l| l.grant.is_some())
+            .ok_or("请先登录")?;
+        login
+            .confirm
+            .send(self.cloud.client.clone())
+            .map_err(|_| "登录任务已结束，请重试。")?;
         self.cloud.username.clear();
         self.cloud.relogin = false;
-        self.cloud.paused = false;
-        self.cloud.status = "正在核对笔记…".into();
-        self.cloud.next = Instant::now();
+        self.cloud.status = "正在后台核对笔记并启用同步…".into();
         Ok(())
     }
 
@@ -398,13 +451,20 @@ impl Notebook {
             return Ok(keep);
         }
         if c.relogin || !c.connected() {
-            c.login_form(ui);
+            c.login_form(ui, &self.root);
             return Ok(keep);
         }
         if let Some(client) = c.client.as_ref() {
             caption(ui, &client.origin);
             let count = self.store.sync_pending()?;
             caption(ui, &format!("{}   ·   {} 项待同步", c.badge(), count));
+            if c.job.is_some() && !c.paused && button(ui, "暂停后续同步", I::Pause, false) {
+                remote::remember(&self.root, client, true)?;
+                client.set_paused(true);
+                c.paused = true;
+                c.status = "当前请求结束后暂停，已保存内容保留在本机。".into();
+                ui.request_repaint();
+            }
             if !c.syncing() {
                 if !c.paused && button(ui, "立即同步", I::Refresh, true) {
                     c.next = Instant::now();
@@ -423,8 +483,42 @@ impl Notebook {
                 ) {
                     remote::remember(&self.root, client, !c.paused)?;
                     c.paused = !c.paused;
+                    client.set_paused(c.paused);
                     c.next = Instant::now();
                     ui.request_repaint();
+                }
+                if self.store.has_tag_conflict()? {
+                    caption(
+                        ui,
+                        "两端都改了标签。以下选择只针对冲突标签的名称、位置和删除状态。",
+                    );
+                    let local = button(ui, "保留本机冲突标签", I::HardDrive, false);
+                    if local || button(ui, "采用云端冲突标签", I::Cloud, false) {
+                        self.before_switch()?;
+                        self.store.resolve_sync_tags(local)?;
+                        self.refresh()?;
+                        self.cloud.next = Instant::now();
+                        self.cloud.error = false;
+                        self.cloud.status = "已处理标签冲突，等待同步。".into();
+                        ui.request_repaint();
+                        return Ok(keep);
+                    }
+                } else if let Some((generation, id, reason)) = self.store.refused_save()? {
+                    caption(ui, &reason);
+                    if id != crate::store::cloud::TREE {
+                        caption(ui, "修改并保存后会上传新版，原版留在本机。");
+                        if button(ui, "查看这篇笔记", I::FileText, false) {
+                            self.open_note(id, true)?;
+                            return Ok((true, None));
+                        }
+                        if button(ui, "跳过此版，仅留本机", I::Pause, false) {
+                            self.store.skip_refused_save(generation)?;
+                            c.status = "已跳过此版，修改并重新保存后继续上传。".into();
+                            c.error = false;
+                            c.next = Instant::now();
+                            ui.request_repaint();
+                        }
+                    }
                 }
                 if count > 0 && button(ui, "处理冲突，保留两份", I::FilePlus, false) {
                     return Ok((true, Some(Panel::KeepCloudCopies)));

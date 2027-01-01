@@ -285,6 +285,11 @@ impl Store {
 
     /// Load mappings now. File enumeration belongs to the background worker.
     pub fn open_deferred(path: &Path) -> Result<Self> {
+        if path != Path::new(":memory:")
+            && let Some(dir) = path.parent()
+        {
+            crate::backup::check_library(dir)?;
+        }
         let library = connect(path, LIBRARY_ID, SCHEMA, false)?;
         let mut session = path.as_os_str().to_owned();
         if path != Path::new(":memory:") {
@@ -459,6 +464,11 @@ impl Store {
             )
             .sql()?;
             let title = note.title_for(&previous_title);
+            // Imported notes and recovered draft copies must retain the entire
+            // title. Validate ordinary edits here and old versions on upload.
+            if title.chars().count() > 1024 && self.sync_enabled()? {
+                return Err("同步笔记标题最多 1024 个字符，请修改后保存。".into());
+            }
             if previous_title != note.saved_title && title != previous_title {
                 return Err(
                     "文件名与笔记标题均有改动，已保留草稿。请重新打开笔记核对标题后保存。".into(),
@@ -569,6 +579,8 @@ impl Store {
             scalar(db, "PRAGMA data_version", []).sql()?,
             db.total_changes(),
         );
+        let folded = query.to_lowercase();
+        let query = folded.as_str();
         let finder = Finder::new(query);
         let hit =
             |title: &[u8], body: &[u8]| finder.find(title).is_some() || finder.find(body).is_some();
@@ -606,19 +618,21 @@ impl Store {
         let mut rows = stmt.query([]).sql()?;
         while let Some(row) = rows.next().sql()? {
             let text = |col: usize| match row.get_ref(col).sql()? {
-                rusqlite::types::ValueRef::Text(bytes) => Ok(bytes),
+                rusqlite::types::ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+                    .map(|s| s.to_lowercase().into_bytes())
+                    .map_err(|_| "笔记不是有效的 UTF-8 文本".to_owned()),
                 _ => Err("笔记文本格式有误，请检查笔记库".to_owned()),
             };
             let id = row.get_ref(0).sql()?.as_str().map_err(|_| "笔记编号无效")?;
             let (title, body) = (text(1)?, text(2)?);
-            if hit(title, body) {
+            if hit(&title, &body) {
                 matches.push(id.to_owned());
             }
             bytes += id.len() + title.len() + body.len() + 128;
             if bytes > 16 << 20 {
                 records = None;
             } else if let Some(items) = &mut records {
-                items.push((id.to_owned(), title.to_owned(), body.to_owned()));
+                items.push((id.to_owned(), title, body));
             }
         }
         if db.is_autocommit() {
@@ -633,12 +647,29 @@ impl Store {
     }
 
     /// Backups need references from the saved version underneath each draft, including trash.
-    pub(crate) fn visit_bodies(&self, mut visit: impl FnMut(&str)) -> Result<()> {
-        let mut stmt = self.library.prepare("SELECT body FROM documents").sql()?;
+    pub(crate) fn visit_bodies(
+        &self,
+        mut visit: impl FnMut(&str, &str, &str, &'static str) -> Result<()>,
+    ) -> Result<()> {
+        let mut stmt = self
+            .library
+            .prepare("SELECT note_id,title,body,draft FROM documents")
+            .sql()?;
         let mut rows = stmt.query([]).sql()?;
         while let Some(row) = rows.next().sql()? {
-            let body = row.get_ref(0).sql()?;
-            visit(body.as_str().map_err(|e| format!("正文编码有误（{e}）"))?);
+            let text = |i: usize| {
+                row.get_ref(i)
+                    .sql()?
+                    .as_str()
+                    .map_err(|e| format!("正文编码有误（{e}）"))
+            };
+            let draft: bool = row.get(3).sql()?;
+            visit(
+                text(0)?,
+                text(1)?,
+                text(2)?,
+                if draft { "draft" } else { "saved" },
+            )?;
         }
         Ok(())
     }
@@ -697,6 +728,7 @@ impl Store {
                 None => (None, new_full_path),
             };
             let key = segment_key(name)?;
+            validate_new_tag(name)?;
             if let Some(target) = &parent {
                 let cycle: bool = scalar(
                     tx,
@@ -850,6 +882,19 @@ fn segment_key(name: &str) -> Result<String> {
     Ok(key)
 }
 
+// Existing overlong names must remain usable until explicitly renamed.
+fn validate_new_tag(name: &str) -> Result<()> {
+    if name.chars().count() > 256
+        || name.trim_matches('\u{feff}') != name
+        || name
+            .chars()
+            .any(|ch| matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+    {
+        return Err("每级标签最多 256 个字符，不能含方向控制符或首尾空白".into());
+    }
+    Ok(())
+}
+
 fn sibling(db: &Connection, parent: Option<&str>, key: &str) -> Result<Option<String>> {
     scalar(
         db,
@@ -882,6 +927,7 @@ fn ensure_path(db: &Connection, path: &str) -> Result<String> {
         let id = match sibling(db, parent.as_deref(), &key)? {
             Some(id) => id,
             None => {
+                validate_new_tag(name)?;
                 let id = new_id();
                 db.execute(
                     "INSERT INTO tags(id,parent,name,name_key) VALUES(?1,?2,?3,?4)",
@@ -930,6 +976,9 @@ fn put_document(
 ) -> Result<()> {
     if !draft {
         crate::files::validate_body(body)?;
+        if title.contains('\0') {
+            return Err("笔记标题不能含空字符，请修改后保存。".into());
+        }
     }
     db.execute(
         "INSERT INTO documents(note_id,draft,title,updated,body) VALUES(?1,?2,?3,?4,?5)

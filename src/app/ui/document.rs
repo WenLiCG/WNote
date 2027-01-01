@@ -396,7 +396,12 @@ impl Notebook {
                             self.panel = Some(Panel::Context);
                         }
                         if let Some(href) = self.editor.take_link() {
-                            if self.note.is_some()
+                            if href.split_once("://").is_some_and(|(scheme, _)| {
+                                scheme.eq_ignore_ascii_case("https")
+                                    || scheme.eq_ignore_ascii_case("http")
+                            }) {
+                                self.panel = Some(Panel::WebLink(href));
+                            } else if self.note.is_some()
                                 && href
                                     .strip_prefix("./")
                                     .unwrap_or(&href)
@@ -459,7 +464,14 @@ impl Notebook {
                         self.panel = Some(panel);
                     }
                 }
-                let status = if let Some((_, s)) = self.toast.as_ref().filter(|(t, s)| {
+                let status = if self.save_failed {
+                    if button(ui, "自动保存暂停", I::Save, false) {
+                        self.panel = Some(Panel::Rescue(
+                            "请检查磁盘空间和目录写入权限，或将正文另存到其他位置。".into(),
+                        ));
+                    }
+                    ""
+                } else if let Some((_, s)) = self.toast.as_ref().filter(|(t, s)| {
                     t.elapsed() < Duration::from_secs(3) && !(s == "已保存" && self.dirty())
                 }) {
                     ui.request_repaint_after(Duration::from_secs(1));

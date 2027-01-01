@@ -3,8 +3,9 @@ import {createRoot} from 'react-dom/client'
 import {createPortal} from 'react-dom'
 import {liveQuery} from 'dexie'
 import {AlertCircle, ArchiveRestore, ArrowLeft, ArrowRight, Check, ChevronRight, CircleCheck, CloudOff, CloudUpload, FilePenLine, Files, FolderOpen, Hash, ListChecks, Loader, LogOut, Menu, MonitorSmartphone, MoreHorizontal, PanelLeft, Plus, RefreshCw, Search, Square, SquareCheck, Tag, Trash2, X} from 'lucide-react'
-import {blank,excerptOf,id,paths,stamp,type Draft,type Info,type Mirror,type Note,type Tag as TagNode} from './model'
-import {ApiError,Client,connect,reason,request} from './sync'
+import {blank,editorLock,excerptOf,id,paths,stamp,type Draft,type Info,type Mirror,type Note,type Tag as TagNode} from './model'
+import {ApiError,canRead,Client,connect,reason,request,unavailable} from './sync'
+import {isHash,isId} from '../../worker/protocol'
 import {Editor} from './editor'
 import {Devices,Dialog,History,Queue,Tags} from './panels'
 import './style.css'
@@ -16,6 +17,18 @@ const tab='wnote:editor'
 const reload=(performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming|undefined)?.type==='reload'
 const editorId=reload?sessionStorage.getItem(tab)??id():id()
 sessionStorage.setItem(tab,editorId)
+// The browser releases this lock when the document goes away. Background tabs
+// remain owners even when their timers are throttled.
+void navigator.locks?.request(editorLock(editorId),()=>new Promise<void>(()=>{}))
+
+function readCache(raw:string|null):Info|undefined{
+  if(!raw)return
+  try{
+    const info=JSON.parse(raw) as Info
+    if(canRead(info)&&isId(info.libraryId)&&isHash(info.epoch)&&
+      info.maxBodyBytes>0&&info.maxAttachmentBytes>0)return info
+  }catch{ /* A damaged pointer is not an offline login. */ }
+}
 
 function Login({start,initial}:{start:(c:Client)=>void;initial:string}) {
   const [message,setMessage]=useState(initial)
@@ -28,7 +41,10 @@ function Login({start,initial}:{start:(c:Client)=>void;initial:string}) {
     setBusy(true);setMessage('')
     try{
       const {info,session}=await connect({username,password:String(data.get('password'))})
-      if(remember)localStorage.setItem(pointer,JSON.stringify(info))
+      if(remember){
+        localStorage.setItem(pointer,JSON.stringify(info))
+        void navigator.storage?.persist?.().catch(()=>false)
+      }
       else localStorage.removeItem(pointer)
       start(new Client(info,session))
     }catch(e){
@@ -56,18 +72,31 @@ function App(){
   const [client,setClient]=useState<Client>()
   const [ready,setReady]=useState(false)
   const [error,setError]=useState('')
+  const [logoutWarning,notify]=useState('')
+  const expired=useCallback((warning?:string)=>{
+    localStorage.removeItem(pointer)
+    setClient(undefined)
+    notify(warning??'')
+    setError(warning?'':'登录已失效。尚未发送的保存版和草稿已保留，请重新登录。')
+  },[])
   useEffect(()=>{
-    const cached=localStorage.getItem(pointer)
-    connect().then(({session,info})=>{
-      if(cached)localStorage.setItem(pointer,JSON.stringify(info))
+    const raw=localStorage.getItem(pointer)
+    const cached=readCache(raw)
+    connect(undefined,cached).then(({session,info})=>{
+      if(cached&&localStorage.getItem(pointer)===raw)localStorage.setItem(pointer,JSON.stringify(info))
       setClient(new Client(info,session))
     }).catch(e=>{
-      if(cached&&e instanceof TypeError)setClient(new Client(JSON.parse(cached) as Info))
+      if(cached&&localStorage.getItem(pointer)===raw&&unavailable(e))setClient(new Client(cached))
+      else if(cached&&e instanceof ApiError&&(e.status===401||e.status===403))expired()
       else if(!(e instanceof ApiError&&e.status===401))setError(reason(e))
     }).finally(()=>setReady(true))
-  },[])
+  },[expired])
   if(!ready)return <div className="empty">正在打开笔记库…</div>
-  return client?<Workspace client={client}/>:<Login initial={error} start={setClient}/>
+  if(logoutWarning)return <Dialog title="已退出登录" close={()=>notify('')}>
+    <p role="alert">{logoutWarning}</p>
+    <div className="actions"><button className="primary" onClick={()=>notify('')}>重新登录</button></div>
+  </Dialog>
+  return client?<Workspace client={client} expired={expired}/>:<Login initial={error} start={setClient}/>
 }
 type View='edit'|'list'|'nav'
 type Panel='queue'|'devices'|'history'|'tag'|'batch'|'tags'|'logout'|null
@@ -125,7 +154,7 @@ function Results({list,names,chosen,multi,click,empty}:{
   </div>
 }
 const historyLink=()=>/^#history=([0-9a-z]{26})$/i.exec(location.hash)?.[1]
-function Workspace({client}:{client:Client}) {
+function Workspace({client,expired}:{client:Client;expired:(warning?:string)=>void}) {
   const {db}=client
   const [m,setM]=useState<Mirror>(blank)
   const [selected,select]=useState<string>(historyLink()??'')
@@ -140,7 +169,10 @@ function Workspace({client}:{client:Client}) {
   const [collapsed,collapse]=useState(false)
   const [busy,working]=useState(false)
   const [writing,protect]=useState('')
+  const [denied,deny]=useState(false)
+  useEffect(()=>{if(denied&&!writing)expired()},[denied,writing,expired])
   const [loggingOut,setLoggingOut]=useState(false)
+  const signedOut=useRef(false)
   const [problem,fail]=useState('')
   const [error,report]=useState('')
   const [online,setOnline]=useState(navigator.onLine)
@@ -163,15 +195,22 @@ function Workspace({client}:{client:Client}) {
   const sync=useCallback(async()=>{
     if(syncing.current){again.current=true;return}
     syncing.current=true;working(true)
+    // A peer's save can schedule a sync behind this tab's logout lock.
+    const run=()=>signedOut.current?undefined:client.sync()
     try{
       do{
         again.current=false
-        if(navigator.locks)await navigator.locks.request(db.name,()=>client.sync())
-        else await client.sync()
+        if(navigator.locks)await navigator.locks.request(db.name,run)
+        else await run()
+        if(signedOut.current)return
         fail('')
       }while(again.current)
     }catch(e){
-      if(e instanceof ApiError&&(e.status===401||e.status===403))client.session=undefined
+      if(signedOut.current)return
+      if(e instanceof ApiError&&(e.status===401||e.status===403)){
+        if(e.status===401||e.problem.code!=='csrf')deny(true)
+        client.session=undefined
+      }
       fail(reason(e))
     }finally{syncing.current=false;working(false)}
   },[db,client])
@@ -313,11 +352,14 @@ function Workspace({client}:{client:Client}) {
     if(writing||m.queue.length||m.drafts.length)throw Error('请先处理未发送的保存版和草稿')
     const clear=async()=>{
       await request('/session','DELETE',undefined,client.session?.csrf)
+      signedOut.current=true
       client.session=undefined
-      await db.clearCache()
       localStorage.removeItem(pointer)
-      localStorage.setItem(logoutSignal,db.name)
-      localStorage.removeItem(logoutSignal)
+      try{await db.clearCache()}
+      finally{
+        localStorage.setItem(logoutSignal,db.name)
+        localStorage.removeItem(logoutSignal)
+      }
       location.reload()
     }
     setLoggingOut(true)
@@ -325,8 +367,8 @@ function Workspace({client}:{client:Client}) {
       if(navigator.locks)await navigator.locks.request(db.name,clear)
       else await clear()
     }catch(e){
-      if(!client.session)fail('已退出登录，本机缓存未清除。请重新登录')
-      throw e
+      if(!signedOut.current)throw e
+      expired(reason(e))
     }finally{setLoggingOut(false)}
   }
   function holdEditor(e:MouseEvent){
@@ -398,7 +440,7 @@ function Workspace({client}:{client:Client}) {
       </div>)}</div>
       {!names.size&&<p>请先在侧栏创建标签</p>}
     </Dialog>}
-    {panel==='logout'&&<Dialog title="退出登录" close={close}>
+    {panel==='logout'&&<Dialog title="退出登录" close={close} locked={loggingOut}>
       <p>{m.queue.length||m.drafts.length?'本机还有草稿或待同步内容，请先保存并完成同步。':'将清除此笔记库在本机的缓存。'}</p>
       <div className="actions"><button onClick={close} disabled={loggingOut}>取消</button><button className="primary" disabled={loggingOut||busy||!!writing||!!m.queue.length||!!m.drafts.length} onClick={()=>logout().catch(warn)}><Check/>确认退出</button></div>
     </Dialog>}

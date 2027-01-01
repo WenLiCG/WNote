@@ -92,7 +92,8 @@ impl Sync<'_> {
             }
             let note = match self.receive(&event["state"]) {
                 Ok(note) => note,
-                Err(reason) => {
+                Err(Issue::Stop(reason)) => return Err(reason),
+                Err(Issue::Retry(reason) | Issue::Refused(reason)) => {
                     // Keep the cursor behind this object and retry later.
                     // Already verified siblings can still be applied.
                     complete = false;

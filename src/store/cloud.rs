@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod apply;
+pub(crate) use apply::Applying;
 #[cfg(test)]
 mod tests;
 
@@ -25,6 +26,7 @@ const SETUP: &str = "
       generation INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, saved INTEGER NOT NULL,
       state TEXT NOT NULL, op TEXT UNIQUE NOT NULL, wire TEXT, rejected TEXT);
     CREATE INDEX cloud_by_entity ON cloud_queue(entity,generation);
+    CREATE INDEX cloud_rejected ON cloud_queue(rejected) WHERE rejected IS NOT NULL;
     CREATE TABLE cloud_receipts(
       generation INTEGER PRIMARY KEY, entity TEXT NOT NULL, op TEXT NOT NULL, receipt TEXT NOT NULL);
     CREATE TABLE cloud_base(id TEXT PRIMARY KEY, rev INTEGER NOT NULL, seq INTEGER NOT NULL, tree TEXT);
@@ -89,6 +91,10 @@ fn enabled(db: &Connection) -> Result<bool> {
 }
 
 impl Store {
+    pub fn sync_enabled(&self) -> Result<bool> {
+        enabled(&self.library)
+    }
+
     pub fn enable_sync(&self, library: &str) -> Result<()> {
         crate::files::validate_id(library)?;
         if enabled(&self.library)? {
@@ -129,21 +135,64 @@ impl Store {
         if !enabled(&self.library)? {
             return Ok(0);
         }
-        scalar(&self.library, "SELECT (SELECT count(*) FROM cloud_queue)+(SELECT count(*) FROM cloud_inbox)+(SELECT count(*) FROM cloud_dirty)", [])
-            .sql()
+        scalar(
+            &self.library,
+            "SELECT (SELECT count(*) FROM cloud_queue)
+            -(SELECT count(*) FROM cloud_queue WHERE rejected IN ('history','local'))
+            +(SELECT count(*) FROM cloud_inbox)+(SELECT count(*) FROM cloud_dirty)",
+            [],
+        )
+        .sql()
+    }
+
+    pub fn refused_save(&self) -> Result<Option<(i64, String, String)>> {
+        if !self.sync_enabled()? {
+            return Ok(None);
+        }
+        self.library.query_row(
+            "SELECT q.generation, q.entity, coalesce(substr(d.title,1,36),'标签树'), substr(q.rejected,9)
+             FROM cloud_queue q LEFT JOIN documents d ON q.entity=d.note_id AND d.draft=0
+             WHERE q.rejected LIKE 'refused:%' ORDER BY q.generation LIMIT 1",
+            [], |row| {
+                let id: String = row.get(1)?;
+                let title: String = row.get(2)?;
+                let reason: String = row.get(3)?;
+                Ok((row.get(0)?, id, format!("「{title}」{reason}")))
+            }).optional().sql()
+    }
+
+    // An explicit skip suppresses network retries, never an inbound conflict.
+    // The next distinct save retires the hold. Its immutable bytes stay in backups.
+    pub fn skip_refused_save(&self, generation: i64) -> Result<()> {
+        if self
+            .library
+            .execute(
+                "UPDATE cloud_queue SET rejected='local' WHERE generation=?1 AND entity<>'tags'
+                AND rejected LIKE 'refused:%'",
+                [generation],
+            )
+            .sql()?
+            != 1
+        {
+            return Err("待处理的保存版本已变更，请重新核对。".into());
+        }
+        Ok(())
     }
 
     // A snapshot can contain offline saves and verified downloads whose
     // attachments are no longer referenced in either current document.
-    pub(crate) fn pending_assets(&self, references: &mut BTreeSet<String>) -> Result<()> {
+    pub(crate) fn visit_pending_bodies(
+        &self,
+        mut visit: impl FnMut(&str, &str, &str, &'static str) -> Result<()>,
+    ) -> Result<()> {
         if !enabled(&self.library)? {
             return Ok(());
         }
         let mut stmt = self
             .library
             .prepare(
-                "SELECT state FROM cloud_queue WHERE entity<>'tags'
-             UNION ALL SELECT payload FROM cloud_inbox WHERE id<>'tags'",
+                "SELECT state,entity,0 FROM cloud_queue WHERE entity<>'tags'
+             UNION ALL SELECT payload,id,1 FROM cloud_inbox WHERE id<>'tags'",
             )
             .sql()?;
         let mut rows = stmt.query([]).sql()?;
@@ -154,10 +203,14 @@ impl Store {
                     .as_str()
                     .map_err(|_| "待同步正文编码无效")?,
             )?;
-            references.extend(
-                crate::files::assets::asset_links(&note.body)
-                    .filter(|url| crate::files::assets::managed_link(url)),
-            );
+            let id: String = row.get(1).sql()?;
+            let inbox: bool = row.get(2).sql()?;
+            visit(
+                &id,
+                &note.title,
+                &note.body,
+                if inbox { "inbox" } else { "queue" },
+            )?;
         }
         Ok(())
     }
@@ -220,6 +273,15 @@ fn remember(tx: &Connection, id: &str, sig: &str) -> Result<bool> {
 }
 
 fn enqueue(tx: &Connection, id: &str, state: &str) -> Result<()> {
+    if id != TREE {
+        tx.prepare_cached(
+            "UPDATE cloud_queue SET rejected='history' WHERE entity=?1
+            AND (rejected LIKE 'refused:%' OR rejected='local')",
+        )
+        .sql()?
+        .execute([id])
+        .sql()?;
+    }
     tx.prepare_cached("INSERT INTO cloud_queue(entity,saved,state,op) VALUES(?1,?2,?3,?4)")
         .sql()?
         .execute(params![id, now(), state, new_id()])
@@ -227,14 +289,69 @@ fn enqueue(tx: &Connection, id: &str, state: &str) -> Result<()> {
     Ok(())
 }
 
+// cloud_queue is also the durable local journal. Do not delete refused bytes,
+// or reset an operation whose outcome is unknown.
+pub(crate) fn refuse(
+    db: &Connection,
+    id: &str,
+    generation: i64,
+    op: &str,
+    reason: &str,
+) -> Result<bool> {
+    transaction(db, |tx| {
+        // Libraries created before 0.8.0 already have the rejected column.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS cloud_rejected ON cloud_queue(rejected) WHERE rejected IS NOT NULL").sql()?;
+        if tx.execute(
+            "UPDATE cloud_queue SET rejected=?1 WHERE generation=?2 AND op=?3 AND entity=?4 AND rejected IS NULL",
+            params![format!("refused:{reason}"),generation,op,id]).sql()? != 1 {
+            return Err("待同步版本已变化，请重试。".into());
+        }
+        if !exists(
+            tx,
+            "SELECT 1 FROM cloud_queue WHERE entity=?1 AND generation>?2 AND rejected IS NULL",
+            params![id, generation],
+        )? {
+            return Ok(false);
+        }
+        if id == TREE {
+            record_tree(tx)?;
+            return Ok(false);
+        }
+        tx.execute(
+            "UPDATE cloud_queue SET rejected='history' WHERE generation=?1",
+            [generation],
+        )
+        .sql()?;
+        Ok(true)
+    })
+}
+
 fn record_tree(tx: &Connection) -> Result<()> {
-    let prev: Tree = parse(
+    let mut prev: Tree = parse(
         &scalar::<String>(tx, "SELECT signature FROM cloud_local WHERE id='tags'", [])
             .optional()
             .sql()?
             .unwrap_or_else(|| "{}".to_owned()),
     )?;
     let next = published(tx)?;
+    if exists(
+        tx,
+        "SELECT 1 FROM cloud_queue WHERE entity='tags' AND rejected LIKE 'refused:%'",
+        [],
+    )? {
+        if exists(
+            tx,
+            "SELECT 1 FROM cloud_queue WHERE entity='tags' AND wire IS NOT NULL AND rejected IS NULL",
+            [],
+        )? {
+            return Err("有标签同步结果尚未确认，请先重试。".into());
+        }
+        // Recreate the corrected tree from the last acknowledged base, not
+        // from a rejected delta which the server has never seen.
+        tx.execute("UPDATE cloud_queue SET rejected='history' WHERE entity='tags' AND rejected IS NOT 'history'", []).sql()?;
+        prev = remote_tree(tx)?;
+        remember(tx, TREE, &encode(&prev)?)?;
+    }
     if prev == next {
         return Ok(());
     }

@@ -118,6 +118,9 @@ fn batch_export_uses_confirmed_ids_and_handles_folder_cancel() -> R {
         }
     }
     assert_selected(&nb, &[]);
+    if nb.busy() {
+        nb.finish_work()?;
+    }
     assert!(matches!(nb.panel, Some(Panel::Info(_, _))));
     let path = fs::read_dir(&output.0)
         .unwrap()
@@ -332,6 +335,9 @@ fn export_shortcut_uses_folder_picker_while_open_still_accepts_multiple_files() 
             assert!(nb.panel.is_none());
             assert!(fs::read_dir(&output.0).unwrap().next().is_none());
         }
+    }
+    if nb.busy() {
+        nb.finish_work()?;
     }
     assert!(matches!(nb.panel, Some(Panel::Info(_, _))));
     let archive = fs::read_dir(&output.0)

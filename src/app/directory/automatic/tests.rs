@@ -98,6 +98,45 @@ fn ordinary_links_and_unreferenced_assets_are_detected_without_sql_changes() -> 
 }
 
 #[test]
+fn incomplete_automatic_copies_do_not_rotate_or_repeat_and_retry_after_repair() -> R {
+    let sandbox = Sandbox::new();
+    let (root, db) = sandbox.library();
+    let owner = crate::store::new_id();
+    let link = files::attach_bytes(&root, &owner, Path::new("文件.bin"), b"ok")?;
+    db.create("记录", &link, &[])?;
+    check(&root)?;
+    let dir = folder(&root)?;
+    let old = copies(&dir);
+    let item = fs::read_dir(files::asset_dir(&root, &owner)?)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(&item).unwrap();
+    expire(&dir);
+    for _ in 0..2 {
+        assert!(check(&root).unwrap_err().contains("不完整备份"));
+        assert_eq!(copies(&dir), old);
+        assert!(old[0].join("manifest.json").is_file());
+    }
+    let partial: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.join("WNote-缺失附件.json").exists())
+        .collect();
+    assert_eq!(partial.len(), 1);
+    assert!(!partial[0].join(".wnote-automatic").exists());
+    fs::write(&item, b"ok").unwrap();
+    db.create("恢复", "已修复", &[])?;
+    assert!(check(&root)?.1.starts_with("已备份"));
+    assert_eq!(copies(&dir).len(), 2);
+    assert!(partial[0].is_dir());
+    Ok(())
+}
+
+#[test]
 fn rotation_preserves_manual_backups_and_retains_modified_directories() -> R {
     let sandbox = Sandbox::new();
     let (root, db) = sandbox.library();

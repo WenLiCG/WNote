@@ -67,6 +67,53 @@ pub(crate) fn managed_link(href: &str) -> bool {
     parts(href).is_ok_and(|(owner, _)| owner.is_none_or(|s| validate_id(s).is_ok()))
 }
 
+/// Decode once before checking containment. Keep literal '%' in ordinary filenames.
+pub(crate) fn decode_path(url: &str) -> Result<String, String> {
+    let mut bytes = url.as_bytes();
+    let mut plain = Vec::with_capacity(bytes.len());
+    while let Some((&head, tail)) = bytes.split_first() {
+        if head == b'%'
+            && let Some([a, b, ..]) = tail.get(..2)
+            && let (Some(a), Some(b)) = ((*a as char).to_digit(16), (*b as char).to_digit(16))
+        {
+            plain.push((a * 16 + b) as u8);
+            bytes = &tail[2..];
+        } else {
+            plain.push(head);
+            bytes = tail;
+        }
+    }
+    String::from_utf8(plain).map_err(|_| "附件地址编码无效".into())
+}
+
+/// Ordinary assets belong to Markdown, not to the sync object manifest.
+/// Reject traversal and damaged managed names instead of silently downgrading
+/// them to ordinary links. Keep this in sync with cloud/worker/markdown.ts.
+pub(crate) fn classify(href: &str) -> Result<bool, String> {
+    if managed_link(href) {
+        return Ok(true);
+    }
+    let rest = href.strip_prefix("assets/").ok_or("不是附件路径")?;
+    let plain = decode_path(rest)?;
+    let invalid = plain.split('/').any(|part| {
+        part.is_empty()
+            || part.ends_with(['.', ' '])
+            || part.contains(['\\', ':'])
+            || part.chars().any(char::is_control)
+    });
+    let reserved = plain.split_once('/').is_some_and(|(owner, _)| {
+        owner.len() == 26 && validate_id(&owner.to_ascii_lowercase()).is_ok()
+    }) || plain.rsplit('/').next().is_some_and(|name| {
+        name.as_bytes()
+            .get(..64)
+            .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
+    });
+    if invalid || reserved || plain.matches('/').count() != rest.matches('/').count() {
+        return Err(format!("附件路径无效，{href}"));
+    }
+    Ok(false)
+}
+
 pub fn asset_path(root: &Path, href: &str) -> Result<PathBuf, String> {
     let (owner, name) = parts(href)?;
     let file = directory(root, owner, false)?.join(name);
@@ -75,7 +122,7 @@ pub fn asset_path(root: &Path, href: &str) -> Result<PathBuf, String> {
 }
 
 /// Resolve and validate both ends of an exported reference before opening files.
-pub(super) fn export_asset(root: &Path, dest: &Path, href: &str) -> Result<(), String> {
+pub(crate) fn export_asset(root: &Path, dest: &Path, href: &str) -> Result<(), String> {
     let source = asset_path(root, href)?;
     let (owner, name) = parts(href)?;
     let dir = directory(dest, owner, true)?;
@@ -149,8 +196,22 @@ pub(crate) fn place(
     name: &Path,
     source: impl Read,
 ) -> Result<String, String> {
+    place_with_limit(root, id, name, source, u64::MAX)
+}
+
+fn place_with_limit(
+    root: &Path,
+    id: &str,
+    name: &Path,
+    source: impl Read,
+    limit: u64,
+) -> Result<String, String> {
     let dir = directory(root, Some(id), true)?;
-    let staged = Staged::copy(&dir, source)?;
+    let mut reader = source.take(limit.saturating_add(1));
+    let staged = Staged::copy(&dir, &mut reader)?;
+    if reader.limit() == 0 {
+        return Err(TOO_LARGE.into());
+    }
     let ext = extension(name);
     let filename = if ext.is_empty() {
         staged.digest.clone()
@@ -168,6 +229,40 @@ pub(crate) fn place(
 
 pub fn attach(root: &Path, id: &str, source: &Path) -> Result<String, String> {
     place(root, id, source, open_source(source)?)
+}
+
+pub(crate) const SYNC_ASSET_LIMIT: u64 = 64 * 1024 * 1024;
+const TOO_LARGE: &str = "单个同步附件不能超过 64 MiB，未插入笔记。";
+
+pub(crate) fn attach_for_sync(root: &Path, id: &str, source: &Path) -> Result<String, String> {
+    let file = open_source(source)?;
+    if file.metadata().map_err(|e| e.to_string())?.len() > SYNC_ASSET_LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    // The same handle can grow after metadata was read.
+    place_with_limit(root, id, source, file, SYNC_ASSET_LIMIT)
+}
+
+pub(crate) fn paste_png_for_sync(root: &Path, id: &str, png: &[u8]) -> Result<String, String> {
+    if png.len() as u64 > SYNC_ASSET_LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    super::paste_png(root, id, png)
+}
+
+#[test]
+fn growing_source_cannot_publish_over_the_sync_limit() {
+    let root = std::env::temp_dir().join(format!("wnote-limit-{}", unique_id()));
+    fs::create_dir(&root).unwrap();
+    let id = unique_id();
+    let name = Path::new("data.bin");
+    let oversized = place_with_limit(&root, &id, name, &b"long"[..], 3);
+    let exact = place_with_limit(&root, &id, name, &b"abc"[..], 3);
+    let count = fs::read_dir(root.join("assets").join(&id)).unwrap().count();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(oversized.unwrap_err(), TOO_LARGE);
+    assert!(exact.is_ok());
+    assert_eq!(count, 1);
 }
 
 pub fn attach_bytes(root: &Path, id: &str, name: &Path, bytes: &[u8]) -> Result<String, String> {
@@ -199,8 +294,13 @@ pub(crate) fn asset_links(body: &str) -> impl Iterator<Item = String> + '_ {
         })
 }
 
-pub(crate) fn links(body: &str, files: &mut BTreeSet<String>) {
-    files.extend(asset_links(body));
+pub(crate) fn links(body: &str, files: &mut BTreeSet<String>) -> Result<(), String> {
+    for url in asset_links(body) {
+        if classify(&url)? {
+            files.insert(url);
+        }
+    }
+    Ok(())
 }
 
 /// Migrate only literal, previously managed link destinations. The parser

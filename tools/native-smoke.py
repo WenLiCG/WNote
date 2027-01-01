@@ -4,6 +4,7 @@ from ctypes import wintypes as w
 from contextlib import closing
 from pathlib import Path
 import sqlite3
+import json
 import subprocess
 import sys
 import tempfile
@@ -66,7 +67,7 @@ def check(exe, root, previous):
 
     def start():
         binary = previous if turn == 0 and previous else exe
-        return subprocess.Popen([binary, "--library", root], cwd=root)
+        return subprocess.Popen([binary, "--library", root, *([doc] if turn else [])], cwd=root)
 
     def note(body):
         return query("SELECT note_id FROM documents WHERE body=? AND draft=0", body)
@@ -104,6 +105,14 @@ def check(exe, root, previous):
             else:
                 assert note(payload) == original
                 assert doc.read_bytes() == payload.encode()
+                def current_note():
+                    with closing(sqlite3.connect((root / "library.sqlite.session").as_uri() + "?mode=ro", uri=True)) as session:
+                        row = session.execute("SELECT state FROM session WHERE slot=1").fetchone()
+                    if not row:
+                        return False
+                    state = json.loads(row[0])
+                    return bool(state["pages"]) and state["pages"][state["active"]]["id"] == original[0][0]
+                wait_for("command-line file opens its mapped note", current_note)
                 print("PASS reopen, same note ID, exact external UTF-8 bytes")
             post(hwnd, proc, 0x0016, 1)  # WM_ENDSESSION only on the test window.
             assert proc.wait(15) == 0

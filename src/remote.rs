@@ -5,9 +5,14 @@ use serde_json::Value;
 #[cfg(test)]
 use serde_json::json;
 use std::{
+    cell::RefCell,
     ffi::c_void,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use windows_sys::Win32::{
     Foundation::LocalFree, Networking::WinHttp::*, Security::Cryptography::*,
@@ -20,7 +25,10 @@ pub struct Client {
     pub origin: String,
     pub library: String,
     token: String,
+    #[serde(skip)]
+    paused: Arc<AtomicBool>,
 }
+pub(crate) const PAUSED: &str = "已暂停同步，待发内容保留在本机。";
 
 const LOGIN: &str = "/v2/device/login";
 
@@ -57,6 +65,11 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 struct Handle(*mut c_void);
+thread_local! {
+    // A sync round owns a dedicated thread. Keep the WinHTTP connection and
+    // its parent session alive for that round only, never across origins.
+    static CONNECTION: RefCell<Option<(String, Handle, Handle)>> = const { RefCell::new(None) };
+}
 impl Drop for Handle {
     fn drop(&mut self) {
         // SAFETY: owned synchronous WinHTTP handle, closed once in reverse creation order.
@@ -145,23 +158,38 @@ fn request(
     // SAFETY: synchronous calls only. Strings are nul-terminated for each call,
     // body remains borrowed through receipt, and each output buffer has its stated size.
     unsafe {
-        let session = handle(WinHttpOpen(
-            windows_sys::w!("WNote"),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        check(WinHttpSetTimeouts(session.0, 8000, 10000, 30000, 30000))?;
-        let conn = handle(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
-        let req = handle(WinHttpOpenRequest(
-            conn.0,
-            wide(method).as_ptr(),
-            wide(path).as_ptr(),
-            null(),
-            null(),
-            null(),
-            if secure { WINHTTP_FLAG_SECURE } else { 0 },
+        let req = CONNECTION.with_borrow_mut(|cached| {
+            if cached.as_ref().is_none_or(|(url, _, _)| url != origin) {
+                let session = handle(WinHttpOpen(
+                    windows_sys::w!("WNote"),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    null(),
+                    null(),
+                    0,
+                ))?;
+                let conn = handle(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
+                *cached = Some((origin.to_owned(), conn, session));
+            }
+            let (_, conn, _) = cached.as_ref().unwrap();
+            handle(WinHttpOpenRequest(
+                conn.0,
+                wide(method).as_ptr(),
+                wide(path).as_ptr(),
+                null(),
+                null(),
+                null(),
+                if secure { WINHTTP_FLAG_SECURE } else { 0 },
+            ))
+        })?;
+        // WinHTTP can finish sending into local buffers before the server
+        // receives the upload. Allow both phases at least four seconds/MiB.
+        let transfer_ms = (len / 256).clamp(30_000, 300_000) as i32;
+        check(WinHttpSetTimeouts(
+            req.0,
+            8000,
+            10000,
+            transfer_ms,
+            transfer_ms,
         ))?;
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         check(WinHttpSetOption(
@@ -307,6 +335,7 @@ fn decode_login(origin: &str, data: &[u8]) -> R<Client> {
         origin: origin.to_owned(),
         library: grant.library_id,
         token: grant.token,
+        paused: Default::default(),
     })
 }
 pub fn browse(origin: &str, note: Option<&str>) -> R<()> {
@@ -326,6 +355,48 @@ pub fn open_repository() -> R<()> {
     open_browser(REPOSITORY)
 }
 
+pub fn open_http_link(url: &str) -> R<()> {
+    const INVALID: &str = "只允许打开不含登录凭据的完整 HTTP 或 HTTPS 网页地址。";
+    let (scheme, rest) = url.split_once("://").ok_or(INVALID)?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        || url
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\\' | '"' | '\''))
+    {
+        return Err(INVALID.into());
+    }
+    let authority = rest.split(['/', '?', '#']).next().ok_or(INVALID)?;
+    let port = if let Some(ip) = authority.strip_prefix('[') {
+        let (host, tail) = ip.split_once(']').ok_or(INVALID)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| INVALID)?;
+        if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':').ok_or(INVALID)?)
+        }
+    } else {
+        let (host, port) = authority
+            .split_once(':')
+            .map_or((authority, None), |(h, p)| (h, Some(p)));
+        let host = host.strip_suffix('.').unwrap_or(host);
+        if host.split('.').any(|part| {
+            part.is_empty()
+                || part.starts_with('-')
+                || part.ends_with('-')
+                || part.chars().any(|c| !c.is_alphanumeric() && c != '-')
+        }) {
+            return Err(INVALID.into());
+        }
+        port
+    };
+    if port.is_some_and(|p| {
+        !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().unwrap_or(0) == 0
+    }) {
+        return Err(INVALID.into());
+    }
+    open_browser(url)
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static BROWSER_REQUESTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -340,7 +411,7 @@ fn open_browser(url: &str) -> R<()> {
 #[cfg(not(test))]
 fn open_browser(url: &str) -> R<()> {
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-    // SAFETY: only the fixed repository or a validated sync URL reaches the shell.
+    // SAFETY: only the fixed repository or a validated HTTP(S) URL reaches the shell.
     let result = unsafe {
         ShellExecuteW(
             null_mut(),
@@ -359,6 +430,9 @@ fn open_browser(url: &str) -> R<()> {
 }
 
 impl Client {
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
     pub fn revoke(&self) -> R<()> {
         match request(
             &self.origin,
@@ -379,6 +453,9 @@ impl Client {
     }
 
     fn send(&self, method: &str, path: &str, body: &[u8], binary: bool) -> R<Vec<u8>> {
+        if self.paused.load(Ordering::Acquire) {
+            return Err(PAUSED.into());
+        }
         let path = format!("/v2/libraries/{}{path}", self.library);
         request(&self.origin, method, &path, Some(&self.token), body, binary).map(|r| r.1)
     }
@@ -505,6 +582,72 @@ mod interop;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_connection_never_crosses_origins() -> R<()> {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let servers = [
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+            TcpListener::bind("127.0.0.1:0").unwrap(),
+        ];
+        for (n, listener) in servers.into_iter().enumerate() {
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut header = Vec::new();
+                while !header.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    header.push(byte[0]);
+                }
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{n}"
+                )
+                .unwrap();
+            });
+            let (_, response) = request(&origin, "GET", "/v2/info", None, &[], false)?;
+            server.join().unwrap();
+            assert_eq!(response, [b'0' + n as u8]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn external_urls_never_open_commands_credentials_or_local_paths() {
+        BROWSER_REQUESTS.with_borrow_mut(Vec::clear);
+        for invalid in [
+            "file:///C:/note.md",
+            "javascript:alert(1)",
+            "mailto:a@b",
+            "https:///no-host",
+            "https://a@b/path",
+            "http://a:b@host",
+            "http://a%40host",
+            "https://../",
+            "https://a\\file",
+            "http://a/\"hi",
+            "http://a/\0",
+            "https://a/\n",
+            "https://a/b c",
+            "http://[::1]@foo",
+            "http://a:0",
+            "https://a:99999",
+        ] {
+            assert!(open_http_link(invalid).is_err());
+        }
+        let links = [
+            "https://example.invalid/a%20b?q=x#anchor",
+            "http://[::1]:8080/",
+            "https://示例.测试/路径",
+        ];
+        for valid in links {
+            open_http_link(valid).unwrap();
+        }
+        assert_eq!(BROWSER_REQUESTS.take(), links);
+    }
     #[test]
     fn origins_are_not_commands_or_credential_forwarders() {
         for bad in [

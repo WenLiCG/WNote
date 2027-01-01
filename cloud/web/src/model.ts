@@ -1,5 +1,5 @@
 import Dexie, { type Table } from 'dexie'
-import { assetPaths } from '../../worker/markdown'
+import { assetHash, assetPaths } from '../../worker/markdown'
 import {applyTagPatch, encoder, Failure, hex, id, pathFor, updateTree, validateWrite, type Note, type Tree, type Change, type Asset, type NoteRead as Entry, type Restore} from '../../worker/protocol'
 export type {Asset, FileRef as Ref, Note, NoteRead as Entry, Change, Tag, Tree, Restore, Problem as Issue} from '../../worker/protocol'
 import type {Tag, Problem as Issue} from '../../worker/protocol'
@@ -12,6 +12,7 @@ type PendingBase = { key?:number; opId:string; entity:string; time:number; baseR
 export type Pending = PendingBase & ({kind:'note';state:Note;restoreFrom?:Restore;excerpt:string}|{kind:'tags';state:Change})
 type Enqueue=(noteId:string,state:Note,excerpt:string,restoreFrom?:Restore)=>void
 export type Draft = { editorId:string; noteId:string; title:string; text:string; tagIds:string[]; assets:Asset[]; base:string; generation:number; updated:number }
+export const editorLock=(editorId:string)=>'wnote:editor:'+editorId
 export function sameDraft(a:Draft|undefined,b:Draft){
   return a===b || !!a && a.noteId===b.noteId && a.editorId===b.editorId && a.generation===b.generation &&
     a.base===b.base && a.title===b.title && a.text===b.text &&
@@ -102,13 +103,23 @@ export class Store extends Dexie {
     if(d.generation<=Number(await this.meta.get(key)))throw Error('草稿已被保存或放弃，请先查看最新内容')
     await this.meta.put(d.generation,key)
   }
-  async draft(d:Draft) {
-    await this.transaction('rw',[this.drafts,this.meta],async()=>{
+  async draft(d:Draft,source?:Draft) {
+    const write=(orphan?:Draft)=>this.transaction('rw',[this.drafts,this.meta],async()=>{
       const old=await this.drafts.get([d.editorId,d.noteId])
       if(d.generation<=await this.savedGeneration(d.editorId,d.noteId)||old&&old.generation>=d.generation)
         throw Error('草稿版本已变化，请核对后重试')
       await this.drafts.put(d)
+      if(!orphan)return
+      // Retire just the exact draft being continued, atomically with its successor.
+      const key:[string,string]=[orphan.editorId,d.noteId]
+      if(!sameDraft(await this.drafts.get(key),orphan))return
+      await this.finishDraft(orphan)
+      await this.drafts.delete(key)
     })
+    if(source&&source.editorId!==d.editorId&&navigator.locks){
+      return navigator.locks.request(editorLock(source.editorId),{ifAvailable:true},lock=>write(lock?source:undefined))
+    }
+    await write()
   }
   async clearCache(){
     // Other tabs can edit while the server is invalidating the session.
@@ -127,9 +138,10 @@ export class Store extends Dexie {
     const byPath=new Map(d.assets.map(a=>[a.path,a]))
     let references:string[]
     try{references=assetPaths(d.text)}catch{throw Error('附件链接格式无效，请通过插入附件重新添加')}
+    if(references.length>512)throw Error('每篇笔记最多引用 512 个附件，草稿仍保留')
     for(const path of references) {
       const existing=byPath.get(path)
-      const sha=path.split('/').pop()!.split('.')[0]!.toLowerCase()
+      const sha=assetHash(path)
       const blob=existing?null:await this.blobs.get(sha)
       if(!existing && !blob)throw Error('找不到附件，请重新插入或移除链接：'+path)
       assets.push(existing??{path,sha256:sha,bytes:blob!.size})

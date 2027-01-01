@@ -196,17 +196,22 @@ impl Automatic {
         Ok(())
     }
 
-    pub(super) fn frame(&mut self, root: &Path, ui: &mut cpui::Ui<'_>) {
+    pub(super) fn frame(&mut self, root: &Path, ui: &mut cpui::Ui<'_>) -> Option<String> {
         if let Some(worker) = &self.worker {
             if let Some(result) = worker.updates.try_iter().last() {
                 self.status = Some(result);
+                return self.status.as_ref().and_then(|r| r.as_ref().err()).cloned();
             }
         } else if !matches!(self.status, Some(Err(_))) {
             match Worker::start(root.to_owned(), ui.waker(), FIRST) {
                 Ok(worker) => self.worker = Some(worker),
-                Err(e) => self.status = Some(Err(e)),
+                Err(e) => {
+                    self.status = Some(Err(e.clone()));
+                    return Some(e);
+                }
             }
         }
+        None
     }
 }
 
@@ -228,7 +233,7 @@ impl Notebook {
     }
 
     pub(in crate::app) fn open_automatic_folder(&self) -> R {
-        std::process::Command::new("explorer.exe")
+        crate::app::explorer()?
             .arg(folder(&self.root)?)
             .spawn()
             .map_err(|e| e.to_string())?;

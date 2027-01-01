@@ -1,0 +1,19 @@
+[
+  ["![普通图片](assets/logo.png) [资料](./assets/课程/图%201.png)", []],
+  ["[目录](assets/a&amp;b/100%.png) [HTML](assets&amp;sol;$hash.png)", []],
+  ["[转义](assets\\&#47;$hash.png) [文本](assets/foo&amp;bar.png)", []],
+  ["[例子](https://example.org/assets/$hash) \u0060[图](assets/$hash.png)\u0060", []],
+  ["---\nimage: [图](assets/$hash.png)\n---\n正文", []],
+  ["![图](assets/$hash.png) [普通](assets/logo.png) [重复](./assets/$hash.png)", ["assets/$hash.png"]],
+  ["![图][a]\n\n[a]: ./assets&sol;$hash&period;png", ["assets/$hash.png"]],
+  ["[图](&#x61;ssets/$owner/$hash.PNG) [旧](assets/$hash)", ["assets/$owner/$hash.PNG", "assets/$hash"]],
+  ["[目录穿越](assets/../library.sqlite)", null],
+  ["[编码穿越](./assets/%2e%2e/secret)", null],
+  ["[编码分隔符](assets/a%2Fb.png)", null],
+  ["[实体穿越](assets/&period;&period;&sol;secret)", null],
+  ["[反斜线](assets/sub&bsol;secret)", null],
+  ["[控制字符](assets/a&#128;b.png)", null],
+  ["[伪造 owner](assets/not-an-owner/$hash.jpg)", null],
+  ["[伪造摘要](assets/$owner/bad.png)", null],
+  ["[错误扩展名](assets/$hash.png.exe)", null]
+]

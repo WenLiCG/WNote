@@ -19,6 +19,7 @@ mod cloud;
 mod directory;
 mod monitor;
 mod outside;
+mod recovery;
 mod tag_input;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,19 @@ use outside::OpenMode;
 type R<T = ()> = Result<T, String>;
 const DB: &str = "library.sqlite";
 const WELCOME: &str = include_str!("welcome.md");
+
+fn explorer() -> R<std::process::Command> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+    let mut buf = [0u16; 1024];
+    // SAFETY: the buffer is writable for the full length passed to Windows.
+    let n = unsafe { GetSystemWindowsDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return Err("无法确定 Windows 系统目录".into());
+    }
+    let root = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+    Ok(std::process::Command::new(root.join("explorer.exe")))
+}
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 struct View {
@@ -138,6 +152,8 @@ enum Panel {
     Cloud,
     KeepCloudCopies,
     Directory(crate::library::Summary),
+    Portable(PathBuf),
+    WebLink(String),
     Recover(String),
     Conflict(String),
     Busy,
@@ -151,6 +167,8 @@ enum Panel {
     Close,
     ExitScratch,
     Error(String),
+    Rescue(String),
+    ConfirmQuit,
     About,
     Info(String, String),
     Context,
@@ -247,6 +265,7 @@ struct Notebook {
     title: String,
     labels: String,
     pending: Option<(Instant, Instant, u64)>,
+    save_failed: bool,
     quit: bool,
     chrome: ui::Workspace,
     toast: Option<(Instant, String)>,
@@ -260,19 +279,15 @@ impl Notebook {
     fn open_library(root: PathBuf, platform: Platform, welcome: bool) -> R<Self> {
         let path = root.join(DB);
         let first = !path.exists();
-        let store = Store::open_deferred(&path)?;
+        let (store, stored, recovery) = recovery::open(&path)?;
         if first && welcome && !directory::contains_markdown(&root)? {
             store.create("从这里开始", WELCOME, &["WNote/入门".into()])?;
         }
-        let stored = store.session()?;
-        let mut session: Session = match &stored {
-            Some(data) => serde_json::from_str(data)
-                .map_err(|e| format!("无法读取上次会话，已保留原数据。{e}"))?,
-            None => Session {
-                zoom: 16,
-                ..Default::default()
-            },
-        };
+        let fresh = stored.is_none();
+        let mut session = stored.unwrap_or_else(|| Session {
+            zoom: 16,
+            ..Default::default()
+        });
         session.zoom = session.zoom.clamp(12, 28);
         let (notes, tags) = store.catalog()?;
         // The library and the local session use separate databases. A crash after
@@ -290,9 +305,7 @@ impl Notebook {
                 }
             }
         }
-        if stored.is_none()
-            && let Some(n) = notes.iter().find(|n| !n.deleted)
-        {
+        if fresh && let Some(n) = notes.iter().find(|n| !n.deleted) {
             session.pages.push(Page {
                 id: n.id.clone(),
                 ..Default::default()
@@ -320,6 +333,7 @@ impl Notebook {
             title: String::new(),
             labels: String::new(),
             pending: None,
+            save_failed: false,
             quit: false,
             chrome: ui::Workspace::default(),
             toast: None,
@@ -327,6 +341,15 @@ impl Notebook {
             offset_input: String::new(),
         };
         nb.load_current();
+        if let Some(dir) = recovery {
+            nb.panel = Some(Panel::Info(
+                "已重新打开笔记库".into(),
+                format!(
+                    "上次会话损坏，已单独保留。临时页和外部文件的未保存内容可能需要从原会话找回。\n\n{}",
+                    dir.display()
+                ),
+            ));
+        }
         Ok(nb)
     }
     fn page(&self) -> Option<&Page> {
@@ -458,6 +481,11 @@ impl Notebook {
     // A checkpoint never writes through to an external file or advances a saved revision.
     fn flush(&mut self) -> R {
         self.ready()?;
+        let result = self.checkpoint();
+        self.save_failed = result.is_err();
+        result
+    }
+    fn checkpoint(&mut self) -> R {
         self.remember();
         let changed = self.editor.dirty() && !self.readonly;
         if changed {
@@ -482,7 +510,7 @@ impl Notebook {
         Ok(())
     }
     fn autosave(&mut self, ui: &mut cpui::Ui<'_>) -> R {
-        if self.readonly || !self.editor.dirty() || self.editor.composing() {
+        if self.save_failed || self.readonly || !self.editor.dirty() || self.editor.composing() {
             return Ok(());
         }
         let gen_id = self.editor.generation();
@@ -779,74 +807,65 @@ impl Notebook {
             return Err("正在同步，请稍后再备份。".into());
         }
         self.flush()?;
-        let result = self.write_archive(folder, full);
-        // A backup or export may have reindexed an external change before
-        // the watcher saw it, even if publishing the archive later failed.
-        self.refresh()?;
-        if !self.dirty()
-            && let Some(n) = &self.note
-            && self.store.saved_changed(n)?
-        {
-            self.remember();
-            self.load_current();
-        }
-        result
-    }
-    fn write_archive(&mut self, folder: &Path, full: bool) -> R {
-        let name = if full { "整库备份" } else { "Markdown" };
-        let dest = folder.join(format!("WNote-{name}-{}", ulid::Ulid::new()));
-        if full {
-            backup::backup(&self.store, &self.root, &dest)?;
-        } else {
-            let docs = self
-                .notes
-                .iter()
-                .filter(|n| !n.deleted && (!n.unavailable || n.dirty))
-                .map(|n| {
-                    let v = self.store.load(&n.id)?;
-                    Ok(files::ExportNote {
-                        id: v.id,
-                        title: v.title,
-                        text: v.body,
-                        tags: v.tags,
-                        draft: v.dirty,
-                    })
-                })
-                .collect::<R<Vec<_>>>()?;
-            files::export(&self.root, &dest, &docs)?;
-        }
-        self.panel = Some(Panel::Info(
-            format!("{name}已完成"),
-            if full && dest.join("missing").is_dir() {
-                format!(
-                    "{}\n\n缺失笔记的已保存缓存单独放在 missing 目录中。",
-                    dest.display()
-                )
-            } else if !full
-                && self
-                    .notes
-                    .iter()
-                    .any(|n| n.unavailable && !n.dirty && !n.deleted)
-            {
-                format!("{}\n\n已跳过缺失且没有草稿的笔记。", dest.display())
+        let root = self.root.clone();
+        let folder = folder.to_owned();
+        self.background(move || {
+            let db = Store::open_deferred(&root.join(DB))?;
+            let name = if full { "整库备份" } else { "Markdown" };
+            let dest = folder.join(format!("WNote-{name}-{}", ulid::Ulid::new()));
+            let mut message = dest.display().to_string();
+            if full {
+                backup::backup(&db, &root, &dest)?;
+                if dest.join("missing").is_dir() {
+                    message.push_str("\n\n缺失笔记的已保存缓存单独放在 missing 目录中。");
+                }
             } else {
-                dest.display().to_string()
-            },
-        ));
-        Ok(())
+                let notes = db.notes()?;
+                let docs = notes
+                    .iter()
+                    .filter(|n| !n.deleted && (!n.unavailable || n.dirty))
+                    .map(|n| {
+                        let v = db.load(&n.id)?;
+                        Ok(files::ExportNote {
+                            id: v.id,
+                            title: v.title,
+                            text: v.body,
+                            tags: v.tags,
+                            draft: v.dirty,
+                        })
+                    });
+                files::export_iter(&root, &dest, docs)?;
+                for n in notes
+                    .iter()
+                    .filter(|n| n.unavailable && !n.dirty && !n.deleted)
+                {
+                    message.push_str(&format!("\n缺失且无草稿，已跳过《{}》", n.title));
+                }
+            }
+            Ok(directory::Completed::Info(format!("{name}已完成"), message))
+        })
     }
     fn fail(&mut self, e: String) {
-        self.panel = Some(Panel::Error(e));
+        self.panel = Some(if self.save_failed {
+            Panel::Rescue(e)
+        } else {
+            Panel::Error(e)
+        });
     }
 }
 fn run() -> R {
     let exe = env::current_exe().map_err(|e| e.to_string())?;
     let bin = exe.parent().ok_or("无法定位程序")?;
-    let (root, settings) = directory::startup(bin)?;
+    let mut files = Default::default();
+    let (root, settings) = directory::startup(bin, &mut files)?;
     let Some(platform) = Platform::acquire(&root)? else {
+        if !files.is_empty() {
+            return Err("笔记库已在另一个窗口打开。请将文件拖入已打开的窗口或按 Ctrl+O。".into());
+        }
         return Ok(());
     };
     let mut nb = Notebook::open(root, platform)?;
+    nb.queue = files;
     nb.directory.settings = settings;
     nb.directory.enabled = true;
     cpui::run(
