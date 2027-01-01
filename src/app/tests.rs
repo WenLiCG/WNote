@@ -660,6 +660,30 @@ fn window_controls_theme_and_outline() {
 }
 
 #[test]
+fn about_opens_only_the_project_repository() {
+    let d = Sandbox::new();
+    let mut nb = d.open();
+    let mut target = cpui::Offscreen::with_fonts(840., 560., 1., &fonts().font_set()).unwrap();
+    let mut ctx = cpui::Context::new(crate::winc::theme(false));
+    for _ in 0..3 {
+        ctx.frame(&mut target, &mut nb);
+    }
+    click(&mut ctx, &mut target, &mut nb, 275., 26.);
+    click(&mut ctx, &mut target, &mut nb, 147., 276.);
+    assert!(matches!(nb.panel, Some(Panel::About)));
+    snapshot(&target, "about.png");
+    click(&mut ctx, &mut target, &mut nb, 310., 260.);
+    assert!(matches!(nb.panel, Some(Panel::About)));
+    click(&mut ctx, &mut target, &mut nb, 310., 320.);
+    ctx.input.keys.push(cpui::Key::Escape);
+    ctx.frame(&mut target, &mut nb);
+    assert!(nb.panel.is_none());
+    crate::remote::BROWSER_REQUESTS.with_borrow(|requests| {
+        assert_eq!(requests, &["https://github.com/WenLiCG/WNote"]);
+    });
+}
+
+#[test]
 fn cloud_is_opt_in_from_the_first_menu_row() {
     let d = Sandbox::new();
     let mut nb = d.open();

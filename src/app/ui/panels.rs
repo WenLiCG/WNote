@@ -31,6 +31,7 @@ impl Notebook {
             Panel::OpenAs(_) => "选择打开方式",
             Panel::ChangeView(_) => "先保存当前修改？",
             Panel::HexJump => "转到字节偏移",
+            Panel::About => concat!("WNote  ", env!("CARGO_PKG_VERSION")),
             Panel::Info(s, _) => s.as_str(),
             Panel::Error(_) => "操作未完成",
             Panel::Context => "编辑",
@@ -296,14 +297,7 @@ impl Notebook {
                     self.cycle_theme(ui);
                 }
                 if choice(ui, "关于 WNote", I::Info, env!("CARGO_PKG_VERSION")) {
-                    next = Some(Panel::Info(
-                        format!("WNote  {}", env!("CARGO_PKG_VERSION")),
-                        format!(
-                            "本地 Markdown 笔记\n\nAntheia 编辑器   ·   CPUI 窗口\nWinc 界面参数   {}\n开源许可见随附文档。\n\n当前库\n{}",
-                            &REVISION[..8],
-                            self.root.display()
-                        ),
-                    ));
+                    next = Some(Panel::About);
                 }
                 if choice(ui, "退出 WNote", I::LogOut, "Ctrl+Q") {
                     self.quit = true;
@@ -605,6 +599,31 @@ impl Notebook {
                     self.close(true)?;
                 }
                 choice(ui, "取消", I::Close, "Esc");
+            }
+            Panel::About => {
+                ui.text("本地 Markdown 笔记")
+                    .text_size(14)
+                    .text_color(t.text)
+                    .tooltip(format_args!(
+                        "Antheia 编辑器 · CPUI 窗口 · Winc {}",
+                        &REVISION[..8]
+                    ));
+                if ui
+                    .button(crate::remote::REPOSITORY)
+                    .link()
+                    .icon_end(I::ExternalLink)
+                    .tooltip("在默认浏览器中打开 GitHub 仓库")
+                    .clicked()
+                {
+                    crate::remote::open_repository()?;
+                }
+                ui.text(format_args!("当前库\n{}", self.root.display()))
+                    .text_size(14)
+                    .text_color(t.text)
+                    .line_clamp(8);
+                if button(ui, "知道了", I::Check, true) {
+                    dismiss = true;
+                }
             }
             Panel::Info(_, s) | Panel::Error(s) => {
                 ui.text(s).text_size(14).text_color(t.text).line_clamp(12);

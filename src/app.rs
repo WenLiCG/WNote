@@ -151,6 +151,7 @@ enum Panel {
     Close,
     ExitScratch,
     Error(String),
+    About,
     Info(String, String),
     Context,
 }

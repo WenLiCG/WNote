@@ -10,10 +10,7 @@ use std::{
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Foundation::LocalFree,
-    Networking::WinHttp::*,
-    Security::Cryptography::*,
-    UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    Foundation::LocalFree, Networking::WinHttp::*, Security::Cryptography::*,
 };
 
 type R<T> = Result<T, String>;
@@ -320,12 +317,35 @@ pub fn browse(origin: &str, note: Option<&str>) -> R<()> {
     } else {
         format!("{origin}/")
     };
-    // SAFETY: open only a validated web origin, never a shell command or local path.
+    open_browser(&url)
+}
+
+pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
+pub fn open_repository() -> R<()> {
+    open_browser(REPOSITORY)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BROWSER_REQUESTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn open_browser(url: &str) -> R<()> {
+    BROWSER_REQUESTS.with_borrow_mut(|requests| requests.push(url.to_owned()));
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn open_browser(url: &str) -> R<()> {
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    // SAFETY: only the fixed repository or a validated sync URL reaches the shell.
     let result = unsafe {
         ShellExecuteW(
             null_mut(),
             windows_sys::w!("open"),
-            wide(&url).as_ptr(),
+            wide(url).as_ptr(),
             null(),
             null(),
             SW_SHOWNORMAL,

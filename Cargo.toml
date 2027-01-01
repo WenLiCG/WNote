@@ -1,6 +1,7 @@
 [package]
 name = "wnote"
-version = "0.7.0"
+version = "0.7.1"
+repository = "https://github.com/WenLiCG/WNote"
 edition = "2024"
 publish = false
 
