@@ -44,7 +44,9 @@ test('A single owner can rotate credentials without replacing the library',async
   assert.equal((await update(change,bearer)).status,403)
   assert.equal((await update(change,{...owner.headers,'X-WNote-CSRF':''})).status,403)
   assert.equal((await update({...change,currentPassword:'wrong'})).status,403)
-  assert.equal((await update({...change,password:'short'})).status,422)
+  for(const password of ['📝'.repeat(10),' '.repeat(11),'x'.repeat(257)]){
+    assert.equal((await update({...change,password})).status,422)
+  }
   assert.equal((await update({...change,password:credentials.password})).status,422)
   assert.equal((await send(info,'GET',undefined,bearer)).status,200)
   assert.equal((await update(change)).status,200)
@@ -65,6 +67,20 @@ test('A single owner can rotate credentials without replacing the library',async
   assert.equal((await send('device/session','DELETE',undefined,token)).status,204)
   assert.equal((await send(info,'GET',undefined,token)).status,401)
   assert.equal((await send(info,'GET',undefined,owner.headers)).status,200)
+})
+
+test('New passwords accept 11 and 256 Unicode characters on both clients',async t=>{
+  const {session,send,credentials,device}=await setup(t)
+  const owner=await session()
+  let currentPassword=credentials.password
+  for(const length of [11,256]){
+    const login={username:owner.username,password:randomBytes(5).toString('hex')+'📝'.repeat(length-10)}
+    const response=await send('account','PUT',{...login,currentPassword},owner.headers)
+    assert.equal(response.status,200)
+    assert.equal((await session(login)).libraryId,owner.libraryId)
+    assert.equal((await device(login)).status,200)
+    currentPassword=login.password
+  }
 })
 
 test('Web and desktop share a failed login budget',async t=>{

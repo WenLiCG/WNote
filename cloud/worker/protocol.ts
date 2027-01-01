@@ -74,6 +74,14 @@ export function fields(value: unknown, required: string[], optional: string[] = 
     && required.every(key => Object.hasOwn(value, key))
     && Object.keys(value).every(key => required.includes(key) || optional.includes(key)));
 }
+const minPassword = 11, maxPassword = 256;
+export const passwordRange = `${minPassword} 至 ${maxPassword} 个字符`;
+export function validNewPassword(value: unknown): value is string {
+  if (typeof value !== "string" || !value.trim() || /[\p{Cs}\0\r\n]/u.test(value)) return false;
+  const length = [...value].length;
+  return length >= minPassword && length <= maxPassword;
+}
+
 export function validName(name: unknown, max: number): name is string {
   return typeof name === "string" && !!name.trim() && name.trim() === name
     && [...name].length <= max && !/[\p{Cc}\p{Cs}\u202A-\u202E\u2066-\u2069]/u.test(name);

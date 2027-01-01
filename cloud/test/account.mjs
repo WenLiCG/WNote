@@ -81,16 +81,17 @@ try {
   assert.equal(await dialog.locator('input[autocomplete="new-password"]').count(),2)
   assert(await dialog.evaluate(el=>el.scrollWidth<=el.clientWidth))
   const username='M'+'名'.repeat(62)+'📝'
-  const password=' '+randomBytes(15).toString('hex')+' '
+  const password=' '+randomBytes(4).toString('hex')+'📝 '
+  assert.equal([...password].length,11)
   await input('currentPassword').fill('wrong current password')
   await input('username').fill(username+'X')
-  await input('password').fill('📝'.repeat(14))
+  await input('password').fill('📝'.repeat(10))
   await input('confirmPassword').fill('incorrect confirmation')
   await save()
   await alert.filter({hasText:'1 至 64'}).waitFor()
   await input('username').fill(' '+username+' ')
   await save()
-  await alert.filter({hasText:'15 至 256'}).waitFor()
+  await alert.filter({hasText:'11 至 256'}).waitFor()
   await input('password').fill(password)
   await save()
   await alert.filter({hasText:'不一致'}).waitFor()

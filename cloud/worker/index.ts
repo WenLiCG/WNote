@@ -2,7 +2,8 @@ import { type Call, type Env, type Reply, sessionSeconds } from "./library";
 import { type Operation, randomSecret } from "./store";
 import { assetPaths } from "./markdown";
 import {
-  check, encoder, fail, Failure, fields, hex, isHash, isId, maxAsset, maxBody, MiB, size, strictJson, validName,
+  check, encoder, fail, Failure, fields, hex, isHash, isId, maxAsset, maxBody, MiB, passwordRange,
+  size, strictJson, validName, validNewPassword,
 } from "./protocol";
 
 export {Library} from "./library";
@@ -33,8 +34,7 @@ async function credentials(env:Env, body:unknown, change:boolean, device:boolean
   const initial=same(attempt,await proof(env.OWNER_KEY));
   if (!change) return {username,attempt,initial,...(device?{name:body.name}:{})};
   const next=body.password;
-  check(typeof next==="string" && !!next.trim() && [...next].length>=15 && [...next].length<=256,
-    "invalid_password","新密码须为 15 到 256 个字符");
+  check(validNewPassword(next),"invalid_password","新密码须为 "+passwordRange+"，不能全为空格");
   return {username,attempt,initial,replacement:await proof(next),reused:next===current || next===env.OWNER_KEY};
 }
 function respond(reply: Reply, cookies: string[] = []) {

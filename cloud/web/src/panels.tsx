@@ -3,7 +3,7 @@ import {Check, Copy, Download, Monitor, RefreshCw, RotateCcw, Trash2, X} from 'l
 import {diffLines} from 'diff'
 import {copyTitle,download,id,paths,stamp,type Entry,type Mirror,type Pending,type Restore,type Tag,type Version} from './model'
 import {ApiError,reason,request,type Client} from './sync'
-import {validName} from '../../worker/protocol'
+import {passwordRange,validName,validNewPassword} from '../../worker/protocol'
 
 type Base={client:Client;m:Mirror;close:()=>void;warn:(e:unknown)=>void}
 const date=(n:number)=>new Date(n).toLocaleString('zh-CN',{hour12:false})
@@ -80,8 +80,7 @@ export function Devices({client,close,warn}:Base){
     const password=String(data.get('password'))
     if(!validName(username,64)||/[\u2028\u2029]/u.test(username))
       return invalid('账号须为 1 至 64 个字符，不能换行或含控制字符。')
-    const length=[...password].length
-    if(length<15||length>256||!password.trim())return invalid('新密码须为 15 至 256 个字符，不能全为空格。')
+    if(!validNewPassword(password))return invalid('新密码须为 '+passwordRange+'，不能全为空格。')
     if(password!==data.get('confirmPassword'))return invalid('两次输入的新密码不一致。')
     if(password===currentPassword)return invalid('新密码不能与原密码相同。')
     invalid('')
@@ -113,7 +112,7 @@ export function Devices({client,close,warn}:Base){
         <label>原密码<input type="password" name="currentPassword" autoComplete="current-password" readOnly={busy} autoFocus required/></label>
         <label>新用户名<input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} readOnly={busy}
           defaultValue={client.session?.username} required/></label>
-        <label>新密码<input type="password" name="password" autoComplete="new-password" placeholder="15 至 256 个字符" readOnly={busy} required/></label>
+        <label>新密码<input type="password" name="password" autoComplete="new-password" placeholder={passwordRange} readOnly={busy} required/></label>
         <label>确认新密码<input type="password" name="confirmPassword" autoComplete="new-password" readOnly={busy} required/></label>
         <p className="muted">保存后，此浏览器可继续使用。其他浏览器和所有 Windows 设备都需要重新登录。</p>
         {formError&&<p role="alert">{formError}</p>}
