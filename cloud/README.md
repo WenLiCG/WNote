@@ -17,7 +17,8 @@
 
 - 每个部署只有一个个人账户。用户名区分大小写，去掉两端空白后为 1 至 64 个字符。修改账户须核对当前密码并设置 11 至 256 个字符的新密码，按 Unicode 码点计数。密码保留首尾空格，不能全为空白，不能与当前或初始密码相同。确认后，当前网页会话保留，其他网页会话和全部 Windows 授权失效。更名前先同步或备份所有设备。已有副本不会被远程擦除。
 - 网页使用 12 小时的会话。登录后若提示会话未生效，请检查是否允许本站 Cookie。桌面用 Windows DPAPI 保存独立设备凭据，授权有效期为 180 天，不保存登录密码。取消启用会尝试撤销刚签发的授权。断网期间取消或更换电脑后，请从网页检查并撤销不再使用的设备。授权过期后在原库重新登录，切勿将待发版本发送到其他库。
-- 服务通过 HTTPS 接收凭据，以部署机密做 HMAC 预处理，变更后的密码使用独立随机盐和 PBKDF2-HMAC-SHA256 验证。算法接口和参数参考 [Workers Web Crypto](https://developers.cloudflare.com/workers/runtime-apis/web-crypto/) 和 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)。同一 IP 的网页与桌面共享每分钟 8 次失败或未完成的尝试额度。登录成功会清除本次计数。
+- 服务通过 HTTPS 接收凭据，以部署机密做 HMAC 预处理。新设置的密码使用独立随机盐与 scrypt（N=16384、r=8、p=5），通过 Worker 的 `nodejs_compat` 调用平台内置实现。接口及参数参考 [Workers Node.js Crypto](https://developers.cloudflare.com/workers/runtime-apis/nodejs/crypto/) 和 [OWASP 密码存储指南](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html#scrypt)。同一 IP 的网页与桌面共享每分钟 8 次失败或未完成的尝试额度。登录成功会清除本次计数。
+- 旧版已改密的账户仍按原 PBKDF2-HMAC-SHA256 参数验证，需要运行环境支持原有迭代次数。部署后可由已登录的库主使用同源会话及 CSRF 请求头向 `POST /v2/account/check` 提交空 JSON 对象。此检查使用随机数据，不改动账号。新密码需要 `scrypt` 返回 `ok`。若旧运行环境不支持 scrypt，改密后不要直接回退到旧代码。需要找回访问时，可按下方步骤轮换部署机密。
 - 忘记密码时，部署者可将 Worker Secret `OWNER_KEY` 换为全新的高强度随机值，恢复到 `admin` 和新的初始密码。旧会话与设备失效，库及历史保留。不要复用历史机密。如果必须回退到 0.6.0，注意旧服务只认部署密钥，忽略新版设置的密码。先暂停同步并轮换机密，再按旧版流程重新授权。
 
 - 桌面启用前先用菜单中的「整库备份」，重要库建议先复制到独立目录测试。启用时把该库从格式 2 升至 3，旧版不能继续打开写入。未开启的库格式保持不变。桌面本地工作方式、Markdown 路径与回收站保留。云端不会导入原库中不存在的历史版本。
